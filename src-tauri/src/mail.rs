@@ -1,0 +1,1020 @@
+use std::collections::HashSet;
+use std::fs;
+use std::time::Duration;
+
+use lettre::message::{
+    header::ContentType, Attachment as MailAttachment, Mailbox, MultiPart, SinglePart,
+};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use mailparse::{DispositionType, MailHeaderMap, ParsedMail};
+
+use crate::models::{
+    DispatchTask, DoneEmailAttachment, IncomingEmailAttachment, GMAIL_IMAP_HOST, GMAIL_IMAP_PORT,
+    GMAIL_SMTP_HOST, GMAIL_SMTP_IMPLICIT_PORT, GMAIL_SMTP_PORT,
+};
+use crate::parser::{
+    extract_session_name_hint, is_harness_subject, parse_dispatch_body, parse_dispatch_subject,
+};
+
+#[derive(Debug, Clone)]
+pub struct FailedDispatchEmail {
+    pub task_id: String,
+    pub subject: String,
+    pub error: String,
+    pub session_name: Option<String>,
+    pub uid_key: String,
+    pub message_id: Option<String>,
+    pub reply_to: Option<String>,
+    pub email_id: String,
+    pub raw_body: String,
+    pub body_preview: String,
+    pub raw_attachments: Vec<IncomingEmailAttachment>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ParsedDispatchEmail {
+    /// Non-HARNESS or non-DISPATCH `[HARNESS]` email (e.g. DONE).
+    Ignored {
+        message_id: Option<String>,
+        record_message_id: bool,
+    },
+    Task {
+        task: DispatchTask,
+        message_id: Option<String>,
+    },
+    Failed(FailedDispatchEmail),
+}
+
+#[derive(Debug, Clone)]
+pub struct PollOutcome {
+    pub tasks: Vec<DispatchTask>,
+    /// Email IDs that were successfully handled (or non-DISPATCH [HARNESS] emails) and should be persisted as processed.
+    /// Parse-failed DISPATCH emails are NOT added here so they are never permanently swallowed.
+    pub newly_seen_ids: Vec<String>,
+    pub failed_dispatches: Vec<FailedDispatchEmail>,
+    pub warnings: Vec<String>,
+}
+
+/// Poll Gmail inbox via IMAPS (imap.gmail.com:993) for unprocessed `[HARNESS] <id> DISPATCH` emails.
+pub async fn poll_dispatch_emails(
+    gmail_account: String,
+    gmail_app_password: String,
+    processed_ids: HashSet<String>,
+) -> Result<PollOutcome, String> {
+    tokio::task::spawn_blocking(move || {
+        poll_dispatch_emails_sync(&gmail_account, &gmail_app_password, &processed_ids)
+    })
+    .await
+    .map_err(|e| format!("IMAP 后台线程异常: {e}"))?
+}
+
+fn poll_dispatch_emails_sync(
+    gmail_account: &str,
+    gmail_app_password: &str,
+    processed_ids: &HashSet<String>,
+) -> Result<PollOutcome, String> {
+    let tls = native_tls::TlsConnector::builder()
+        .build()
+        .map_err(|e| format!("初始化 TLS 失败: {e}"))?;
+
+    let client = imap::connect((GMAIL_IMAP_HOST, GMAIL_IMAP_PORT), GMAIL_IMAP_HOST, &tls)
+        .map_err(|e| format!("连接 Gmail IMAP ({GMAIL_IMAP_HOST}:{GMAIL_IMAP_PORT}) 失败: {e}"))?;
+
+    let mut session = client
+        .login(gmail_account.trim(), gmail_app_password.trim())
+        .map_err(|(e, _)| format!("登录 Gmail IMAP 失败（请检查账号与应用专用密码）: {e}"))?;
+
+    let mailbox = session
+        .select("INBOX")
+        .map_err(|e| format!("选择 INBOX 失败: {e}"))?;
+    let uid_validity = mailbox.uid_validity.unwrap_or(0);
+
+    // Search only messages whose subject contains [HARNESS] to keep polling lightweight
+    let uids = session
+        .uid_search("SUBJECT \"[HARNESS]\"")
+        .map_err(|e| format!("IMAP 搜索 [HARNESS] 邮件失败: {e}"))?;
+
+    let mut sorted_uids: Vec<u32> = uids.into_iter().collect();
+    sorted_uids.sort_unstable();
+
+    let mut outcome = PollOutcome {
+        tasks: Vec::new(),
+        newly_seen_ids: Vec::new(),
+        failed_dispatches: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    for uid in sorted_uids {
+        let uid_key = format!("uid:{uid_validity}:{uid}");
+        if processed_ids.contains(&uid_key) {
+            continue;
+        }
+
+        let fetches = match session.uid_fetch(uid.to_string(), "BODY.PEEK[]") {
+            Ok(f) => f,
+            Err(e) => {
+                outcome
+                    .warnings
+                    .push(format!("拉取 UID={uid} 邮件内容失败: {e}"));
+                continue;
+            }
+        };
+
+        let Some(fetch) = fetches.iter().next() else {
+            continue;
+        };
+        let Some(raw_bytes) = fetch.body() else {
+            continue;
+        };
+
+        let parsed = match mailparse::parse_mail(raw_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                outcome
+                    .warnings
+                    .push(format!("解析 UID={uid} MIME 结构失败: {e}"));
+                continue;
+            }
+        };
+
+        let message_id = parsed
+            .headers
+            .get_first_value("Message-ID")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref mid) = message_id {
+            if processed_ids.contains(mid) {
+                outcome.newly_seen_ids.push(uid_key);
+                continue;
+            }
+        }
+
+        match parse_dispatch_parsed_mail(&parsed, &uid_key, message_id) {
+            ParsedDispatchEmail::Ignored {
+                message_id,
+                record_message_id,
+            } => {
+                outcome.newly_seen_ids.push(uid_key);
+                if record_message_id {
+                    if let Some(mid) = message_id {
+                        outcome.newly_seen_ids.push(mid);
+                    }
+                }
+            }
+            ParsedDispatchEmail::Task { task, message_id } => {
+                outcome.tasks.push(task);
+                outcome.newly_seen_ids.push(uid_key);
+                if let Some(mid) = message_id {
+                    outcome.newly_seen_ids.push(mid);
+                }
+            }
+            ParsedDispatchEmail::Failed(failed) => {
+                outcome.failed_dispatches.push(failed);
+            }
+        }
+    }
+
+    let _ = session.logout();
+    Ok(outcome)
+}
+
+/// Parse a raw RFC 5322 email into a DISPATCH task (including any MIME attachments) or a failed/ignored result.
+pub fn parse_dispatch_email_bytes(
+    raw_bytes: &[u8],
+    uid_key: &str,
+) -> Result<ParsedDispatchEmail, String> {
+    let parsed = mailparse::parse_mail(raw_bytes).map_err(|e| format!("解析 MIME 结构失败: {e}"))?;
+    let message_id = parsed
+        .headers
+        .get_first_value("Message-ID")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(parse_dispatch_parsed_mail(&parsed, uid_key, message_id))
+}
+
+fn parse_dispatch_parsed_mail(
+    parsed: &ParsedMail,
+    uid_key: &str,
+    message_id: Option<String>,
+) -> ParsedDispatchEmail {
+    let subject = parsed
+        .headers
+        .get_first_value("Subject")
+        .unwrap_or_default();
+
+    // Ignore any email that does not start with [HARNESS]
+    if !is_harness_subject(&subject) {
+        return ParsedDispatchEmail::Ignored {
+            message_id,
+            record_message_id: false,
+        };
+    }
+
+    // Only process `[HARNESS] <任务编号> DISPATCH`; ignore `[HARNESS] ... DONE` etc.
+    let Some(subject_task_id) = parse_dispatch_subject(&subject) else {
+        return ParsedDispatchEmail::Ignored {
+            message_id,
+            record_message_id: true,
+        };
+    };
+
+    let reply_to = parsed
+        .headers
+        .get_first_value("Reply-To")
+        .or_else(|| parsed.headers.get_first_value("From"));
+
+    let body_text = extract_email_text(parsed);
+    let raw_attachments = extract_email_attachments(parsed);
+    let primary_email_id = message_id
+        .clone()
+        .unwrap_or_else(|| uid_key.to_string());
+
+    match parse_dispatch_body(
+        &body_text,
+        Some(&subject_task_id),
+        reply_to.as_deref(),
+        &primary_email_id,
+    ) {
+        Ok(mut task) => {
+            task.raw_attachments = raw_attachments;
+            ParsedDispatchEmail::Task { task, message_id }
+        }
+        Err(err) => {
+            let subj_trimmed = subject.trim().to_string();
+            let body_preview: String = body_text.trim().chars().take(600).collect();
+            ParsedDispatchEmail::Failed(FailedDispatchEmail {
+                task_id: subject_task_id,
+                subject: subj_trimmed,
+                error: err,
+                session_name: extract_session_name_hint(&body_text),
+                uid_key: uid_key.to_string(),
+                message_id,
+                reply_to,
+                email_id: primary_email_id,
+                raw_body: body_text,
+                body_preview,
+                raw_attachments,
+            })
+        }
+    }
+}
+
+fn is_attachment_part(part: &ParsedMail) -> bool {
+    let disp = part.get_content_disposition();
+    if disp.disposition == DispositionType::Attachment {
+        return true;
+    }
+    if disp
+        .params
+        .get("filename")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let has_name = part
+        .ctype
+        .params
+        .get("name")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_name
+        && !part.ctype.mimetype.eq_ignore_ascii_case("text/plain")
+        && !part.ctype.mimetype.eq_ignore_ascii_case("text/html")
+    {
+        return true;
+    }
+    false
+}
+
+/// Extract all MIME attachments from a parsed email in document order.
+pub fn extract_email_attachments(mail: &ParsedMail) -> Vec<IncomingEmailAttachment> {
+    let mut out = Vec::new();
+    collect_email_attachments_rec(mail, &mut out);
+    out
+}
+
+fn collect_email_attachments_rec(part: &ParsedMail, out: &mut Vec<IncomingEmailAttachment>) {
+    if !part.subparts.is_empty() {
+        for sub in &part.subparts {
+            collect_email_attachments_rec(sub, out);
+        }
+        return;
+    }
+
+    if !is_attachment_part(part) {
+        return;
+    }
+
+    let disp = part.get_content_disposition();
+    let file_name = disp
+        .params
+        .get("filename")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            part.ctype
+                .params
+                .get("name")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("attachment.bin")
+        .to_string();
+
+    if let Ok(data) = part.get_body_raw() {
+        out.push(IncomingEmailAttachment {
+            file_name,
+            mime_type: part.ctype.mimetype.clone(),
+            data,
+        });
+    }
+}
+
+fn extract_email_text(mail: &ParsedMail) -> String {
+    if mail.subparts.is_empty() {
+        if is_attachment_part(mail) {
+            return String::new();
+        }
+        let body = mail.get_body().unwrap_or_default();
+        if mail
+            .ctype
+            .mimetype
+            .eq_ignore_ascii_case("text/html")
+        {
+            return strip_html_to_text(&body);
+        }
+        return body;
+    }
+
+    // Prefer text/plain part recursively (skipping attachment parts)
+    if let Some(plain) = find_part_by_mime(mail, "text/plain") {
+        if !plain.trim().is_empty() {
+            return plain;
+        }
+    }
+
+    // Fallback to text/html converted to plain lines (skipping attachment parts)
+    if let Some(html) = find_part_by_mime(mail, "text/html") {
+        return strip_html_to_text(&html);
+    }
+
+    mail.get_body().unwrap_or_default()
+}
+
+fn find_part_by_mime(mail: &ParsedMail, target_mime: &str) -> Option<String> {
+    if mail.subparts.is_empty() {
+        if is_attachment_part(mail) {
+            return None;
+        }
+        if mail.ctype.mimetype.eq_ignore_ascii_case(target_mime) {
+            return mail.get_body().ok();
+        }
+        return None;
+    }
+    for sub in &mail.subparts {
+        if let Some(found) = find_part_by_mime(sub, target_mime) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn strip_html_to_text(html: &str) -> String {
+    let with_newlines = html
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<BR>", "\n")
+        .replace("</p>", "\n")
+        .replace("</P>", "\n")
+        .replace("</div>", "\n")
+        .replace("</DIV>", "\n")
+        .replace("</li>", "\n");
+
+    let mut out = String::with_capacity(with_newlines.len());
+    let mut in_tag = false;
+    for ch in with_newlines.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+
+    out.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmtpErrorKind {
+    /// Permanent SMTP 5xx rejection (e.g. 552 5.7.0 BlockedMessage, 535 auth failed, 550/554).
+    /// Must NOT fall back 587 -> 465 and must NOT blindly retry the same payload.
+    PermanentRejected,
+    /// Transport/connect/TLS failure BEFORE message transmission (e.g. port 587 blocked by proxy).
+    /// Safe to fall back to port 465.
+    ConnectionBlocked,
+    /// Timeout, EOF, or reset during/after send where delivery status is uncertain.
+    /// Caller MUST check Sent Mail / sent marker before any retry or fallback!
+    TimeoutOrUncertain,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmtpSendError {
+    pub kind: SmtpErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for SmtpSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+pub fn classify_smtp_error(err_text: &str) -> SmtpErrorKind {
+    let lower = err_text.to_ascii_lowercase();
+
+    // Permanent 5xx SMTP rejections (Gmail 552 BlockedMessage, 535 BadCredentials, 550/553/554)
+    if lower.contains("permanent error")
+        || lower.contains("blockedmessage")
+        || lower.contains("5.7.0")
+        || lower.contains("(552)")
+        || lower.contains("(550)")
+        || lower.contains("(553)")
+        || lower.contains("(554)")
+        || lower.contains("(535)")
+        || lower.contains("(534)")
+        || lower.contains("552 ")
+        || lower.contains("550 ")
+        || lower.contains("535 ")
+    {
+        return SmtpErrorKind::PermanentRejected;
+    }
+
+    // Timeout / post-connect uncertain errors: NEVER treat timeout as definitely unsent!
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("10060")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("response error")
+    {
+        return SmtpErrorKind::TimeoutOrUncertain;
+    }
+
+    // Pure pre-send connection refusal / DNS / local proxy block on a specific port
+    if lower.contains("connection refused")
+        || lower.contains("10061")
+        || lower.contains("network is unreachable")
+        || lower.contains("host is unreachable")
+        || lower.contains("failed to lookup")
+        || lower.contains("no such host")
+        || lower.contains("connection error")
+    {
+        return SmtpErrorKind::ConnectionBlocked;
+    }
+
+    SmtpErrorKind::TimeoutOrUncertain
+}
+
+/// Generate a stable RFC 5322 Message-ID for a task's DONE email so retries/checks share one identity.
+pub fn make_done_message_id(task_id: &str) -> String {
+    let safe: String = task_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ts = chrono::Local::now().timestamp();
+    format!("<harness-done-{safe}-{ts}@harness.local>")
+}
+
+/// Build the DONE email `Message` (plain text when no attachments, MIME `multipart/mixed` when attachments exist).
+/// Returns `(message, skipped_warnings)` so unreadable attachments never block sending DONE.
+pub fn build_done_email_message(
+    from_account: &str,
+    to_raw: &str,
+    subject: &str,
+    body: &str,
+    attachments: &[DoneEmailAttachment],
+) -> Result<(Message, Vec<String>), String> {
+    build_done_email_message_with_id(from_account, to_raw, subject, body, attachments, None)
+}
+
+pub fn build_done_email_message_with_id(
+    from_account: &str,
+    to_raw: &str,
+    subject: &str,
+    body: &str,
+    attachments: &[DoneEmailAttachment],
+    message_id: Option<&str>,
+) -> Result<(Message, Vec<String>), String> {
+    let from_mailbox: Mailbox = from_account
+        .trim()
+        .parse()
+        .map_err(|e| format!("解析发件人地址失败: {e}"))?;
+
+    let to_mailbox: Mailbox = parse_target_mailbox(to_raw)
+        .unwrap_or_else(|| from_mailbox.clone());
+
+    let mut skipped = Vec::new();
+    let mut loaded_parts: Vec<(String, Vec<u8>, ContentType)> = Vec::new();
+
+    for att in attachments {
+        match fs::read(&att.file_path) {
+            Ok(bytes) => {
+                let ct = ContentType::parse(&att.mime_type)
+                    .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap());
+                loaded_parts.push((att.file_name.clone(), bytes, ct));
+            }
+            Err(e) => {
+                skipped.push(format!("附件 {} 无法读取（{e}），已跳过", att.file_name));
+            }
+        }
+    }
+
+    let mut builder = Message::builder()
+        .from(from_mailbox)
+        .to(to_mailbox)
+        .subject(subject);
+    if let Some(mid) = message_id.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        builder = builder.message_id(Some(mid.to_string()));
+    }
+
+    let msg = if loaded_parts.is_empty() {
+        builder
+            .header(ContentType::TEXT_PLAIN)
+            .body(body.to_string())
+            .map_err(|e| format!("构造 DONE 邮件失败: {e}"))?
+    } else {
+        let mut multipart = MultiPart::mixed().singlepart(
+            SinglePart::builder()
+                .header(ContentType::TEXT_PLAIN)
+                .body(body.to_string()),
+        );
+        for (file_name, bytes, ct) in loaded_parts {
+            multipart = multipart.singlepart(MailAttachment::new(file_name).body(bytes, ct));
+        }
+        builder
+            .multipart(multipart)
+            .map_err(|e| format!("构造 MIME multipart DONE 邮件失败: {e}"))?
+    };
+
+    Ok((msg, skipped))
+}
+
+/// Send `[HARNESS] <任务编号> DONE` email via Gmail SMTP (with optional MIME multipart attachments).
+/// - First tries smtp.gmail.com:587 (STARTTLS).
+/// - ONLY falls back to smtp.gmail.com:465 (implicit TLS) if 587 failed with `ConnectionBlocked` (e.g. port 587 blocked).
+/// - NEVER falls back on `PermanentRejected` (5xx, e.g. 552 BlockedMessage) or `TimeoutOrUncertain`
+///   (where the message may already have been accepted by Gmail — caller must verify Sent Mail first!).
+pub async fn send_done_email(
+    gmail_account: &str,
+    gmail_app_password: &str,
+    to_raw: &str,
+    subject: &str,
+    body: &str,
+    attachments: &[DoneEmailAttachment],
+    message_id: Option<&str>,
+) -> Result<(String, Vec<String>), SmtpSendError> {
+    let (email, skipped) = build_done_email_message_with_id(
+        gmail_account,
+        to_raw,
+        subject,
+        body,
+        attachments,
+        message_id,
+    )
+    .map_err(|msg| SmtpSendError {
+        kind: SmtpErrorKind::PermanentRejected,
+        message: msg,
+    })?;
+
+    let creds = Credentials::new(
+        gmail_account.trim().to_string(),
+        gmail_app_password.trim().to_string(),
+    );
+
+    // 1. Try port 587 with STARTTLS upgrade
+    let starttls_result = async {
+        let mailer = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(GMAIL_SMTP_HOST)
+            .map_err(|e| format!("初始化 STARTTLS(587) 失败: {e}"))?
+            .port(GMAIL_SMTP_PORT)
+            .timeout(Some(Duration::from_secs(60)))
+            .credentials(creds.clone())
+            .build();
+        mailer
+            .send(email.clone())
+            .await
+            .map_err(|e| format!("{e}"))
+    }
+    .await;
+
+    if starttls_result.is_ok() {
+        return Ok((
+            format!("{GMAIL_SMTP_HOST}:{GMAIL_SMTP_PORT} (STARTTLS)"),
+            skipped,
+        ));
+    }
+    let err_587 = starttls_result.unwrap_err();
+    let kind_587 = classify_smtp_error(&err_587);
+
+    // Never blindly resend on 465 if 587 returned a permanent 5xx rejection OR a post-connect timeout/uncertain state!
+    if kind_587 != SmtpErrorKind::ConnectionBlocked {
+        return Err(SmtpSendError {
+            kind: kind_587,
+            message: format!("587(STARTTLS) 失败（未盲目回退 465 以防重复发信）: {err_587}"),
+        });
+    }
+
+    // 2. Fallback to port 465 with implicit TLS ONLY when port 587 was unreachable/blocked before send
+    let implicit_result = async {
+        let mailer = AsyncSmtpTransport::<Tokio1Executor>::relay(GMAIL_SMTP_HOST)
+            .map_err(|e| format!("初始化隐式 TLS(465) 失败: {e}"))?
+            .port(GMAIL_SMTP_IMPLICIT_PORT)
+            .timeout(Some(Duration::from_secs(60)))
+            .credentials(creds)
+            .build();
+        mailer
+            .send(email)
+            .await
+            .map_err(|e| format!("{e}"))
+    }
+    .await;
+
+    match implicit_result {
+        Ok(_) => Ok((
+            format!("{GMAIL_SMTP_HOST}:{GMAIL_SMTP_IMPLICIT_PORT} (隐式TLS)"),
+            skipped,
+        )),
+        Err(err_465) => Err(SmtpSendError {
+            kind: classify_smtp_error(&err_465),
+            message: format!("587(STARTTLS) 连接受阻: {err_587}；465(隐式TLS) 失败: {err_465}"),
+        }),
+    }
+}
+
+/// Check via Gmail IMAPS whether a DONE email with the given `subject` or `message_id`
+/// already exists in Sent Mail / INBOX (used before retrying after timeout/uncertain SMTP errors).
+/// Returns `Ok(Some(folder))` if already delivered, `Ok(None)` if confirmed not present,
+/// or `Err(...)` if IMAP check could not complete.
+pub async fn check_done_email_already_delivered(
+    gmail_account: String,
+    gmail_app_password: String,
+    subject: String,
+    message_id: Option<String>,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        check_done_email_already_delivered_sync(
+            &gmail_account,
+            &gmail_app_password,
+            &subject,
+            message_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("IMAP 核查线程异常: {e}"))?
+}
+
+fn check_done_email_already_delivered_sync(
+    gmail_account: &str,
+    gmail_app_password: &str,
+    subject: &str,
+    message_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let tls = native_tls::TlsConnector::builder()
+        .build()
+        .map_err(|e| format!("初始化 TLS 失败: {e}"))?;
+    let client = imap::connect((GMAIL_IMAP_HOST, GMAIL_IMAP_PORT), GMAIL_IMAP_HOST, &tls)
+        .map_err(|e| format!("连接 Gmail IMAP 失败: {e}"))?;
+    let mut session = client
+        .login(gmail_account.trim(), gmail_app_password.trim())
+        .map_err(|(e, _)| format!("登录 Gmail IMAP 失败: {e}"))?;
+
+    let escaped_subj = subject.replace('\\', "\\\\").replace('"', "\\\"");
+    // Also derive canonical base DONE subject (e.g. "[HARNESS] T035V175503 DONE" -> "[HARNESS] T035 DONE")
+    // so variant suffixes cannot bypass IMAP delivery verification.
+    let canonical_subj = {
+        let trimmed = subject.trim();
+        let prefix = "[HARNESS]";
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if tokens.len() >= 2 && tokens.last().map(|t| t.eq_ignore_ascii_case("DONE")).unwrap_or(false) {
+                let raw_tid = tokens[..tokens.len() - 1].join(" ");
+                let base_tid = crate::config::canonical_done_task_id(&raw_tid);
+                let base_subj = format!("[HARNESS] {base_tid} DONE");
+                if base_subj != trimmed {
+                    Some(base_subj.replace('\\', "\\\\").replace('"', "\\\""))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let escaped_mid = message_id
+        .map(|s| s.trim().replace('\\', "\\\\").replace('"', "\\\""))
+        .filter(|s| !s.is_empty());
+
+    // Check INBOX and Gmail Sent Mail (note: self-sent DONE lands in INBOX as well as Sent Mail;
+    // checking INBOX first distinguishes actually-delivered messages from Gmail 552 rejected-only drafts).
+    let folders = ["INBOX", "[Gmail]/Sent Mail"];
+    let mut found_folder: Option<String> = None;
+
+    for folder in folders {
+        if session.examine(folder).is_err() {
+            continue;
+        }
+        if let Some(ref mid) = escaped_mid {
+            let query = format!("HEADER Message-ID \"{mid}\"");
+            if let Ok(uids) = session.uid_search(&query) {
+                if !uids.is_empty() {
+                    found_folder = Some(folder.to_string());
+                    break;
+                }
+            }
+        }
+        let subj_query = format!("SUBJECT \"{escaped_subj}\"");
+        if let Ok(uids) = session.uid_search(&subj_query) {
+            if !uids.is_empty() {
+                found_folder = Some(folder.to_string());
+                break;
+            }
+        }
+        if let Some(ref base_s) = canonical_subj {
+            let base_query = format!("SUBJECT \"{base_s}\"");
+            if let Ok(uids) = session.uid_search(&base_query) {
+                if !uids.is_empty() {
+                    found_folder = Some(folder.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = session.logout();
+    Ok(found_folder)
+}
+
+fn parse_target_mailbox(raw: &str) -> Option<Mailbox> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(mb) = trimmed.parse::<Mailbox>() {
+        return Some(mb);
+    }
+    // Extract `<email@domain>` if display name has non-ASCII characters
+    if let (Some(start), Some(end)) = (trimmed.find('<'), trimmed.rfind('>')) {
+        if end > start + 1 {
+            let addr = trimmed[start + 1..end].trim();
+            if let Ok(mb) = addr.parse::<Mailbox>() {
+                return Some(mb);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_stripping_preserves_lines() {
+        let html = "<div>任务编号：T000</div><div>任务：测试<br/>要求：无</div>";
+        let text = strip_html_to_text(html);
+        assert!(text.contains("任务编号：T000"));
+        assert!(text.contains("任务：测试\n要求：无"));
+    }
+
+    const TEST_GMAIL_ACCOUNT: &str = "user@example.com";
+
+    #[test]
+    fn mailbox_extraction_handles_unicode_name() {
+        let mb = parse_target_mailbox("测试助手 <user@example.com>").unwrap();
+        assert_eq!(mb.email.to_string(), "user@example.com");
+    }
+
+    #[test]
+    fn done_email_multipart_and_plain_modes() {
+        // Plain text when no attachments
+        let (plain_msg, skipped) = build_done_email_message(
+            TEST_GMAIL_ACCOUNT,
+            "muse@example.com",
+            "[HARNESS] T200 DONE",
+            "任务编号：T200\n附件：无",
+            &[],
+        )
+        .unwrap();
+        assert!(skipped.is_empty());
+        let raw_plain = plain_msg.formatted();
+        let parsed_plain = mailparse::parse_mail(&raw_plain).unwrap();
+        assert!(parsed_plain.subparts.is_empty());
+        assert!(parsed_plain.get_body().unwrap().contains("附件：无"));
+
+        // Multipart when attachments provided (skipping unreadable path gracefully)
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let f1 = std::env::temp_dir().join(format!("harness_mail_att_{nanos}.txt"));
+        fs::write(&f1, b"hello attachment body\n").unwrap();
+        let f2 = std::env::temp_dir().join(format!("harness_mail_att_{nanos}.zip"));
+        let bin_bytes: Vec<u8> = vec![0x50, 0x4B, 0x03, 0x04, 0x00, 0xFF, 0x10, 0x20];
+        fs::write(&f2, &bin_bytes).unwrap();
+
+        let atts = vec![
+            DoneEmailAttachment {
+                file_name: "demo.txt".to_string(),
+                file_path: f1.display().to_string(),
+                mime_type: "text/plain".to_string(),
+                size_bytes: 22,
+                is_temp: false,
+            },
+            DoneEmailAttachment {
+                file_name: "review.zip".to_string(),
+                file_path: f2.display().to_string(),
+                mime_type: "application/zip".to_string(),
+                size_bytes: bin_bytes.len() as u64,
+                is_temp: false,
+            },
+            DoneEmailAttachment {
+                file_name: "missing.bin".to_string(),
+                file_path: "C:\\nonexistent_harness_xyz\\missing.bin".to_string(),
+                mime_type: "application/octet-stream".to_string(),
+                size_bytes: 10,
+                is_temp: false,
+            },
+        ];
+        let (mp_msg, skipped2) = build_done_email_message(
+            TEST_GMAIL_ACCOUNT,
+            "muse@example.com",
+            "[HARNESS] T201 DONE",
+            "任务编号：T201\n附件：demo.txt（22 B）、review.zip（8 B）",
+            &atts,
+        )
+        .unwrap();
+        assert_eq!(skipped2.len(), 1);
+        assert!(skipped2[0].contains("missing.bin"));
+        let raw_mp = mp_msg.formatted();
+        let parsed_mp = mailparse::parse_mail(&raw_mp).unwrap();
+        assert_eq!(parsed_mp.subparts.len(), 3);
+        assert!(parsed_mp.subparts[0].get_body().unwrap().contains("demo.txt"));
+        assert_eq!(
+            parsed_mp.subparts[1].get_body().unwrap().trim(),
+            "hello attachment body"
+        );
+        assert_eq!(parsed_mp.subparts[2].get_body_raw().unwrap(), bin_bytes);
+        let _ = fs::remove_file(&f1);
+        let _ = fs::remove_file(&f2);
+    }
+
+    #[test]
+    fn smtp_error_classification_and_message_id_header() {
+        // Exact T035 Gmail 552 BlockedMessage -> PermanentRejected (must NOT fall back 587->465 or retry)
+        let t035_err = "permanent error (552): 5.7.0 This message was blocked because its content presents a potential security issue. https://support.google.com/mail/?p=BlockedMessage";
+        assert_eq!(classify_smtp_error(t035_err), SmtpErrorKind::PermanentRejected);
+
+        // Timeout / EOF -> TimeoutOrUncertain (must NOT treat as unsent without IMAP check)
+        assert_eq!(
+            classify_smtp_error("connection error: timed out (os error 10060)"),
+            SmtpErrorKind::TimeoutOrUncertain
+        );
+        assert_eq!(
+            classify_smtp_error("unexpected EOF during handshake"),
+            SmtpErrorKind::TimeoutOrUncertain
+        );
+
+        // Pure connection refused -> ConnectionBlocked (safe to fall back 587->465)
+        assert_eq!(
+            classify_smtp_error("connection refused (os error 10061)"),
+            SmtpErrorKind::ConnectionBlocked
+        );
+
+        // Stable Message-ID is embedded in formatted message headers
+        let mid = "<harness-done-T035-1795684325@harness.local>";
+        let (msg, _) = build_done_email_message_with_id(
+            TEST_GMAIL_ACCOUNT,
+            TEST_GMAIL_ACCOUNT,
+            "[HARNESS] T035 DONE",
+            "任务编号：T035",
+            &[],
+            Some(mid),
+        )
+        .unwrap();
+        let raw = msg.formatted();
+        let parsed = mailparse::parse_mail(&raw).unwrap();
+        assert_eq!(
+            parsed.headers.get_first_value("Message-ID").as_deref(),
+            Some(mid)
+        );
+    }
+
+    #[test]
+    fn dispatch_email_extracts_mime_attachments_and_keeps_plain_emails_working() {
+        let csv_bytes = "会员ID,消费金额\n1,99.5\n2,180.0\n".as_bytes().to_vec();
+        let txt_bytes = "不是正文，只是文本附件内容\n".as_bytes().to_vec();
+
+        // 1. Multipart DISPATCH email with CSV + TXT attachments
+        let body = "任务编号：T041\n任务：数据挖掘分析\n项目：D:\\sample-project\n执行方式：串行\n步骤：\n1. Gemini：读取消费数据并做聚类分析\n";
+        let mp_msg = Message::builder()
+            .from(TEST_GMAIL_ACCOUNT.parse().unwrap())
+            .to(TEST_GMAIL_ACCOUNT.parse().unwrap())
+            .subject("[HARNESS] T041 DISPATCH")
+            .multipart(
+                MultiPart::mixed()
+                    .singlepart(
+                        SinglePart::builder()
+                            .header(ContentType::TEXT_PLAIN)
+                            .body(body.to_string()),
+                    )
+                    .singlepart(
+                        MailAttachment::new("member_consumption.csv".to_string()).body(
+                            csv_bytes.clone(),
+                            ContentType::parse("text/csv").unwrap(),
+                        ),
+                    )
+                    .singlepart(
+                        MailAttachment::new("readme.txt".to_string()).body(
+                            txt_bytes.clone(),
+                            ContentType::TEXT_PLAIN,
+                        ),
+                    ),
+            )
+            .unwrap();
+
+        let parsed = parse_dispatch_email_bytes(&mp_msg.formatted(), "uid:1:41").unwrap();
+        let ParsedDispatchEmail::Task { task, .. } = parsed else {
+            panic!("expected ParsedDispatchEmail::Task");
+        };
+        assert_eq!(task.task_id, "T041");
+        assert_eq!(task.project_name.as_deref(), Some(r"D:\sample-project"));
+        assert_eq!(task.raw_attachments.len(), 2);
+        assert_eq!(task.raw_attachments[0].file_name, "member_consumption.csv");
+        assert_eq!(task.raw_attachments[0].data, csv_bytes);
+        assert_eq!(task.raw_attachments[1].file_name, "readme.txt");
+        assert_eq!(task.raw_attachments[1].data, txt_bytes);
+
+        // 2. HTML-body DISPATCH email + .txt attachment: body must come from HTML, NOT from .txt attachment
+        let html_body = "<div>任务编号：T042</div><div>任务：HTML正文测试</div><div>步骤：</div><div>1. Gemini：完成检查</div>";
+        let html_mp_msg = Message::builder()
+            .from(TEST_GMAIL_ACCOUNT.parse().unwrap())
+            .to(TEST_GMAIL_ACCOUNT.parse().unwrap())
+            .subject("[HARNESS] T042 DISPATCH")
+            .multipart(
+                MultiPart::mixed()
+                    .singlepart(
+                        SinglePart::builder()
+                            .header(ContentType::TEXT_HTML)
+                            .body(html_body.to_string()),
+                    )
+                    .singlepart(
+                        MailAttachment::new("notes.txt".to_string()).body(
+                            txt_bytes.clone(),
+                            ContentType::TEXT_PLAIN,
+                        ),
+                    ),
+            )
+            .unwrap();
+
+        let parsed_html = parse_dispatch_email_bytes(&html_mp_msg.formatted(), "uid:1:42").unwrap();
+        let ParsedDispatchEmail::Task { task: html_task, .. } = parsed_html else {
+            panic!("expected HTML DISPATCH task to parse without being hijacked by .txt attachment");
+        };
+        assert_eq!(html_task.task_id, "T042");
+        assert_eq!(html_task.description, "HTML正文测试");
+        assert_eq!(html_task.raw_attachments.len(), 1);
+        assert_eq!(html_task.raw_attachments[0].file_name, "notes.txt");
+
+        // 3. Plain DISPATCH email without attachments keeps working identically
+        let plain_msg = Message::builder()
+            .from(TEST_GMAIL_ACCOUNT.parse().unwrap())
+            .to(TEST_GMAIL_ACCOUNT.parse().unwrap())
+            .subject("[HARNESS] T043 DISPATCH")
+            .header(ContentType::TEXT_PLAIN)
+            .body("任务编号：T043\n任务：无附件任务\n步骤：\n1. Gemini：检查状态\n".to_string())
+            .unwrap();
+        let parsed_plain = parse_dispatch_email_bytes(&plain_msg.formatted(), "uid:1:43").unwrap();
+        let ParsedDispatchEmail::Task { task: plain_task, .. } = parsed_plain else {
+            panic!("expected plain DISPATCH task to parse cleanly");
+        };
+        assert_eq!(plain_task.task_id, "T043");
+        assert!(plain_task.raw_attachments.is_empty());
+    }
+}

@@ -1,0 +1,94 @@
+{
+  "agents": [
+    {
+      "name": "Gemini",
+      "cli": "agy",
+      "roles": [
+        "写代码",
+        "修 bug",
+        "写测试",
+        "重构"
+      ],
+      "model": "gemini-4-neon",
+      "effort": "high",
+      "available_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "cost": "Google AI Pro 订阅额度"
+    },
+    {
+      "name": "DeepSeek",
+      "cli": "claude",
+      "roles": [
+        "算法",
+        "复杂逻辑",
+        "数学推理"
+      ],
+      "model": "deepseek-flash",
+      "effort": "high",
+      "available_efforts": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "cost": "API 按量计费"
+    },
+    {
+      "name": "GPT",
+      "cli": "codex",
+      "roles": [
+        "审查",
+        "验收"
+      ],
+      "model": "gpt-6.1-sol",
+      "effort": "high",
+      "available_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ],
+      "cost": "ChatGPT 订阅额度"
+    }
+  ],
+  "routing": [
+    {
+      "keywords": [
+        "审查",
+        "验收",
+        "review",
+        "检查代码"
+      ],
+      "agent": "GPT"
+    },
+    {
+      "keywords": [
+        "算法",
+        "推理",
+        "证明",
+        "数学",
+        "复杂逻辑",
+        "动态规划"
+      ],
+      "agent": "DeepSeek"
+    }
+  ],
+  "default_agent": "Gemini",
+  "fallback": {
+    "DeepSeek": "Gemini",
+    "Gemini": "DeepSeek"
+  },
+  "semantic_router": {
+    "enabled": true,
+    "agent": "DeepSeek",
+    "model": "deepseek-flash"
+  },
+  "watchdog_enabled": true,
+  "llm_parser_fallback_enabled": true
+}

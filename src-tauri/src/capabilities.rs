@@ -1,0 +1,634 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::Deserialize;
+use tokio::process::Command;
+
+use crate::agent;
+use crate::models::{AgentCapability, AgentKind};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const DEEPSEEK_MODELS_URL: &str = "https://api.deepseek.com/models";
+
+/// Canonical ordering for effort levels from lowest to highest.
+pub fn effort_rank(level: &str) -> usize {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "none" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        "ultra" => 7,
+        _ => 100,
+    }
+}
+
+pub fn sort_efforts(efforts: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    efforts.retain(|e| {
+        let k = e.trim().to_ascii_lowercase();
+        !k.is_empty() && seen.insert(k)
+    });
+    efforts.sort_by(|a, b| effort_rank(a).cmp(&effort_rank(b)).then_with(|| a.cmp(b)));
+}
+
+pub fn default_capabilities() -> Vec<AgentCapability> {
+    vec![
+        default_gemini_capability(Some("尚未查询，显示默认值".to_string())),
+        default_deepseek_capability(Some("尚未查询，显示默认值".to_string())),
+        default_gpt_capability(Some("尚未查询，显示默认值".to_string())),
+    ]
+}
+
+fn default_gemini_capability(note: Option<String>) -> AgentCapability {
+    let efforts = vec![
+        "low".to_string(),
+        "medium".to_string(),
+        "high".to_string(),
+        "xhigh".to_string(),
+        "max".to_string(),
+    ];
+    let models = vec![
+        "gemini-4-neon".to_string(),
+        "gemini-4-hydrogen".to_string(),
+        "gemini-4-argon".to_string(),
+        "gemini-3.8-flash".to_string(),
+    ];
+    AgentCapability {
+        agent: AgentKind::Gemini,
+        name: "Gemini".to_string(),
+        models,
+        efforts,
+        model_efforts: HashMap::new(),
+        model_context_windows: HashMap::new(),
+        queried_live: false,
+        note,
+    }
+}
+
+fn default_deepseek_capability(note: Option<String>) -> AgentCapability {
+    let efforts = vec![
+        "none".to_string(),
+        "low".to_string(),
+        "high".to_string(),
+        "max".to_string(),
+    ];
+    let models = vec![
+        "deepseek-v4-pro".to_string(),
+        "deepseek-flash".to_string(),
+    ];
+    let mut model_efforts = HashMap::new();
+    for m in &models {
+        model_efforts.insert(m.clone(), efforts.clone());
+    }
+    AgentCapability {
+        agent: AgentKind::DeepSeek,
+        name: "DeepSeek".to_string(),
+        models,
+        efforts,
+        model_efforts,
+        model_context_windows: HashMap::new(),
+        queried_live: false,
+        note,
+    }
+}
+
+fn default_gpt_capability(note: Option<String>) -> AgentCapability {
+    let efforts = vec![
+        "low".to_string(),
+        "medium".to_string(),
+        "high".to_string(),
+        "xhigh".to_string(),
+        "max".to_string(),
+        "ultra".to_string(),
+    ];
+    let models = vec![
+        "gpt-6.2-sol".to_string(),
+        "gpt-6.2-astra".to_string(),
+        "gpt-6.1-terra".to_string(),
+        "gpt-6.1-sol".to_string(),
+    ];
+    AgentCapability {
+        agent: AgentKind::Gpt,
+        name: "GPT".to_string(),
+        models,
+        efforts,
+        model_efforts: HashMap::new(),
+        model_context_windows: HashMap::new(),
+        queried_live: false,
+        note,
+    }
+}
+
+/// Query all three agents concurrently for their live models and supported reasoning effort levels.
+pub async fn query_all_capabilities(deepseek_api_key: &str) -> Vec<AgentCapability> {
+    let key = deepseek_api_key.trim().to_string();
+    let (gemini, deepseek, gpt) = tokio::join!(
+        query_gemini_capability(),
+        query_deepseek_capability(key),
+        query_gpt_capability()
+    );
+    vec![gemini, deepseek, gpt]
+}
+
+async fn run_cli_capture(
+    binary: &PathBuf,
+    args: &[&str],
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let mut cmd = Command::new(binary);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let fut = cmd.output();
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), fut)
+        .await
+        .map_err(|_| "查询超时".to_string())?
+        .map_err(|e| format!("启动命令失败: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if out.status.success() || !stdout.trim().is_empty() {
+        Ok(format!("{stdout}\n{stderr}"))
+    } else {
+        Err(stderr.trim().to_string())
+    }
+}
+
+async fn query_gemini_capability() -> AgentCapability {
+    let Some(binary) = agent::resolve_cli_binary(AgentKind::Gemini) else {
+        return default_gemini_capability(Some(
+            "未能查询到（未找到 agy），显示默认值".to_string(),
+        ));
+    };
+
+    let (models_res, help_res) = tokio::join!(
+        run_cli_capture(&binary, &["models"], 15),
+        run_cli_capture(&binary, &["--help"], 8),
+    );
+
+    let (parsed_models, parsed_model_efforts) = models_res
+        .as_deref()
+        .map(parse_agy_models_output)
+        .unwrap_or_default();
+    let parsed_efforts = help_res
+        .as_deref()
+        .map(parse_agy_efforts_from_help)
+        .unwrap_or_default();
+
+    let mut cap = default_gemini_capability(None);
+    let models_ok = !parsed_models.is_empty();
+    let efforts_ok = !parsed_efforts.is_empty();
+
+    if models_ok {
+        cap.models = parsed_models;
+        cap.model_efforts = parsed_model_efforts;
+    }
+    if efforts_ok {
+        cap.efforts = parsed_efforts;
+    }
+
+    if models_ok && efforts_ok {
+        cap.queried_live = true;
+        cap.note = None;
+    } else {
+        cap.queried_live = false;
+        let reason = match (models_ok, efforts_ok) {
+            (false, false) => "未能查询到（agy models 与 --help 均失败），显示默认值",
+            (false, true) => "未能查询到模型列表（可能是离线或未登录），模型显示默认值",
+            (true, false) => "未能查询到强度档位，档位显示默认值",
+            (true, true) => "",
+        };
+        cap.note = Some(reason.to_string());
+    }
+    cap
+}
+
+/// Parse `agy models` tab-separated output into deduplicated base model names and per-model effort levels.
+pub fn parse_agy_models_output(raw: &str) -> (Vec<String>, HashMap<String, Vec<String>>) {
+    const EFFORT_SUFFIXES: &[(&str, &str)] = &[
+        ("-xhigh", "xhigh"),
+        ("-high", "high"),
+        ("-medium", "medium"),
+        ("-low", "low"),
+        ("-max", "max"),
+        ("-ultra", "ultra"),
+    ];
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    let mut per_model: HashMap<String, Vec<String>> = HashMap::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Fetching")
+            || trimmed.starts_with("Error")
+            || trimmed.starts_with("error:")
+            || !trimmed.contains('\t')
+        {
+            continue;
+        }
+        let id = trimmed.split('\t').next().unwrap_or("").trim();
+        if id.is_empty() {
+            continue;
+        }
+        let mut base = id;
+        let mut matched_effort: Option<&str> = None;
+        for &(suffix, eff) in EFFORT_SUFFIXES {
+            if let Some(stripped) = base.strip_suffix(suffix) {
+                if !stripped.is_empty() {
+                    base = stripped;
+                    matched_effort = Some(eff);
+                    break;
+                }
+            }
+        }
+        if seen.insert(base.to_string()) {
+            models.push(base.to_string());
+        }
+        if let Some(eff) = matched_effort {
+            per_model
+                .entry(base.to_string())
+                .or_default()
+                .push(eff.to_string());
+        }
+    }
+
+    for list in per_model.values_mut() {
+        sort_efforts(list);
+    }
+
+    (models, per_model)
+}
+
+/// Parse `--effort ... (low|medium|high|xhigh|max)` from `agy --help`.
+pub fn parse_agy_efforts_from_help(help: &str) -> Vec<String> {
+    for line in help.lines() {
+        if line.contains("--effort") {
+            if let (Some(l), Some(r)) = (line.rfind('('), line.rfind(')')) {
+                if r > l + 1 {
+                    let inside = &line[l + 1..r];
+                    let mut levels: Vec<String> = inside
+                        .split('|')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    sort_efforts(&mut levels);
+                    if !levels.is_empty() {
+                        return levels;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexModelsCache {
+    #[serde(default)]
+    models: Vec<CodexCacheModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexCacheModel {
+    slug: String,
+    #[serde(default)]
+    visibility: Option<String>,
+    #[serde(default)]
+    context_window: Option<usize>,
+    #[serde(default)]
+    supported_reasoning_levels: Vec<CodexReasoningLevel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexReasoningLevel {
+    effort: String,
+}
+
+async fn query_gpt_capability() -> AgentCapability {
+    tokio::task::spawn_blocking(query_gpt_capability_sync)
+        .await
+        .unwrap_or_else(|_| default_gpt_capability(Some("未能查询到，显示默认值".to_string())))
+}
+
+fn query_gpt_capability_sync() -> AgentCapability {
+    let codex_home = std::env::var("CODEX_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|p| PathBuf::from(p).join(".codex"))
+        });
+
+    if let Some(dir) = codex_home {
+        let cache_path = dir.join("models_cache.json");
+        if let Ok(content) = fs::read_to_string(&cache_path) {
+            if let Some((models, efforts, model_efforts, model_context_windows)) =
+                parse_codex_models_cache_with_context(&content)
+            {
+                return AgentCapability {
+                    agent: AgentKind::Gpt,
+                    name: "GPT".to_string(),
+                    models,
+                    efforts,
+                    model_efforts,
+                    model_context_windows,
+                    queried_live: true,
+                    note: None,
+                };
+            }
+        }
+    }
+
+    default_gpt_capability(Some(
+        "未能查询到（未读取到 codex 模型缓存），显示默认值".to_string(),
+    ))
+}
+
+pub fn parse_codex_models_cache(
+    raw: &str,
+) -> Option<(Vec<String>, Vec<String>, HashMap<String, Vec<String>>)> {
+    let (models, efforts, per_model, _) = parse_codex_models_cache_with_context(raw)?;
+    Some((models, efforts, per_model))
+}
+
+pub fn parse_codex_models_cache_with_context(
+    raw: &str,
+) -> Option<(
+    Vec<String>,
+    Vec<String>,
+    HashMap<String, Vec<String>>,
+    HashMap<String, usize>,
+)> {
+    let parsed: CodexModelsCache = serde_json::from_str(raw).ok()?;
+    let mut models = Vec::new();
+    let mut seen_models = HashSet::new();
+    let mut all_efforts = Vec::new();
+    let mut per_model: HashMap<String, Vec<String>> = HashMap::new();
+    let mut context_windows: HashMap<String, usize> = HashMap::new();
+
+    for m in parsed.models {
+        if m.visibility
+            .as_deref()
+            .map(|v| v.eq_ignore_ascii_case("hide"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let slug = m.slug.trim().to_string();
+        if slug.is_empty() {
+            continue;
+        }
+        if seen_models.insert(slug.clone()) {
+            models.push(slug.clone());
+        }
+        if let Some(cw) = m.context_window {
+            if cw > 0 {
+                context_windows.insert(slug.clone(), cw);
+            }
+        }
+        let mut m_effs = Vec::new();
+        for lvl in m.supported_reasoning_levels {
+            let e = lvl.effort.trim().to_ascii_lowercase();
+            if !e.is_empty() {
+                m_effs.push(e.clone());
+                all_efforts.push(e);
+            }
+        }
+        sort_efforts(&mut m_effs);
+        if !m_effs.is_empty() {
+            per_model.insert(slug, m_effs);
+        }
+    }
+
+    sort_efforts(&mut all_efforts);
+    if models.is_empty() {
+        return None;
+    }
+    if all_efforts.is_empty() {
+        all_efforts = vec!["low".into(), "medium".into(), "high".into()];
+    }
+    Some((models, all_efforts, per_model, context_windows))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeepSeekModelsResp {
+    #[serde(default)]
+    data: Vec<DeepSeekModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeepSeekModelEntry {
+    id: String,
+    #[serde(default)]
+    effort: Option<DeepSeekEffortMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeepSeekEffortMeta {
+    #[serde(default)]
+    supported_levels: Vec<String>,
+}
+
+async fn query_deepseek_capability(api_key: String) -> AgentCapability {
+    if api_key.trim().is_empty() {
+        return default_deepseek_capability(Some(
+            "未能查询到（未配置 DeepSeek API key），显示默认值".to_string(),
+        ));
+    }
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return default_deepseek_capability(Some(
+                "未能查询到（网络初始化失败），显示默认值".to_string(),
+            ))
+        }
+    };
+
+    let resp = match client
+        .get(DEEPSEEK_MODELS_URL)
+        .bearer_auth(api_key.trim())
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return default_deepseek_capability(Some(
+                "未能查询到（请求 DeepSeek API 失败），显示默认值".to_string(),
+            ))
+        }
+    };
+
+    if !resp.status().is_success() {
+        return default_deepseek_capability(Some(format!(
+            "未能查询到（HTTP {}），显示默认值",
+            resp.status().as_u16()
+        )));
+    }
+
+    let body = match resp.text().await {
+        Ok(t) => t,
+        Err(_) => {
+            return default_deepseek_capability(Some(
+                "未能查询到（读取响应失败），显示默认值".to_string(),
+            ))
+        }
+    };
+
+    match parse_deepseek_models_json(&body) {
+        Some((models, efforts, model_efforts)) => AgentCapability {
+            agent: AgentKind::DeepSeek,
+            name: "DeepSeek".to_string(),
+            models,
+            efforts,
+            model_efforts,
+            model_context_windows: HashMap::new(),
+            queried_live: true,
+            note: None,
+        },
+        None => default_deepseek_capability(Some(
+            "未能查询到（响应解析失败），显示默认值".to_string(),
+        )),
+    }
+}
+
+/// Parse DeepSeek `/models` JSON. Includes `none` (disable thinking) + supported levels (`low`, `high`, `max`).
+pub fn parse_deepseek_models_json(
+    raw: &str,
+) -> Option<(Vec<String>, Vec<String>, HashMap<String, Vec<String>>)> {
+    let parsed: DeepSeekModelsResp = serde_json::from_str(raw).ok()?;
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    let mut all_efforts = vec!["none".to_string()];
+    let mut per_model: HashMap<String, Vec<String>> = HashMap::new();
+
+    for entry in parsed.data {
+        let id = entry.id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        if seen.insert(id.clone()) {
+            models.push(id.clone());
+        }
+        let mut m_effs = vec!["none".to_string()];
+        if let Some(meta) = entry.effort {
+            for lvl in meta.supported_levels {
+                let norm = lvl.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    m_effs.push(norm.clone());
+                    all_efforts.push(norm);
+                }
+            }
+        }
+        if m_effs.len() == 1 {
+            m_effs.extend(["low".to_string(), "high".to_string(), "max".to_string()]);
+            all_efforts.extend(["low".to_string(), "high".to_string(), "max".to_string()]);
+        }
+        sort_efforts(&mut m_effs);
+        per_model.insert(id, m_effs);
+    }
+
+    if models.is_empty() {
+        return None;
+    }
+    sort_efforts(&mut all_efforts);
+    Some((models, all_efforts, per_model))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_agy_models_and_efforts() {
+        let sample = "Fetching available models...\n\
+gemini-4-neon-high\tGemini 4 Neon (High)\n\
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n\
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n";
+        let (models, per_model) = parse_agy_models_output(sample);
+        assert_eq!(
+            models,
+            vec![
+                "gemini-4-neon".to_string(),
+                "gemini-4-hydrogen".to_string(),
+                "gemini-pro-orchestrator-neon".to_string()
+            ]
+        );
+        assert_eq!(
+            per_model.get("gemini-4-neon").unwrap(),
+            &vec!["high".to_string(), "xhigh".to_string()]
+        );
+
+        let help =
+            "  --effort  Reasoning effort for the current CLI session (low|medium|high|xhigh|max)\n";
+        let efforts = parse_agy_efforts_from_help(help);
+        assert_eq!(efforts, vec!["low", "medium", "high", "xhigh", "max"]);
+    }
+
+    #[test]
+    fn parse_codex_cache_filters_hidden_and_sorts_efforts() {
+        let sample = r#"{
+          "models": [
+            {
+              "slug": "gpt-6.2-sol",
+              "visibility": "list",
+              "context_window": 500000,
+              "supported_reasoning_levels": [{"effort": "ultra"}, {"effort": "low"}, {"effort": "high"}]
+            },
+            {
+              "slug": "gpt-reserve",
+              "visibility": "hide",
+              "context_window": 272000,
+              "supported_reasoning_levels": [{"effort": "medium"}]
+            }
+          ]
+        }"#;
+        let (models, efforts, per_model, ctx_windows) =
+            parse_codex_models_cache_with_context(sample).unwrap();
+        assert_eq!(models, vec!["gpt-6.2-sol"]);
+        assert_eq!(efforts, vec!["low", "high", "ultra"]);
+        assert_eq!(
+            per_model.get("gpt-6.2-sol").unwrap(),
+            &vec!["low".to_string(), "high".to_string(), "ultra".to_string()]
+        );
+        assert_eq!(ctx_windows.get("gpt-6.2-sol"), Some(&500_000));
+        assert!(!ctx_windows.contains_key("gpt-reserve"));
+    }
+
+    #[test]
+    fn parse_deepseek_models_list_with_efforts() {
+        let sample = r#"{"object":"list","data":[
+          {"id":"deepseek-flash","effort":{"supported_levels":["low","high","max"]}},
+          {"id":"deepseek-v4-pro","effort":{"supported_levels":["low","high","max"]}}
+        ]}"#;
+        let (models, efforts, per_model) = parse_deepseek_models_json(sample).unwrap();
+        assert_eq!(models, vec!["deepseek-flash", "deepseek-v4-pro"]);
+        assert_eq!(efforts, vec!["none", "low", "high", "max"]);
+        assert_eq!(
+            per_model.get("deepseek-v4-pro").unwrap(),
+            &vec!["none".to_string(), "low".to_string(), "high".to_string(), "max".to_string()]
+        );
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "harness"
+version = "1.0.0"
+description = "Harness multi-agent task runner"
+authors = ["Harness"]
+edition = "2021"
+
+[lib]
+name = "harness_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+chrono = { version = "0.4", features = ["serde"] }
+imap = "2.4"
+native-tls = "0.2"
+mailparse = "0.15"
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-native-tls", "smtp-transport", "builder", "hostname"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
+thiserror = "2"
+rfd = "0.15"
+zip = { version = "2", default-features = false, features = ["deflate"] }

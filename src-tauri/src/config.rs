@@ -1,0 +1,466 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+
+use crate::models::{
+    AgentKind, AppConfig, ChatMessage, DoneSentRecord, Project, Session, TaskRecord,
+    DEFAULT_CONTEXT_MAX_KB, DEFAULT_CONTEXT_MAX_MESSAGES, DEFAULT_CONTEXT_QUOTA_PERCENT,
+    MAX_CONTEXT_HARD_CAP_KB, MAX_CONTEXT_MAX_MESSAGES, MAX_CONTEXT_QUOTA_PERCENT,
+    MIN_CONTEXT_MAX_KB, MIN_CONTEXT_MAX_MESSAGES, MIN_CONTEXT_QUOTA_PERCENT,
+};
+
+pub const CONFIG_FILE_NAME: &str = "harness.config.json";
+pub const STATE_FILE_NAME: &str = "harness.state.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedState {
+    #[serde(default)]
+    pub processed_email_ids: HashSet<String>,
+    /// Persisted task-level DONE sent registry (task_id -> record) to guarantee at-most-once DONE delivery.
+    #[serde(default)]
+    pub sent_done_tasks: HashMap<String, DoneSentRecord>,
+    #[serde(default)]
+    pub tasks: Vec<TaskRecord>,
+    /// Legacy v3 flat messages; migrated automatically into a Session on load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub sessions: Vec<Session>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
+}
+
+/// Resolve directory for local config and state files.
+/// In dev mode (inside repo), stores in repo root (ignored by .gitignore).
+/// In installed mode, stores in %APPDATA%\Harness to ensure write permissions.
+pub fn resolve_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("HARNESS_CONFIG_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        // Running from repo root (e.g. <repo_root>)
+        if cwd.join("src-tauri").join("Cargo.toml").exists() {
+            return cwd;
+        }
+        // Running from src-tauri (e.g. <repo_root>/src-tauri during cargo tauri dev)
+        if cwd.join("Cargo.toml").exists() {
+            if let Some(parent) = cwd.parent() {
+                if parent.join("package.json").exists() {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+    }
+
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("Harness");
+        }
+    }
+
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return PathBuf::from(profile).join(".harness");
+        }
+    }
+
+    PathBuf::from(".")
+}
+
+pub fn config_path() -> PathBuf {
+    resolve_data_dir().join(CONFIG_FILE_NAME)
+}
+
+pub fn state_path() -> PathBuf {
+    resolve_data_dir().join(STATE_FILE_NAME)
+}
+
+pub fn attachments_root_dir() -> PathBuf {
+    resolve_data_dir().join("attachments")
+}
+
+pub fn session_attachments_dir(session_id: &str) -> PathBuf {
+    let safe = sanitize_path_segment(session_id);
+    attachments_root_dir().join(safe)
+}
+
+/// Canonical review verdict file path scoped to session + task:
+/// `<data_dir>/attachments/<session_id>/<task_id>/verdict.json`.
+pub fn task_verdict_file_path(session_id: &str, task_id: &str) -> PathBuf {
+    let safe_tid = sanitize_path_segment(task_id);
+    session_attachments_dir(session_id)
+        .join(safe_tid)
+        .join("verdict.json")
+}
+
+/// Fallback directory for DISPATCH input attachments when no project directory is specified:
+/// `<data_dir>/attachments/<session_id>/<task_id>/input`.
+pub fn task_input_attachments_dir(session_id: &str, task_id: &str) -> PathBuf {
+    let safe_tid = sanitize_path_segment(task_id);
+    session_attachments_dir(session_id)
+        .join(safe_tid)
+        .join("input")
+}
+
+/// Normalize a task ID to its canonical base task ID for DONE deduplication by stripping
+/// trailing variant suffixes like `V175503`, `-V20261126175503`, `_v175503` (V/v + digits).
+/// Examples:
+/// - `T035` -> `T035`
+/// - `T035V175503` -> `T035`
+/// - `t035-v20261126175503` -> `T035`
+/// - `DEV123` -> `DEV123` (preserved because `DE` has no separator and doesn't end with a digit)
+pub fn canonical_done_task_id(task_id: &str) -> String {
+    let upper = task_id.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return upper;
+    }
+    let bytes = upper.as_bytes();
+    let mut digit_start = bytes.len();
+    while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+        digit_start -= 1;
+    }
+    let trailing_digits = bytes.len() - digit_start;
+    if trailing_digits > 0 && digit_start > 0 && bytes[digit_start - 1] == b'V' {
+        let before_v = &upper[..digit_start - 1];
+        let trimmed_sep = before_v.trim_end_matches(|c| c == '-' || c == '_');
+        let had_sep = trimmed_sep.len() < before_v.len();
+        if !trimmed_sep.is_empty()
+            && (had_sep
+                || trimmed_sep
+                    .as_bytes()
+                    .last()
+                    .map(|b| b.is_ascii_digit())
+                    .unwrap_or(false))
+        {
+            return trimmed_sep.to_string();
+        }
+    }
+    upper
+}
+
+/// Directory storing atomic per-task DONE-sent markers so markers survive abrupt kills/restarts.
+pub fn done_sent_markers_dir() -> PathBuf {
+    resolve_data_dir().join("done_sent")
+}
+
+pub fn done_sent_marker_path_in(dir: &Path, task_id: &str) -> PathBuf {
+    let canonical = canonical_done_task_id(task_id);
+    let safe = sanitize_path_segment(&canonical);
+    dir.join(format!("{safe}.json"))
+}
+
+pub fn done_sent_marker_path(task_id: &str) -> PathBuf {
+    done_sent_marker_path_in(&done_sent_markers_dir(), task_id)
+}
+
+pub fn read_done_sent_marker_in(dir: &Path, task_id: &str) -> Option<DoneSentRecord> {
+    let path = done_sent_marker_path_in(dir, task_id);
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(rec) = serde_json::from_str::<DoneSentRecord>(&raw) {
+            return Some(rec);
+        }
+    }
+    // Backward compatibility: also check legacy raw-sanitized filename if different
+    let legacy_path = dir.join(format!("{}.json", sanitize_path_segment(task_id)));
+    if legacy_path != path {
+        if let Ok(raw) = fs::read_to_string(&legacy_path) {
+            if let Ok(rec) = serde_json::from_str::<DoneSentRecord>(&raw) {
+                return Some(rec);
+            }
+        }
+    }
+    None
+}
+
+pub fn read_done_sent_marker(task_id: &str) -> Option<DoneSentRecord> {
+    read_done_sent_marker_in(&done_sent_markers_dir(), task_id)
+}
+
+pub fn write_done_sent_marker_in(dir: &Path, record: &DoneSentRecord) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("创建 DONE 标记目录失败: {e}"))?;
+    let canonical = canonical_done_task_id(&record.task_id);
+    let target = done_sent_marker_path_in(dir, &canonical);
+    let tmp = dir.join(format!("{}.tmp", sanitize_path_segment(&canonical)));
+    let json = serde_json::to_string_pretty(record)
+        .map_err(|e| format!("序列化 DONE 标记失败: {e}"))?;
+    fs::write(&tmp, json).map_err(|e| format!("写入 DONE 临时标记失败: {e}"))?;
+    if target.exists() {
+        let _ = fs::remove_file(&target);
+    }
+    fs::rename(&tmp, &target).map_err(|e| format!("落盘 DONE 标记失败: {e}"))?;
+    Ok(target)
+}
+
+pub fn write_done_sent_marker(record: &DoneSentRecord) -> Result<PathBuf, String> {
+    write_done_sent_marker_in(&done_sent_markers_dir(), record)
+}
+
+pub fn normalize_config(cfg: &mut AppConfig) {
+    cfg.gmail_account = cfg.gmail_account.trim().to_string();
+    if cfg.poll_interval_secs < 5 {
+        cfg.poll_interval_secs = 5;
+    }
+    if cfg.context_max_messages == 0 {
+        cfg.context_max_messages = DEFAULT_CONTEXT_MAX_MESSAGES;
+    } else {
+        cfg.context_max_messages = cfg
+            .context_max_messages
+            .clamp(MIN_CONTEXT_MAX_MESSAGES, MAX_CONTEXT_MAX_MESSAGES);
+    }
+    if cfg.context_max_kb == 0 {
+        cfg.context_max_kb = DEFAULT_CONTEXT_MAX_KB;
+    } else {
+        cfg.context_max_kb = cfg
+            .context_max_kb
+            .clamp(MIN_CONTEXT_MAX_KB, MAX_CONTEXT_HARD_CAP_KB);
+    }
+    if cfg.context_quota_percent == 0 {
+        cfg.context_quota_percent = DEFAULT_CONTEXT_QUOTA_PERCENT;
+    } else {
+        cfg.context_quota_percent = cfg
+            .context_quota_percent
+            .clamp(MIN_CONTEXT_QUOTA_PERCENT, MAX_CONTEXT_QUOTA_PERCENT);
+    }
+}
+
+pub fn sanitize_path_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else if c.is_alphanumeric() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+pub fn load_config() -> AppConfig {
+    load_config_from(&config_path())
+}
+
+pub fn load_config_from(path: &Path) -> AppConfig {
+    match fs::read_to_string(path) {
+        Ok(content) => {
+            let mut cfg: AppConfig = serde_json::from_str(&content).unwrap_or_default();
+            if cfg.poll_interval_secs < 5 {
+                cfg.poll_interval_secs = 30;
+            }
+            normalize_config(&mut cfg);
+            cfg
+        }
+        Err(_) => AppConfig::default(),
+    }
+}
+
+pub fn save_config(config: &AppConfig) -> Result<(), String> {
+    save_config_to(&config_path(), config)
+}
+
+pub fn save_config_to(path: &Path, config: &AppConfig) -> Result<(), String> {
+    let mut normalized = config.clone();
+    normalize_config(&mut normalized);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("序列化配置失败: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("写入配置文件失败: {e}"))
+}
+
+pub fn load_state() -> PersistedState {
+    load_state_from(&state_path())
+}
+
+pub fn load_state_from(path: &Path) -> PersistedState {
+    let mut state: PersistedState = match fs::read_to_string(path) {
+        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+        Err(_) => PersistedState::default(),
+    };
+
+    // Reset runtime-only running_count/queued_count on startup and clear dangling project references
+    let valid_project_ids: HashSet<String> = state.projects.iter().map(|p| p.id.clone()).collect();
+    for s in &mut state.sessions {
+        s.running_count = 0;
+        s.queued_count = 0;
+        for m in &mut s.messages {
+            m.is_queued = false;
+        }
+        if s.allowed_agents.is_empty() {
+            s.allowed_agents = AgentKind::all();
+        }
+        if let Some(ref pid) = s.project_id {
+            if !valid_project_ids.contains(pid) {
+                s.project_id = None;
+            }
+        }
+    }
+
+    // Migrate legacy v3 flat messages into a single preserved session
+    if state.sessions.is_empty() && !state.messages.is_empty() {
+        let legacy_msgs = std::mem::take(&mut state.messages);
+        let created_at = legacy_msgs
+            .first()
+            .map(|m| m.timestamp.clone())
+            .unwrap_or_else(|| Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+        let updated_at = legacy_msgs
+            .last()
+            .map(|m| m.timestamp.clone())
+            .unwrap_or_else(|| created_at.clone());
+        state.sessions.push(Session {
+            id: "s-legacy".to_string(),
+            title: "历史群聊".to_string(),
+            allowed_agents: AgentKind::all(),
+            created_at,
+            updated_at,
+            messages: legacy_msgs,
+            native_sessions: HashMap::new(),
+            running_count: 0,
+            queued_count: 0,
+            project_id: None,
+        });
+    } else if !state.messages.is_empty() {
+        state.messages.clear();
+    }
+
+    state
+}
+
+pub fn save_state(state: &PersistedState) -> Result<(), String> {
+    save_state_to(&state_path(), state)
+}
+
+pub fn save_state_to(path: &Path, state: &PersistedState) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建状态目录失败: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("序列化状态失败: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("写入状态文件失败: {e}"))
+}
+
+pub fn task_log_file_path(task_id: &str) -> PathBuf {
+    let safe_id: String = task_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    resolve_data_dir()
+        .join("logs")
+        .join(format!("{safe_id}.log"))
+}
+
+pub fn write_task_log_file(task_id: &str, logs: &[String]) -> PathBuf {
+    let path = task_log_file_path(task_id);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&path, logs.join("\n"));
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ChatSender, PermissionMode, ProcessEvent, ProcessEventKind, ProcessEventStatus};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn config_roundtrip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("harness_cfg_test_{nanos}.json"));
+
+        let cfg = AppConfig {
+            gmail_account: "user@example.com".to_string(),
+            gmail_app_password: "test-app-password".to_string(),
+            deepseek_api_key: "sk-test-key".to_string(),
+            poll_interval_secs: 45,
+            permission_mode: PermissionMode::AskApproval,
+            context_max_messages: 120,
+            context_max_kb: 240,
+            context_quota_percent: 35,
+        };
+        save_config_to(&path, &cfg).unwrap();
+        let loaded = load_config_from(&path);
+        assert_eq!(loaded.gmail_account, "user@example.com");
+        assert_eq!(loaded.gmail_app_password, "test-app-password");
+        assert_eq!(loaded.deepseek_api_key, "sk-test-key");
+        assert_eq!(loaded.poll_interval_secs, 45);
+        assert_eq!(loaded.permission_mode, PermissionMode::AskApproval);
+        assert_eq!(loaded.context_max_messages, 120);
+        assert_eq!(loaded.context_max_kb, 240);
+        assert_eq!(loaded.context_quota_percent, 35);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_messages_migrate_into_session() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("harness_state_mig_{nanos}.json"));
+
+        let legacy = PersistedState {
+            processed_email_ids: HashSet::new(),
+            sent_done_tasks: HashMap::new(),
+            tasks: Vec::new(),
+            messages: vec![ChatMessage {
+                id: "m-1".to_string(),
+                sender: ChatSender::Me,
+                content: "hello legacy".to_string(),
+                timestamp: "2026-11-23 10:00:00".to_string(),
+                task_id: None,
+                attachments: Vec::new(),
+                is_status: false,
+                process_events: vec![ProcessEvent {
+                    id: "e-1".to_string(),
+                    kind: ProcessEventKind::Command,
+                    title: "Ran command: python hello.py".to_string(),
+                    detail: Some("hi".to_string()),
+                    status: ProcessEventStatus::Done,
+                    duration_ms: Some(120),
+                    timestamp: "10:00:01".to_string(),
+                }],
+                process_duration_secs: Some(2),
+                is_queued: false,
+            }],
+            sessions: Vec::new(),
+            projects: Vec::new(),
+        };
+        save_state_to(&path, &legacy).unwrap();
+        let loaded = load_state_from(&path);
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].title, "历史群聊");
+        assert_eq!(loaded.sessions[0].messages.len(), 1);
+        assert_eq!(loaded.sessions[0].messages[0].content, "hello legacy");
+        assert_eq!(loaded.sessions[0].messages[0].process_events.len(), 1);
+        assert_eq!(loaded.sessions[0].messages[0].process_duration_secs, Some(2));
+        assert!(loaded.messages.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+}

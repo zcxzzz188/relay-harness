@@ -1,0 +1,661 @@
+use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+
+pub const GMAIL_IMAP_HOST: &str = "imap.gmail.com";
+pub const GMAIL_IMAP_PORT: u16 = 993;
+pub const GMAIL_SMTP_HOST: &str = "smtp.gmail.com";
+pub const GMAIL_SMTP_PORT: u16 = 587;
+pub const GMAIL_SMTP_IMPLICIT_PORT: u16 = 465;
+pub const DEEPSEEK_ANTHROPIC_BASE_URL: &str = "https://api.deepseek.com/anthropic";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionMode {
+    Serial,
+    Parallel,
+}
+
+impl ExecutionMode {
+    pub fn as_zh(&self) -> &'static str {
+        match self {
+            ExecutionMode::Serial => "串行",
+            ExecutionMode::Parallel => "并发",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentKind {
+    Gemini,
+    Gpt,
+    DeepSeek,
+}
+
+impl AgentKind {
+    pub fn all() -> Vec<AgentKind> {
+        vec![AgentKind::Gemini, AgentKind::Gpt, AgentKind::DeepSeek]
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            AgentKind::Gemini => "Gemini",
+            AgentKind::Gpt => "GPT",
+            AgentKind::DeepSeek => "DeepSeek",
+        }
+    }
+
+    pub fn key_name(&self) -> &'static str {
+        match self {
+            AgentKind::Gemini => "Gemini",
+            AgentKind::Gpt => "Gpt",
+            AgentKind::DeepSeek => "DeepSeek",
+        }
+    }
+
+    pub fn cli_name(&self) -> &'static str {
+        match self {
+            AgentKind::Gemini => "agy",
+            AgentKind::Gpt => "codex",
+            AgentKind::DeepSeek => "claude",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EffortLevel {
+    High,
+    Medium,
+    Low,
+}
+
+impl EffortLevel {
+    pub fn as_cli_str(&self) -> &'static str {
+        match self {
+            EffortLevel::High => "high",
+            EffortLevel::Medium => "medium",
+            EffortLevel::Low => "low",
+        }
+    }
+
+    pub fn as_zh(&self) -> &'static str {
+        match self {
+            EffortLevel::High => "高",
+            EffortLevel::Medium => "中",
+            EffortLevel::Low => "低",
+        }
+    }
+
+    pub fn default_deepseek_model(&self) -> &'static str {
+        // Legacy deepseek-chat / deepseek-reasoner retired; default to deepseek-v4-pro
+        "deepseek-v4-pro"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStep {
+    pub index: usize,
+    pub agent: AgentKind,
+    pub instruction: String,
+    pub model: Option<String>,
+    pub effort: EffortLevel,
+    #[serde(default)]
+    pub effective_effort: Option<String>,
+    #[serde(default)]
+    pub auto_routed: bool,
+    /// Preserves explicit model string from DISPATCH (if any) so session-aware re-routing can honor it.
+    #[serde(default)]
+    pub explicit_model: Option<String>,
+    /// Preserves whether the step specified a protocol effort level in DISPATCH.
+    #[serde(default)]
+    pub explicit_effort: Option<EffortLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReturnFilesSpec {
+    /// Explicit file path list (absolute or relative to the session workdir).
+    Explicit(Vec<String>),
+    /// `审查所需`: let GPT review step choose the files needed for review.
+    ReviewNeeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneEmailAttachment {
+    pub file_name: String,
+    pub file_path: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    /// True for generated temporary zip bundles cleaned up after DONE email is sent.
+    #[serde(default)]
+    pub is_temp: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingEmailAttachment {
+    pub file_name: String,
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDispatchAttachment {
+    pub original_name: String,
+    pub saved_name: String,
+    pub saved_path: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub renamed_for_safety: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchTask {
+    pub task_id: String,
+    pub description: String,
+    pub mode: ExecutionMode,
+    pub steps: Vec<TaskStep>,
+    pub requirements: String,
+    pub expected_return: String,
+    pub checkpoints: String,
+    pub reply_to: String,
+    pub email_id: String,
+    /// Optional `会话` field from DISPATCH email (matched by session title).
+    #[serde(default)]
+    pub session_name: Option<String>,
+    /// Optional `项目` field from DISPATCH email (matched by exact project name for new sessions).
+    #[serde(default)]
+    pub project_name: Option<String>,
+    /// Optional `准入` field from DISPATCH email (only used when creating a new session).
+    #[serde(default)]
+    pub allowed_agents: Option<Vec<AgentKind>>,
+    /// Optional `返回文件` field from DISPATCH email (explicit paths or `审查所需`).
+    #[serde(default)]
+    pub return_files: Option<ReturnFilesSpec>,
+    /// Transient raw MIME attachments extracted from DISPATCH email before saving to disk (never persisted).
+    #[serde(skip)]
+    pub raw_attachments: Vec<IncomingEmailAttachment>,
+    /// Saved DISPATCH attachments (persisted so agent prompts, takeovers, and DONE notes preserve paths).
+    #[serde(default)]
+    pub dispatch_attachments: Vec<SavedDispatchAttachment>,
+    /// Non-blocking notes about DISPATCH attachments (e.g. 20 MB cap overflow, `.txt` safety rename).
+    #[serde(default)]
+    pub dispatch_attachment_notes: Vec<String>,
+    /// Total count of incoming DISPATCH attachments received in the email (saved + skipped).
+    #[serde(default)]
+    pub dispatch_attachment_total_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskStatus {
+    Pending,
+    Running,
+    Paused,
+    Interrupted,
+    RetryingSend,
+    SendFailed,
+    Completed,
+}
+
+impl TaskStatus {
+    pub fn as_zh(&self) -> &'static str {
+        match self {
+            TaskStatus::Pending => "等待",
+            TaskStatus::Running => "执行中",
+            TaskStatus::Paused => "已暂停",
+            TaskStatus::Interrupted => "用户中断",
+            TaskStatus::RetryingSend => "等待重试",
+            TaskStatus::SendFailed => "发信失败",
+            TaskStatus::Completed => "已完成",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedStepOutput {
+    pub step_index: usize,
+    pub agent: AgentKind,
+    pub output: String,
+    #[serde(default)]
+    pub is_review_step: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PausedTaskState {
+    pub task: DispatchTask,
+    pub session_id: String,
+    pub session_title: String,
+    #[serde(default)]
+    pub project_note: Option<String>,
+    #[serde(default)]
+    pub muse_msg_id: String,
+    /// 0-based index into `task.steps` of the step that failed and awaits takeover.
+    pub failed_step_pos: usize,
+    pub failed_agent: AgentKind,
+    pub failure_reason: String,
+    #[serde(default)]
+    pub completed_outputs: Vec<CompletedStepOutput>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    #[serde(default)]
+    pub collected_events: Vec<ProcessEvent>,
+    /// Original 1-based `step.index` values that are dedicated review steps.
+    #[serde(default)]
+    pub review_step_indices: Vec<usize>,
+    /// Summary of observed work done by the failed agent before failing (file edits / commands).
+    #[serde(default)]
+    pub partial_progress_summary: Vec<String>,
+}
+
+pub const DEFAULT_CONTEXT_MAX_MESSAGES: usize = 100;
+pub const DEFAULT_CONTEXT_MAX_KB: usize = 200;
+pub const MAX_CONTEXT_HARD_CAP_KB: usize = 300;
+pub const MIN_CONTEXT_MAX_MESSAGES: usize = 10;
+pub const MAX_CONTEXT_MAX_MESSAGES: usize = 1000;
+pub const MIN_CONTEXT_MAX_KB: usize = 16;
+pub const DEFAULT_CONTEXT_QUOTA_PERCENT: usize = 50;
+pub const MIN_CONTEXT_QUOTA_PERCENT: usize = 5;
+pub const MAX_CONTEXT_QUOTA_PERCENT: usize = 90;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingDoneEmail {
+    pub reply_to: String,
+    pub subject: String,
+    pub body: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub review_conclusion: String,
+    #[serde(default)]
+    pub has_gpt_review: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<DoneEmailAttachment>,
+    /// Optional final TaskStatus once DONE is sent (defaults to Completed; Interrupted for user-interrupted tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_status: Option<TaskStatus>,
+    /// Deterministic Message-ID for SMTP deduplication and IMAP Sent-folder delivery checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// True if sending failed with a permanent SMTP 5xx rejection (must not auto-spam on restart).
+    #[serde(default)]
+    pub permanent_failure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneSentRecord {
+    pub task_id: String,
+    pub subject: String,
+    pub sent_at: String,
+    pub via: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewVerdictRecord {
+    pub task_id: String,
+    pub session_id: String,
+    pub step_index: usize,
+    /// Strictly one of "通过" | "不通过" | "未明确".
+    pub verdict: String,
+    pub reviewer_agent: String,
+    pub reviewed_at: String,
+    pub raw_conclusion_line: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatSender {
+    Me,
+    Muse,
+    Gemini,
+    Gpt,
+    DeepSeek,
+}
+
+impl ChatSender {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ChatSender::Me => "我",
+            ChatSender::Muse => "Muse",
+            ChatSender::Gemini => "Gemini",
+            ChatSender::Gpt => "GPT",
+            ChatSender::DeepSeek => "DeepSeek",
+        }
+    }
+}
+
+impl From<AgentKind> for ChatSender {
+    fn from(kind: AgentKind) -> Self {
+        match kind {
+            AgentKind::Gemini => ChatSender::Gemini,
+            AgentKind::Gpt => ChatSender::Gpt,
+            AgentKind::DeepSeek => ChatSender::DeepSeek,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    pub file_name: String,
+    pub file_path: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub is_image: bool,
+    /// Original paths / file:// URLs matched in agent reply text (used by UI to hide redundant markdown image lines).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentUpload {
+    pub file_name: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PermissionMode {
+    FullControl,
+    AskApproval,
+}
+
+impl Default for PermissionMode {
+    fn default() -> Self {
+        PermissionMode::FullControl
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessEventKind {
+    Thinking,
+    Command,
+    FileOp,
+    ToolCall,
+    Watchdog,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessEventStatus {
+    Running,
+    Done,
+    Error,
+    Denied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessEvent {
+    pub id: String,
+    pub kind: ProcessEventKind,
+    /// Human-readable one-line summary (never raw JSON).
+    pub title: String,
+    /// Optional detailed body (full thinking content, command + output summary, path, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub status: ProcessEventStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub request_id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub agent: AgentKind,
+    pub tool_name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveStepRun {
+    pub run_id: String,
+    pub session_id: String,
+    pub task_id: String,
+    pub step_index: usize,
+    pub agent: AgentKind,
+    pub label: String,
+    pub elapsed_secs: u64,
+    #[serde(default)]
+    pub events: Vec<ProcessEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval: Option<PendingApproval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub sender: ChatSender,
+    pub content: String,
+    pub timestamp: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    /// True for transient execution status lines (e.g. "开始执行第 1 步（执行中…）"), excluded from shared context.
+    #[serde(default)]
+    pub is_status: bool,
+    /// Persisted structured process events (thinking, commands, file ops, tool calls) attached to completed agent replies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_events: Vec<ProcessEvent>,
+    /// Total elapsed execution time in seconds for this agent reply (if applicable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_duration_secs: Option<u64>,
+    /// True while this message is waiting in the per-session FIFO queue before execution starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_queued: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentNativeSession {
+    pub session_id: String,
+    #[serde(default)]
+    pub last_synced_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub allowed_agents: Vec<AgentKind>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+    /// AgentKind::key_name() -> native CLI session state for resuming without re-sending full history
+    #[serde(default)]
+    pub native_sessions: HashMap<String, AgentNativeSession>,
+    /// Runtime-only count of active tasks running inside this session
+    #[serde(default)]
+    pub running_count: usize,
+    /// Runtime-only count of tasks/messages queued behind the currently running step
+    #[serde(default)]
+    pub queued_count: usize,
+    /// Optional project ID this session belongs to (None = uncategorized session list).
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub task_id: String,
+    pub description: String,
+    pub mode: ExecutionMode,
+    pub status: TaskStatus,
+    pub current_step: String,
+    pub logs: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub pending_done: Option<PendingDoneEmail>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_state: Option<PausedTaskState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub gmail_account: String,
+    #[serde(default)]
+    pub gmail_app_password: String,
+    #[serde(default)]
+    pub deepseek_api_key: String,
+    #[serde(default = "default_poll_interval")]
+    pub poll_interval_secs: u64,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default = "default_context_max_messages")]
+    pub context_max_messages: usize,
+    #[serde(default = "default_context_max_kb")]
+    pub context_max_kb: usize,
+    #[serde(default = "default_context_quota_percent")]
+    pub context_quota_percent: usize,
+}
+
+fn default_poll_interval() -> u64 {
+    30
+}
+
+pub fn default_context_max_messages() -> usize {
+    DEFAULT_CONTEXT_MAX_MESSAGES
+}
+
+pub fn default_context_max_kb() -> usize {
+    DEFAULT_CONTEXT_MAX_KB
+}
+
+pub fn default_context_quota_percent() -> usize {
+    DEFAULT_CONTEXT_QUOTA_PERCENT
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            gmail_account: String::new(),
+            gmail_app_password: String::new(),
+            deepseek_api_key: String::new(),
+            poll_interval_secs: default_poll_interval(),
+            permission_mode: PermissionMode::FullControl,
+            context_max_messages: default_context_max_messages(),
+            context_max_kb: default_context_max_kb(),
+            context_quota_percent: default_context_quota_percent(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCapability {
+    pub agent: AgentKind,
+    pub name: String,
+    pub models: Vec<String>,
+    /// Union of all supported reasoning effort levels for this agent (lowest -> highest).
+    pub efforts: Vec<String>,
+    /// Per-model supported effort levels (when available from live query).
+    #[serde(default)]
+    pub model_efforts: HashMap<String, Vec<String>>,
+    /// Optional per-model context window size in tokens (when available from live query or cache).
+    #[serde(default)]
+    pub model_context_windows: HashMap<String, usize>,
+    pub queried_live: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModelSelection {
+    pub model: String,
+    pub effort: String,
+    #[serde(default)]
+    pub available_efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticRouterConfig {
+    #[serde(default = "default_semantic_router_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_semantic_router_agent")]
+    pub agent: String,
+    #[serde(default = "default_semantic_router_model")]
+    pub model: String,
+}
+
+fn default_semantic_router_enabled() -> bool {
+    true
+}
+
+fn default_semantic_router_agent() -> String {
+    "DeepSeek".to_string()
+}
+
+fn default_semantic_router_model() -> String {
+    "deepseek-flash".to_string()
+}
+
+impl Default for SemanticRouterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_semantic_router_enabled(),
+            agent: default_semantic_router_agent(),
+            model: default_semantic_router_model(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSettingsPayload {
+    pub capabilities: Vec<AgentCapability>,
+    /// agent name ("Gemini" | "DeepSeek" | "GPT") -> { model, effort, available_efforts }
+    pub selections: HashMap<String, AgentModelSelection>,
+    #[serde(default)]
+    pub semantic_router: SemanticRouterConfig,
+    #[serde(default = "default_watchdog_enabled")]
+    pub watchdog_enabled: bool,
+    #[serde(default = "default_llm_parser_fallback_enabled")]
+    pub llm_parser_fallback_enabled: bool,
+    pub roles_file_path: String,
+}
+
+pub fn default_watchdog_enabled() -> bool {
+    true
+}
+
+pub fn default_llm_parser_fallback_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveModelResult {
+    pub payload: ModelSettingsPayload,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendMessageResult {
+    pub session_id: String,
+    pub snapshot: AppSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSnapshot {
+    pub tasks: Vec<TaskRecord>,
+    #[serde(default)]
+    pub sessions: Vec<Session>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
+    #[serde(default)]
+    pub live_runs: Vec<LiveStepRun>,
+    pub poller_status: String,
+    pub last_poll_at: Option<String>,
+    pub config: AppConfig,
+}

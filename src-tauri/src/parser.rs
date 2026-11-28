@@ -1,0 +1,1001 @@
+use crate::models::{
+    AgentKind, DispatchTask, EffortLevel, ExecutionMode, ReturnFilesSpec, TaskStep,
+};
+use crate::router;
+
+/// Parse subject of the form `[HARNESS] <任务编号> DISPATCH`.
+/// Returns `Some(task_id)` only if subject starts with `[HARNESS]` and ends with `DISPATCH`.
+pub fn parse_dispatch_subject(subject: &str) -> Option<String> {
+    let trimmed = subject.trim();
+    if !trimmed.starts_with("[HARNESS]") {
+        return None;
+    }
+    let rest = trimmed["[HARNESS]".len()..].trim();
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    if tokens.last()?.eq_ignore_ascii_case("DISPATCH") {
+        let task_id = tokens[..tokens.len() - 1].join(" ").trim().to_string();
+        if task_id.is_empty() {
+            return None;
+        }
+        return Some(task_id);
+    }
+    None
+}
+
+/// Check if an email subject starts with `[HARNESS]` (ignoring leading whitespace).
+pub fn is_harness_subject(subject: &str) -> bool {
+    subject.trim_start().starts_with("[HARNESS]")
+}
+
+fn split_key_value<'a>(line: &'a str) -> Option<(&'a str, &'a str)> {
+    let trimmed = line.trim();
+    // Match known top-level field names followed by `：` or `:`
+    // Note: longer prefixes like `返回文件` MUST come before `返回` and `任务编号` before `任务`.
+    const FIELDS: &[&str] = &[
+        "任务编号",
+        "任务",
+        "项目",
+        "会话",
+        "准入",
+        "执行方式",
+        "步骤",
+        "要求",
+        "返回文件",
+        "返回",
+        "检查点",
+    ];
+    for field in FIELDS {
+        if let Some(rest) = trimmed.strip_prefix(field) {
+            let rest_trimmed = rest.trim_start();
+            if let Some(val) = rest_trimmed.strip_prefix('：') {
+                return Some((field, val.trim()));
+            }
+            if let Some(val) = rest_trimmed.strip_prefix(':') {
+                return Some((field, val.trim()));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_execution_mode(raw: &str) -> ExecutionMode {
+    let s = raw.trim();
+    if s.contains("并发") || s.eq_ignore_ascii_case("parallel") {
+        ExecutionMode::Parallel
+    } else {
+        ExecutionMode::Serial
+    }
+}
+
+pub(crate) enum ParsedStepAgent {
+    Explicit(AgentKind),
+    Auto,
+}
+
+struct RawParsedStep {
+    index: usize,
+    agent_spec: ParsedStepAgent,
+    instruction: String,
+    model: Option<String>,
+    effort: Option<EffortLevel>,
+}
+
+pub(crate) fn parse_agent_spec(raw: &str) -> Option<ParsedStepAgent> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "gemini" | "agy" => Some(ParsedStepAgent::Explicit(AgentKind::Gemini)),
+        "gpt" | "codex" => Some(ParsedStepAgent::Explicit(AgentKind::Gpt)),
+        "deepseek" | "claude" => Some(ParsedStepAgent::Explicit(AgentKind::DeepSeek)),
+        "自动" | "auto" => Some(ParsedStepAgent::Auto),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_effort(raw: &str) -> EffortLevel {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.contains('高') || s == "high" {
+        EffortLevel::High
+    } else if s.contains('低') || s == "low" {
+        EffortLevel::Low
+    } else {
+        EffortLevel::Medium
+    }
+}
+
+fn strip_step_number_prefix(line: &str) -> Option<(usize, &str)> {
+    let mut s = line.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    // Strip optional leading markdown list bullet or bold wrapper (`- `, `* `, `• `, `**`)
+    for bullet in ["- ", "* ", "• ", "· "] {
+        if let Some(rest) = s.strip_prefix(bullet) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    s = s.trim_start_matches('*').trim_start();
+
+    // Strip optional Chinese/English step prefix: `步骤`, `第`, `Step` / `step`
+    let mut had_word_prefix = false;
+    if let Some(rest) = s.strip_prefix("步骤") {
+        s = rest.trim_start();
+        had_word_prefix = true;
+    } else if let Some(rest) = s.strip_prefix("第") {
+        s = rest.trim_start();
+        had_word_prefix = true;
+    } else if s
+        .get(..4)
+        .map(|p| p.eq_ignore_ascii_case("step"))
+        .unwrap_or(false)
+    {
+        let after = &s[4..];
+        if after
+            .chars()
+            .next()
+            .map(|c| c.is_whitespace() || c.is_ascii_digit())
+            .unwrap_or(false)
+        {
+            s = after.trim_start();
+            had_word_prefix = true;
+        }
+    }
+
+    let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let index = s[..digit_len].parse::<usize>().ok()?;
+    let mut rest = s[digit_len..].trim_start();
+    rest = rest.trim_start_matches('*').trim_start();
+
+    // Strip optional trailing `步` (e.g. `第 1 步：`)
+    if had_word_prefix {
+        if let Some(after_bu) = rest.strip_prefix('步') {
+            rest = after_bu.trim_start();
+            rest = rest.trim_start_matches('*').trim_start();
+        }
+    }
+
+    // Strip separator after step number (`.`, `、`, `)`, `）`, `:`, `：`)
+    for sep in ['.', '、', ')', '）', ':', '：'] {
+        if let Some(stripped) = rest.strip_prefix(sep) {
+            rest = stripped.trim_start();
+            break;
+        }
+    }
+
+    if rest.is_empty() {
+        return None;
+    }
+    Some((index, rest))
+}
+
+fn parse_agent_token_flexible(raw: &str) -> Option<ParsedStepAgent> {
+    let trimmed = raw.trim().trim_matches('*').trim();
+    if let Some(spec) = parse_agent_spec(trimmed) {
+        return Some(spec);
+    }
+    // Support `agent Gemini`, `Agent: Gemini`, `agent：GPT`, `执行方：Gemini`
+    if trimmed
+        .get(..5)
+        .map(|p| p.eq_ignore_ascii_case("agent"))
+        .unwrap_or(false)
+    {
+        let rest = trimmed[5..].trim_start();
+        let after_sep = rest
+            .strip_prefix('：')
+            .or_else(|| rest.strip_prefix(':'))
+            .unwrap_or(rest)
+            .trim();
+        if let Some(spec) = parse_agent_spec(after_sep) {
+            return Some(spec);
+        }
+    }
+    for label in ["执行方", "成员", "角色"] {
+        if let Some(val) = strip_label(trimmed, label) {
+            if let Some(spec) = parse_agent_spec(val) {
+                return Some(spec);
+            }
+        }
+    }
+    None
+}
+
+fn strip_instruction_label<'a>(text: &'a str) -> Option<&'a str> {
+    for label in ["做什么", "指令", "内容", "任务", "说明"] {
+        if let Some(v) = strip_label(text, label) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_step_line(line: &str, fallback_index: usize) -> Option<RawParsedStep> {
+    let (parsed_index, after_num) = strip_step_number_prefix(line)?;
+    let index = if parsed_index > 0 {
+        parsed_index
+    } else {
+        fallback_index
+    };
+
+    // Format 1 (classic): `<Agent>：<instruction>，模型：...，推理强度：...`
+    // Also supports `agent <Agent>：<instruction>...` and semicolon separators inside `<detail>`.
+    if let Some((colon_idx, colon_len)) = after_num
+        .char_indices()
+        .find(|(_, c)| *c == '：' || *c == ':')
+        .map(|(idx, c)| (idx, c.len_utf8()))
+    {
+        let prefix = after_num[..colon_idx].trim();
+        if let Some(agent_spec) = parse_agent_token_flexible(prefix) {
+            let detail = after_num[colon_idx + colon_len..].trim();
+            let has_semicolon = detail.contains('；') || detail.contains(';');
+            let parts: Vec<&str> = if has_semicolon {
+                detail
+                    .split(|c| c == '；' || c == ';')
+                    .map(|p| p.trim())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            } else {
+                detail
+                    .split(|c| c == '，' || c == ',')
+                    .map(|p| p.trim())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            };
+
+            let mut instruction_parts = Vec::new();
+            let mut model: Option<String> = None;
+            let mut effort: Option<EffortLevel> = None;
+
+            for part in parts {
+                if let Some(m) = strip_label(part, "模型") {
+                    let mv = m.trim();
+                    if !mv.is_empty() {
+                        model = Some(mv.to_string());
+                    }
+                } else if let Some(e) = strip_label(part, "推理强度") {
+                    effort = Some(parse_effort(e));
+                } else if let Some(inst) = strip_instruction_label(part) {
+                    if !inst.is_empty() {
+                        instruction_parts.push(inst);
+                    }
+                } else {
+                    instruction_parts.push(part);
+                }
+            }
+
+            let joiner = if has_semicolon { "；" } else { "，" };
+            let instruction = instruction_parts.join(joiner).trim().to_string();
+            if !instruction.is_empty() {
+                return Some(RawParsedStep {
+                    index,
+                    agent_spec,
+                    instruction,
+                    model,
+                    effort,
+                });
+            }
+        }
+    }
+
+    // Format 2 (structured key-value, e.g. T012/T013):
+    // `步骤 1：agent Gemini；做什么：盘点项目...；模型：gemini-4-neon；推理强度：高`
+    let has_semicolon = after_num.contains('；') || after_num.contains(';');
+    let segments: Vec<&str> = if has_semicolon {
+        after_num
+            .split(|c| c == '；' || c == ';')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect()
+    } else {
+        after_num
+            .split(|c| c == '，' || c == ',')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+
+    let mut agent_spec: Option<ParsedStepAgent> = None;
+    let mut instruction_parts: Vec<&str> = Vec::new();
+    let mut model: Option<String> = None;
+    let mut effort: Option<EffortLevel> = None;
+
+    for seg in segments {
+        if agent_spec.is_none() {
+            if let Some(spec) = parse_agent_token_flexible(seg) {
+                agent_spec = Some(spec);
+                continue;
+            }
+        }
+        if let Some(m) = strip_label(seg, "模型") {
+            let mv = m.trim();
+            if !mv.is_empty() {
+                model = Some(mv.to_string());
+            }
+        } else if let Some(e) = strip_label(seg, "推理强度") {
+            effort = Some(parse_effort(e));
+        } else if let Some(inst) = strip_instruction_label(seg) {
+            if !inst.is_empty() {
+                instruction_parts.push(inst);
+            }
+        } else {
+            instruction_parts.push(seg);
+        }
+    }
+
+    let agent_spec = agent_spec?;
+    let joiner = if has_semicolon { "；" } else { "，" };
+    let instruction = instruction_parts.join(joiner).trim().to_string();
+    if instruction.is_empty() {
+        return None;
+    }
+
+    Some(RawParsedStep {
+        index,
+        agent_spec,
+        instruction,
+        model,
+        effort,
+    })
+}
+
+/// Best-effort extraction of `会话：` field from a raw DISPATCH body, used to route visible error notices
+/// into the target session even when full step parsing fails.
+pub fn extract_session_name_hint(body: &str) -> Option<String> {
+    for raw_line in body.replace("\r\n", "\n").lines() {
+        if let Some((field, value)) = split_key_value(raw_line) {
+            if field == "会话" {
+                let v = value.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strip_label<'a>(text: &'a str, label: &str) -> Option<&'a str> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix(label)?.trim_start();
+    if let Some(v) = rest.strip_prefix('：') {
+        return Some(v.trim());
+    }
+    if let Some(v) = rest.strip_prefix(':') {
+        return Some(v.trim());
+    }
+    None
+}
+
+pub(crate) fn parse_allowed_agents(raw: &str) -> Option<Vec<AgentKind>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed == "全部" || trimmed == "全选" || lower == "all" {
+        return Some(AgentKind::all());
+    }
+    let mut out = Vec::new();
+    for token in trimmed.split(|c: char| {
+        c == '、' || c == '，' || c == ',' || c == '/' || c == '|' || c == '+' || c.is_whitespace()
+    }) {
+        let t = token.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(ParsedStepAgent::Explicit(kind)) = parse_agent_spec(t) {
+            if !out.contains(&kind) {
+                out.push(kind);
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Parse DISPATCH email body according to the fixed section-4 format (plus v4 optional `会话` / `准入` fields).
+pub fn parse_dispatch_body(
+    body: &str,
+    subject_task_id: Option<&str>,
+    reply_to: Option<&str>,
+    email_id: &str,
+) -> Result<DispatchTask, String> {
+    let mut task_id = subject_task_id.unwrap_or("").trim().to_string();
+    let mut description = String::new();
+    let mut project_name: Option<String> = None;
+    let mut session_name: Option<String> = None;
+    let mut allowed_agents: Option<Vec<AgentKind>> = None;
+    let mut mode = ExecutionMode::Serial;
+    let mut raw_steps: Vec<RawParsedStep> = Vec::new();
+    let mut requirements = String::new();
+    let mut expected_return = String::new();
+    let mut return_files_raw = String::new();
+    let mut checkpoints = String::new();
+
+    let mut active_field: Option<&str> = None;
+
+    for raw_line in body.replace("\r\n", "\n").lines() {
+        let line = raw_line.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        if let Some((field, value)) = split_key_value(line) {
+            active_field = Some(field);
+            match field {
+                "任务编号" => {
+                    if !value.is_empty() {
+                        task_id = value.to_string();
+                    }
+                }
+                "任务" => append_text(&mut description, value),
+                "项目" => {
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        project_name = Some(v.to_string());
+                    }
+                }
+                "会话" => {
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        session_name = Some(v.to_string());
+                    }
+                }
+                "准入" => {
+                    if let Some(parsed) = parse_allowed_agents(value) {
+                        allowed_agents = Some(parsed);
+                    }
+                }
+                "执行方式" => mode = parse_execution_mode(value),
+                "步骤" => {
+                    if !value.is_empty() {
+                        if let Some(step) = parse_step_line(value, raw_steps.len() + 1) {
+                            raw_steps.push(step);
+                        }
+                    }
+                }
+                "要求" => append_text(&mut requirements, value),
+                "返回文件" => append_text(&mut return_files_raw, value),
+                "返回" => append_text(&mut expected_return, value),
+                "检查点" => append_text(&mut checkpoints, value),
+                _ => {}
+            }
+            continue;
+        }
+
+        // Continuation line for the active section
+        if let Some(field) = active_field {
+            let trimmed = line.trim();
+            match field {
+                "步骤" => {
+                    if let Some(step) = parse_step_line(trimmed, raw_steps.len() + 1) {
+                        raw_steps.push(step);
+                    }
+                }
+                "任务" => append_text(&mut description, trimmed),
+                "要求" => append_text(&mut requirements, trimmed),
+                "返回文件" => append_text(&mut return_files_raw, trimmed),
+                "返回" => append_text(&mut expected_return, trimmed),
+                "检查点" => append_text(&mut checkpoints, trimmed),
+                _ => {}
+            }
+        }
+    }
+
+    let return_files = parse_return_files_spec(&return_files_raw);
+
+    let is_single_step = raw_steps.len() == 1;
+    let steps: Vec<TaskStep> = raw_steps
+        .into_iter()
+        .map(|raw| {
+            let explicit = match raw.agent_spec {
+                ParsedStepAgent::Explicit(kind) => Some(kind),
+                ParsedStepAgent::Auto => None,
+            };
+            // For single-step tasks include task description; for multi-step tasks route each step by its own text
+            // so a combined description like "实现并验收" doesn't misroute coding steps to GPT.
+            let desc_ctx = if is_single_step {
+                description.as_str()
+            } else {
+                ""
+            };
+            let decision = router::route_with_allowed(
+                explicit,
+                &raw.instruction,
+                desc_ctx,
+                raw.model.as_deref(),
+                raw.effort,
+                allowed_agents.as_deref(),
+            );
+            TaskStep {
+                index: raw.index,
+                agent: decision.agent,
+                instruction: raw.instruction,
+                model: decision.model,
+                effort: raw.effort.unwrap_or(EffortLevel::Medium),
+                effective_effort: decision.effective_effort,
+                auto_routed: decision.auto_routed,
+                explicit_model: raw.model,
+                explicit_effort: raw.effort,
+            }
+        })
+        .collect();
+
+    if task_id.is_empty() {
+        return Err("无法解析任务编号".to_string());
+    }
+    if steps.is_empty() {
+        return Err(format!("任务 {task_id} 未解析到任何有效步骤"));
+    }
+
+    let reply_addr = reply_to
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+
+    Ok(DispatchTask {
+        task_id,
+        description,
+        mode,
+        steps,
+        requirements,
+        expected_return,
+        checkpoints,
+        reply_to: reply_addr,
+        email_id: email_id.to_string(),
+        session_name,
+        project_name,
+        allowed_agents,
+        return_files,
+        raw_attachments: Vec::new(),
+        dispatch_attachments: Vec::new(),
+        dispatch_attachment_notes: Vec::new(),
+        dispatch_attachment_total_count: 0,
+    })
+}
+
+/// Parse optional `返回文件` field text supporting:
+/// - `审查所需` -> `Some(ReturnFilesSpec::ReviewNeeded)`
+/// - Path list separated by `、`, `，`, `,`, `;`, `；`, whitespace, or newlines -> `Some(ReturnFilesSpec::Explicit(...))`
+/// - Empty or `无` / `none` -> `None`
+pub fn parse_return_files_spec(raw: &str) -> Option<ReturnFilesSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "无"
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+    if trimmed == "审查所需"
+        || trimmed.eq_ignore_ascii_case("review")
+        || trimmed.eq_ignore_ascii_case("review_needed")
+    {
+        return Some(ReturnFilesSpec::ReviewNeeded);
+    }
+
+    let mut paths = Vec::new();
+    for line in trimmed.replace("\r\n", "\n").lines() {
+        let mut l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        // Strip leading markdown/list bullet prefixes: `- `, `* `, `• `, `1. `, `1、`
+        l = strip_list_prefix(l);
+        if l.is_empty() {
+            continue;
+        }
+        for token in split_path_tokens(l) {
+            let cleaned = token
+                .trim()
+                .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '<' | '>'));
+            if cleaned.is_empty() || cleaned == "无" {
+                continue;
+            }
+            if !paths.iter().any(|p: &String| p == cleaned) {
+                paths.push(cleaned.to_string());
+            }
+        }
+    }
+
+    if paths.is_empty() {
+        None
+    } else {
+        Some(ReturnFilesSpec::Explicit(paths))
+    }
+}
+
+fn strip_list_prefix(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    for p in ["- ", "* ", "• ", "· "] {
+        if let Some(rest) = trimmed.strip_prefix(p) {
+            return rest.trim_start();
+        }
+    }
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 {
+        let rest = &trimmed[digit_len..];
+        for sep in [". ", "、", ") ", "）"] {
+            if let Some(after) = rest.strip_prefix(sep) {
+                return after.trim_start();
+            }
+        }
+    }
+    trimmed
+}
+
+/// Split a single line into path tokens separated by `、`, `，`, `,`, `;`, `；`, or whitespace,
+/// while preserving quoted spans (e.g. `"my dir/file.txt"`).
+fn split_path_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+
+    for ch in line.chars() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' || ch == '`' {
+            in_quote = Some(ch);
+            continue;
+        }
+        if matches!(ch, '、' | '，' | ',' | ';' | '；') || ch.is_whitespace() {
+            let t = cur.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        out.push(t.to_string());
+    }
+    out
+}
+
+fn append_text(target: &mut String, line: &str) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !target.is_empty() {
+        target.push('\n');
+    }
+    target.push_str(trimmed);
+}
+
+pub fn format_done_subject(task_id: &str) -> String {
+    format!("[HARNESS] {task_id} DONE")
+}
+
+pub fn format_done_body(
+    task_id: &str,
+    summary: &str,
+    artifact_location: &str,
+    review_conclusion: &str,
+    attachments_line: &str,
+    omitted_files: &[String],
+    notes: &str,
+) -> String {
+    let att_text = if attachments_line.trim().is_empty() {
+        "无"
+    } else {
+        attachments_line.trim()
+    };
+    let mut body = format!(
+        "任务编号：{task_id}\n结果摘要：{summary}\n产物位置：{artifact_location}\n审查结论：{review_conclusion}\n附件：{att_text}"
+    );
+    if !omitted_files.is_empty() {
+        body.push_str("\n其余文件（超出 20 MB 附件上限，按路径列出）：");
+        for p in omitted_files {
+            body.push_str(&format!("\n- {p}"));
+        }
+    }
+    body.push_str(&format!("\n备注：{notes}"));
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subject_parsing() {
+        assert_eq!(
+            parse_dispatch_subject("[HARNESS] T001 DISPATCH"),
+            Some("T001".to_string())
+        );
+        assert_eq!(
+            parse_dispatch_subject("  [HARNESS]   T000   DISPATCH  "),
+            Some("T000".to_string())
+        );
+        assert_eq!(parse_dispatch_subject("[HARNESS] T001 DONE"), None);
+        assert_eq!(parse_dispatch_subject("普通邮件"), None);
+    }
+
+    #[test]
+    fn full_dispatch_parsing() {
+        let body = r#"
+任务编号：  T001
+任务：实现登录页组件
+执行方式：  串行
+步骤：
+  1. Gemini：编写登录表单代码，模型：gemini-3.8-flash，推理强度：高
+  2. GPT：审查代码质量，模型：gpt-6.1-sol，推理强度：中
+  3. DeepSeek：补齐单元测试，推理强度：低
+要求：不引入新依赖
+返回：修改文件路径和摘要
+检查点：10m / 20m / 30m
+"#;
+
+        let task = parse_dispatch_body(body, Some("T001"), Some("muse@example.com"), "msg-1")
+            .expect("should parse dispatch body");
+
+        assert_eq!(task.task_id, "T001");
+        assert_eq!(task.description, "实现登录页组件");
+        assert_eq!(task.mode, ExecutionMode::Serial);
+        assert_eq!(task.steps.len(), 3);
+
+        assert_eq!(task.steps[0].agent, AgentKind::Gemini);
+        assert_eq!(task.steps[0].instruction, "编写登录表单代码");
+        assert_eq!(task.steps[0].model.as_deref(), Some("gemini-3.8-flash"));
+        assert_eq!(task.steps[0].effort, EffortLevel::High);
+
+        assert_eq!(task.steps[1].agent, AgentKind::Gpt);
+        assert_eq!(task.steps[1].instruction, "审查代码质量");
+        assert_eq!(task.steps[1].model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(task.steps[1].effort, EffortLevel::Medium);
+
+        assert_eq!(task.steps[2].agent, AgentKind::DeepSeek);
+        assert_eq!(task.steps[2].instruction, "补齐单元测试");
+        assert!(task.steps[2].model.is_some());
+        assert_eq!(task.steps[2].effort, EffortLevel::Low);
+        assert!(!task.steps[2].auto_routed);
+
+        assert_eq!(task.requirements, "不引入新依赖");
+        assert_eq!(task.expected_return, "修改文件路径和摘要");
+        assert_eq!(task.checkpoints, "10m / 20m / 30m");
+        assert_eq!(task.reply_to, "muse@example.com");
+    }
+
+    #[test]
+    fn parallel_and_ascii_punctuation() {
+        let body = "任务编号: T002\n任务: 调研两个方案\n执行方式: 并发\n步骤:\n1、Gemini: 调研方案A, 模型: gemini-4, 推理强度: 高\n2. DeepSeek: 调研方案B, 模型: deepseek-chat, 推理强度: 中\n要求: 简洁\n返回: 结论\n检查点: 5m\n";
+        let task = parse_dispatch_body(body, None, None, "msg-2").unwrap();
+        assert_eq!(task.task_id, "T002");
+        assert_eq!(task.mode, ExecutionMode::Parallel);
+        assert_eq!(task.steps.len(), 2);
+        assert_eq!(task.steps[1].model.as_deref(), Some("deepseek-chat"));
+    }
+
+    #[test]
+    fn done_format_exact() {
+        assert_eq!(format_done_subject("T001"), "[HARNESS] T001 DONE");
+        let body = format_done_body(
+            "T001",
+            "已完成测试任务",
+            "D:\\workspace",
+            "PASS（GPT 已验收）",
+            "无",
+            &[],
+            "无",
+        );
+        assert_eq!(
+            body,
+            "任务编号：T001\n结果摘要：已完成测试任务\n产物位置：D:\\workspace\n审查结论：PASS（GPT 已验收）\n附件：无\n备注：无"
+        );
+
+        let body_with_att = format_done_body(
+            "T002",
+            "完成",
+            "D:\\proj",
+            "PASS（GPT 已验收）",
+            "review.zip（2.1 MB）",
+            &["assets/big.bin".to_string()],
+            "无",
+        );
+        assert!(body_with_att.contains("附件：review.zip（2.1 MB）"));
+        assert!(body_with_att.contains("- assets/big.bin"));
+    }
+
+    #[test]
+    fn auto_routed_steps_parsing() {
+        let body = r#"
+任务编号：T003
+任务：实现并验收核心模块
+执行方式：串行
+步骤：
+  1. 自动：写个冒泡排序，推理强度：中
+  2. 自动：用动态规划解背包问题，推理强度：高
+  3. 自动：审查这段代码有没有 bug，推理强度：中
+要求：保持简洁
+返回：摘要
+检查点：10m
+"#;
+        let task = parse_dispatch_body(body, Some("T003"), None, "msg-3").unwrap();
+        assert_eq!(task.steps.len(), 3);
+
+        let (gemini_eff_unused, gemini_expected_model) =
+            router::resolve_effort_and_model(AgentKind::Gemini, Some(EffortLevel::Medium));
+        let _ = gemini_eff_unused;
+        assert_eq!(task.steps[0].agent, AgentKind::Gemini);
+        assert_eq!(task.steps[0].model, gemini_expected_model);
+        assert!(task.steps[0].auto_routed);
+
+        assert_eq!(task.steps[1].agent, AgentKind::DeepSeek);
+        assert!(task.steps[1].model.is_some());
+        assert!(task.steps[1].auto_routed);
+
+        assert_eq!(task.steps[2].agent, AgentKind::Gpt);
+        assert!(task.steps[2].model.is_some());
+        assert_eq!(task.steps[2].effective_effort.as_deref(), Some("medium"));
+        assert!(task.steps[2].auto_routed);
+    }
+
+    #[test]
+    fn dispatch_with_session_and_allowed_agents() {
+        let body = r#"
+任务编号：T004
+会话：登录模块开发
+准入：Gemini、GPT
+任务：实现并审查登录校验
+执行方式：串行
+步骤：
+  1. 自动：用动态规划优化校验流程
+  2. GPT：审查登录逻辑
+要求：简洁
+返回：摘要
+"#;
+        let task = parse_dispatch_body(body, Some("T004"), None, "msg-4").unwrap();
+        assert_eq!(task.session_name.as_deref(), Some("登录模块开发"));
+        assert_eq!(
+            task.allowed_agents,
+            Some(vec![AgentKind::Gemini, AgentKind::Gpt])
+        );
+        // DeepSeek is not allowed, so step 1 falls back to allowed default Gemini
+        assert_eq!(task.steps[0].agent, AgentKind::Gemini);
+        assert_eq!(task.steps[1].agent, AgentKind::Gpt);
+        assert_eq!(task.return_files, None);
+    }
+
+    #[test]
+    fn dispatch_return_files_parsing() {
+        // 1. Explicit mixed delimiters (顿号、逗号、空格、换行)
+        let body_explicit = r#"
+任务编号：T010
+任务：修复解析器
+执行方式：串行
+步骤：
+  1. Gemini：修改代码
+返回：摘要
+返回文件：src/lib.rs、Cargo.toml, src/parser.rs src/mail.rs
+  - docs/spec.md
+  - "my dir/note.txt"
+"#;
+        let t1 = parse_dispatch_body(body_explicit, Some("T010"), None, "m10").unwrap();
+        assert_eq!(t1.expected_return, "摘要");
+        assert_eq!(
+            t1.return_files,
+            Some(ReturnFilesSpec::Explicit(vec![
+                "src/lib.rs".to_string(),
+                "Cargo.toml".to_string(),
+                "src/parser.rs".to_string(),
+                "src/mail.rs".to_string(),
+                "docs/spec.md".to_string(),
+                "my dir/note.txt".to_string(),
+            ]))
+        );
+
+        // 2. ReviewNeeded (`审查所需`)
+        let body_review = "任务编号：T011\n任务：实现并评审\n执行方式：串行\n步骤：\n1. Gemini：写代码\n2. GPT：检查代码\n返回文件：审查所需\n";
+        let t2 = parse_dispatch_body(body_review, Some("T011"), None, "m11").unwrap();
+        assert_eq!(t2.return_files, Some(ReturnFilesSpec::ReviewNeeded));
+
+        // 3. Omitted -> None
+        let body_none = "任务编号：T012\n任务：简单查询\n步骤：\n1. Gemini：回答\n";
+        let t3 = parse_dispatch_body(body_none, Some("T012"), None, "m12").unwrap();
+        assert_eq!(t3.return_files, None);
+        assert_eq!(t3.project_name, None);
+    }
+
+    #[test]
+    fn dispatch_project_field_parsing() {
+        let body = "任务编号：T015\n项目：demo-project\n会话：前端重构\n任务：测试\n步骤：\n1. Gemini：检查目录\n";
+        let task = parse_dispatch_body(body, Some("T015"), None, "m15").unwrap();
+        assert_eq!(task.project_name.as_deref(), Some("demo-project"));
+        assert_eq!(task.session_name.as_deref(), Some("前端重构"));
+
+        let body_proj_only = "任务编号: T016\n项目: my-proj\n任务: 测试\n步骤:\n1. Gemini: 检查\n";
+        let task2 = parse_dispatch_body(body_proj_only, Some("T016"), None, "m16").unwrap();
+        assert_eq!(task2.project_name.as_deref(), Some("my-proj"));
+        assert_eq!(task2.session_name, None);
+    }
+
+    #[test]
+    fn dispatch_t013_structured_step_format_and_variants() {
+        let body = r#"任务编号：T013
+任务：长任务“以撒局域网联机”第 1 轮（T012 未被取走，重发）。目标：两台电脑通过局域网稳定联机玩 The Binding of Isaac: Rebirth。Codex 之前做过联机组件但没做通。先盘点项目现状（Codex 的代码 + T011 可能留下的改动），弄清联机链路通到哪一步、还缺什么；然后继续开发，优先把 host+join 同一局跑通。
+项目：The.Binding.of.Isaac.Rebirth
+会话：以撒联机开发
+准入：Gemini、GPT
+执行方式：串行
+步骤：
+步骤 1：agent Gemini；做什么：盘点项目现有代码并继续开发联机组件，推进到下一个可验证的状态；模型：gemini-4-neon；推理强度：高
+步骤 2：agent GPT；做什么：审查步骤 1 的改动，给出审查结论（通过/不通过 + 理由）；模型：gpt-6.2-sol；推理强度：中
+要求：只做任务要求的事，不额外加功能；改动要能编译/运行，不要留半截代码。
+返回：现状小结 + 本轮改了什么 + 联机链路现在通到哪一步 + 还差什么。
+返回文件：审查所需
+检查点：15:50 / 16:20 / 16:50"#;
+
+        let task = parse_dispatch_body(body, Some("T013"), Some("user@example.com"), "uid:1:348")
+            .expect("T013 structured step format should parse");
+        assert_eq!(task.task_id, "T013");
+        assert_eq!(task.project_name.as_deref(), Some("The.Binding.of.Isaac.Rebirth"));
+        assert_eq!(task.session_name.as_deref(), Some("以撒联机开发"));
+        assert_eq!(
+            task.allowed_agents,
+            Some(vec![AgentKind::Gemini, AgentKind::Gpt])
+        );
+        assert_eq!(task.mode, ExecutionMode::Serial);
+        assert_eq!(task.return_files, Some(ReturnFilesSpec::ReviewNeeded));
+        assert_eq!(task.checkpoints, "15:50 / 16:20 / 16:50");
+        assert_eq!(task.steps.len(), 2);
+
+        assert_eq!(task.steps[0].index, 1);
+        assert_eq!(task.steps[0].agent, AgentKind::Gemini);
+        assert_eq!(
+            task.steps[0].instruction,
+            "盘点项目现有代码并继续开发联机组件，推进到下一个可验证的状态"
+        );
+        assert_eq!(task.steps[0].model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(task.steps[0].effort, EffortLevel::High);
+
+        assert_eq!(task.steps[1].index, 2);
+        assert_eq!(task.steps[1].agent, AgentKind::Gpt);
+        assert_eq!(
+            task.steps[1].instruction,
+            "审查步骤 1 的改动，给出审查结论（通过/不通过 + 理由）"
+        );
+        assert_eq!(task.steps[1].model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(task.steps[1].effort, EffortLevel::Medium);
+
+        // Variant forms: `第 1 步`, `Step 2`, `agent: DeepSeek`, bullet prefix
+        let variant_body = r#"任务编号：T014
+会话：测试变体
+步骤：
+- 第 1 步：agent: Gemini; 做什么: 初始化项目; 模型: gemini-4-neon; 推理强度: 低
+* Step 2: DeepSeek：写总结，推理强度：中
+"#;
+        let t2 = parse_dispatch_body(variant_body, Some("T014"), None, "m14").unwrap();
+        assert_eq!(t2.steps.len(), 2);
+        assert_eq!(t2.steps[0].agent, AgentKind::Gemini);
+        assert_eq!(t2.steps[0].instruction, "初始化项目");
+        assert_eq!(t2.steps[0].effort, EffortLevel::Low);
+        assert_eq!(t2.steps[1].agent, AgentKind::DeepSeek);
+        assert_eq!(t2.steps[1].instruction, "写总结");
+        assert_eq!(t2.steps[1].effort, EffortLevel::Medium);
+
+        // Session hint helper works even when steps are missing
+        assert_eq!(
+            extract_session_name_hint("任务编号：T099\n会话：以撒联机开发\n步骤：\n坏格式"),
+            Some("以撒联机开发".to_string())
+        );
+    }
+}

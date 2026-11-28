@@ -1,0 +1,21 @@
+# Dependencies & Build outputs
+node_modules/
+dist/
+target/
+src-tauri/target/
+
+# Local secrets & runtime config / state (NEVER commit)
+harness.config.json
+harness.state.json
+*.local.json
+.env
+.env.*
+
+# Runtime markers, logs, attachments & OS files
+done_sent/
+logs/
+attachments/
+harness_panic.log
+*.log
+.DS_Store
+Thumbs.db
