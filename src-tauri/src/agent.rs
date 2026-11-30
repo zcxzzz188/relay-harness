@@ -1308,12 +1308,62 @@ struct InvocationSpec {
     envs: HashMap<String, String>,
     stdin_prompt: Option<String>,
     effective_model: Option<String>,
+    model_source: &'static str,
     effective_effort: String,
     resume_session_id: Option<String>,
     image_paths: Vec<PathBuf>,
     codex_output_file: Option<PathBuf>,
     temp_context_file: Option<PathBuf>,
     protocol: ProtocolMode,
+}
+
+fn model_source(step: &TaskStep) -> &'static str {
+    if step.explicit_model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        "邮件明确指定"
+    } else {
+        "路由配置默认值"
+    }
+}
+
+fn codex_response_model(response: &Value) -> Option<&str> {
+    response.pointer("/result/model").and_then(Value::as_str).filter(|m| !m.trim().is_empty())
+}
+
+fn model_context(prompt: &str, actual: Option<&str>) -> String {
+    format!("本次会话实际执行模型：{}\n{prompt}", actual.unwrap_or("未提供"))
+}
+
+fn model_audit_note(spec: &InvocationSpec, actual: Option<&str>, available: Option<&Value>) -> String {
+    let available = available.and_then(Value::as_array).map(|items| {
+        let ids: Vec<&str> = items.iter()
+            .filter_map(|item| item.get("modelId").and_then(Value::as_str)).collect();
+        serde_json::to_string(&ids).unwrap_or_default()
+    }).unwrap_or_else(|| "执行端未提供".to_string());
+    format!("要求模型：{}（来源：{}）；实际模型：{}；可用列表：{}",
+        spec.effective_model.as_deref().unwrap_or("未指定"),
+        if spec.effective_model.is_some() { spec.model_source } else { "执行端默认值" },
+        actual.unwrap_or("执行端未提供"), available)
+}
+
+fn model_fallback_note(spec: &InvocationSpec, step_index: usize, cli: &str, fallback: &str) -> String {
+    format!("步骤 {step_index} 模型 \"{}\" 在 {cli} 上不可用，已自动回退为 {fallback}；{}",
+        spec.effective_model.as_deref().unwrap_or("未知模型"), model_audit_note(spec, None, None))
+}
+
+fn record_model_audit(hooks: &StepHooks, ctx: &WatchdogRunContext, note: String) {
+    hooks.emit_log(note.clone());
+    ctx.record_action_note(note);
+}
+
+fn acp_model_selection(res: &Value, spec: &InvocationSpec, hooks: &StepHooks,
+    ctx: &WatchdogRunContext) -> Option<String> {
+    let chosen = pick_acp_model_id(res, spec.effective_model.as_deref(), &spec.effective_effort);
+    if spec.effective_model.is_some() && chosen.is_none() {
+        let actual = res.pointer("/models/currentModelId").and_then(Value::as_str);
+        record_model_audit(hooks, ctx, format!("[模型警告] {}；最终使用默认模型",
+            model_audit_note(spec, actual, res.pointer("/models/availableModels"))));
+    }
+    chosen
 }
 
 fn build_invocation(
@@ -1353,6 +1403,7 @@ fn build_invocation(
                     envs,
                     stdin_prompt: Some(prompt.to_string()),
                     effective_model: requested_model,
+                model_source: model_source(step),
                     effective_effort: cli_effort,
                     resume_session_id: resume_session_id
                         .map(|s| s.trim().to_string())
@@ -1417,6 +1468,7 @@ fn build_invocation(
                 envs,
                 stdin_prompt: None,
                 effective_model: requested_model,
+                model_source: model_source(step),
                 effective_effort: cli_effort,
                 resume_session_id: resume_session_id
                     .map(|s| s.trim().to_string())
@@ -1436,6 +1488,7 @@ fn build_invocation(
                     envs,
                     stdin_prompt: Some(prompt.to_string()),
                     effective_model: requested_model,
+                model_source: model_source(step),
                     effective_effort: cli_effort,
                     resume_session_id: resume_session_id
                         .map(|s| s.trim().to_string())
@@ -1506,8 +1559,9 @@ fn build_invocation(
             Ok(InvocationSpec {
                 args,
                 envs,
-                stdin_prompt: Some(prompt.to_string()),
+                stdin_prompt: Some(model_context(prompt, None)),
                 effective_model: requested_model,
+                model_source: model_source(step),
                 effective_effort: cli_effort,
                 resume_session_id: resume_session_id
                     .map(|s| s.trim().to_string())
@@ -1593,6 +1647,7 @@ fn build_invocation(
                 envs,
                 stdin_prompt: Some(prompt.to_string()),
                 effective_model: Some(model_name),
+                model_source: model_source(step),
                 effective_effort: cli_effort,
                 resume_session_id: resume_session_id
                     .map(|s| s.trim().to_string())
@@ -1921,6 +1976,10 @@ async fn spawn_stream_cli(
         }
     }
 
+    if agent == AgentKind::Gpt {
+        record_model_audit(hooks, &wd_ctx, model_audit_note(spec, None, None));
+    }
+
     let mut process_events = collector.into_events();
     process_events.extend(wd_ctx.take_watchdog_events());
 
@@ -2239,6 +2298,8 @@ async fn spawn_agy_acp(
     let mut current_thought_id: Option<String> = None;
     let mut prompt_succeeded = false;
     let mut rpc_error: Option<String> = None;
+    let mut actual_model: Option<String> = None;
+    let mut pending_model: Option<String> = None;
     let prompt_text = spec.stdin_prompt.as_deref().unwrap_or("").to_string();
     let wd_str = workdir.display().to_string();
     let stdout_opt = child.stdout.take();
@@ -2456,12 +2517,10 @@ async fn spawn_agy_acp(
                                 hooks.emit_native_session_id(&sid);
                             }
                             session_id = Some(sid.clone());
-                            let chosen_model = pick_acp_model_id(
-                                res,
-                                spec.effective_model.as_deref(),
-                                &spec.effective_effort,
-                            );
+                            actual_model = res.pointer("/models/currentModelId").and_then(Value::as_str).map(str::to_string);
+                            let chosen_model = acp_model_selection(res, spec, hooks, &wd_for_read);
                             if let Some(mid) = chosen_model {
+                                pending_model = Some(mid.clone());
                                 write_json_line(
                                     &mut stdin,
                                     &json!({
@@ -2481,7 +2540,7 @@ async fn spawn_agy_acp(
                                         "method": "session/prompt",
                                         "params": {
                                             "sessionId": sid,
-                                            "prompt": [{ "type": "text", "text": prompt_text }]
+                                            "prompt": [{ "type": "text", "text": model_context(&prompt_text, actual_model.as_deref()) }]
                                         }
                                     }),
                                 )
@@ -2503,12 +2562,10 @@ async fn spawn_agy_acp(
                                 hooks.emit_native_session_id(&sid);
                             }
                             session_id = Some(sid.clone());
-                            let chosen_model = pick_acp_model_id(
-                                res,
-                                spec.effective_model.as_deref(),
-                                &spec.effective_effort,
-                            );
+                            actual_model = res.pointer("/models/currentModelId").and_then(Value::as_str).map(str::to_string);
+                            let chosen_model = acp_model_selection(res, spec, hooks, &wd_for_read);
                             if let Some(mid) = chosen_model {
+                                pending_model = Some(mid.clone());
                                 write_json_line(
                                     &mut stdin,
                                     &json!({
@@ -2528,7 +2585,7 @@ async fn spawn_agy_acp(
                                         "method": "session/prompt",
                                         "params": {
                                             "sessionId": sid,
-                                            "prompt": [{ "type": "text", "text": prompt_text }]
+                                            "prompt": [{ "type": "text", "text": model_context(&prompt_text, actual_model.as_deref()) }]
                                         }
                                     }),
                                 )
@@ -2536,6 +2593,13 @@ async fn spawn_agy_acp(
                             }
                         }
                         Some(3) => {
+                            if let Some(err) = val.get("error") {
+                                rpc_error = Some(format!("agy acp session/set_model 失败: {err}"));
+                                break;
+                            }
+                            actual_model = pending_model.take();
+                            record_model_audit(hooks, &wd_for_read,
+                                model_audit_note(spec, actual_model.as_deref(), None));
                             let sid = session_id.clone().unwrap_or_default();
                             write_json_line(
                                 &mut stdin,
@@ -2545,7 +2609,7 @@ async fn spawn_agy_acp(
                                     "method": "session/prompt",
                                     "params": {
                                         "sessionId": sid,
-                                        "prompt": [{ "type": "text", "text": prompt_text }]
+                                        "prompt": [{ "type": "text", "text": model_context(&prompt_text, actual_model.as_deref()) }]
                                     }
                                 }),
                             )
@@ -3021,8 +3085,11 @@ async fn spawn_codex_app_server(
                             }
                             thread_id = Some(tid.clone());
 
+                            let actual_model = codex_response_model(&val);
+                            record_model_audit(hooks, &wd_for_read,
+                                model_audit_note(spec, actual_model, None));
                             let mut input_items =
-                                vec![json!({ "type": "text", "text": prompt_text })];
+                                vec![json!({ "type": "text", "text": model_context(&prompt_text, actual_model) })];
                             for img in &spec.image_paths {
                                 input_items.push(json!({
                                     "type": "localImage",
@@ -3808,18 +3875,8 @@ where
     };
 
     if let Some(fb_model) = fallback_override {
-        let prev_model = primary_spec
-            .effective_model
-            .as_deref()
-            .unwrap_or("未知模型");
         let fb_label = fb_model.as_deref().unwrap_or("工具默认模型");
-        let note = format!(
-            "步骤 {} 模型 \"{}\" 在 {} 上不可用，已自动回退为 {}",
-            step.index,
-            prev_model,
-            step.agent.cli_name(),
-            fb_label
-        );
+        let note = model_fallback_note(&primary_spec, step.index, step.agent.cli_name(), fb_label);
         log(format!("[模型回退] {note}"));
 
         let fallback_spec = build_invocation(
@@ -3905,6 +3962,124 @@ mod tests {
             auto_routed: false,
             explicit_model: None,
             explicit_effort: None,
+        }
+    }
+
+    #[test]
+    fn acp_missing_model_records_warning_and_done_note() {
+        let step = mk_step(AgentKind::Gemini, Some("gpt-9.9-fake"), EffortLevel::Medium, None);
+        let spec = build_invocation(&step, "hello", &AppConfig::default(), None, None, None, &[], &[]).unwrap();
+        for res in [
+            json!({"models":{"availableModels":[{"modelId":"gemini-real"}],"currentModelId":"gemini-real"}}),
+            json!({"models":{"availableModels":[]}}),
+            json!({}),
+        ] {
+            assert_eq!(pick_acp_model_id(&res, Some("gpt-9.9-fake"), "medium"), None);
+            let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured = logs.clone();
+            let hooks = StepHooks { on_log: Some(Arc::new(move |msg| captured.lock().unwrap().push(msg))), ..StepHooks::default() };
+            let ctx = WatchdogRunContext::new("model test".into());
+            assert_eq!(acp_model_selection(&res, &spec, &hooks, &ctx), None);
+            let notes = ctx.take_action_notes();
+            assert_eq!(*logs.lock().unwrap(), notes);
+            assert_eq!(notes.len(), 1);
+            for expected in ["模型警告", "要求模型：gpt-9.9-fake", "实际模型：", "可用列表：", "最终使用默认模型", "路由配置默认值"] {
+                assert!(notes[0].contains(expected), "{}", notes[0]);
+            }
+            if res.pointer("/models/availableModels").is_none() {
+                assert!(notes[0].contains("可用列表：执行端未提供"));
+            } else if res.pointer("/models/availableModels").unwrap().as_array().unwrap().is_empty() {
+                assert!(notes[0].contains("可用列表：[]"));
+            } else {
+                assert!(notes[0].contains("gemini-real"));
+            }
+        }
+    }
+
+    #[test]
+    fn gpt_model_audit_never_claims_requested_model_as_actual() {
+        let mut step = mk_step(AgentKind::Gpt, Some("gpt-9.9-fake"), EffortLevel::Medium, None);
+        step.explicit_model = step.model.clone();
+        for permission_mode in [PermissionMode::FullControl, PermissionMode::AskApproval] {
+            let cfg = AppConfig { permission_mode, ..AppConfig::default() };
+            for resume in [None, Some("test-session")] {
+                let spec = build_invocation(&step, "hello", &cfg, None, None, resume, &[], &[]).unwrap();
+                assert_eq!(spec.model_source, "邮件明确指定");
+                let note = model_fallback_note(&spec, 1, "codex", "工具默认模型");
+                assert!(note.contains("已自动回退为 工具默认模型"));
+                assert!(note.contains("要求模型：gpt-9.9-fake（来源：邮件明确指定）"));
+                assert!(note.contains("实际模型：执行端未提供；可用列表：执行端未提供"));
+                assert!(!note.contains("实际模型：gpt-9.9-fake"));
+                let fallback = build_invocation(&step, "hello", &cfg, Some(None), None, None, &[], &[]).unwrap();
+                assert!(model_audit_note(&fallback, None, None).contains("要求模型：未指定（来源：执行端默认值）"));
+                if spec.protocol == ProtocolMode::StreamCli {
+                    assert_eq!(spec.stdin_prompt.as_deref(), Some("本次会话实际执行模型：未提供\nhello"));
+                }
+                let response = json!({"result":{"thread":{"id":"test"},"model":"server-model"}});
+                assert_eq!(model_context("hello", codex_response_model(&response)), "本次会话实际执行模型：server-model\nhello");
+                assert_eq!(codex_response_model(&json!({"result":{"thread":{"id":"test"}}})), None);
+                assert!(is_model_unavailable_error("model gpt-9.9-fake not found"));
+            }
+        }
+    }
+
+    // Protocol fixtures verify the prompt received by the child, not only a formatting helper.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn model_identity_protocol_new_and_resume() {
+        for agent in [AgentKind::Gemini, AgentKind::Gpt] {
+            for resume in [None, Some("resume-model-test")] {
+                let step = mk_step(agent, Some("requested-model"), EffortLevel::Medium, None);
+                let cfg = AppConfig { permission_mode: PermissionMode::AskApproval, ..AppConfig::default() };
+                let mut spec = build_invocation(&step, "hello", &cfg, None, None, resume, &[], &[]).unwrap();
+                let script = if agent == AgentKind::Gemini {
+                    r#"
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+while ($line = [Console]::ReadLine()) {
+ $r = $line | ConvertFrom-Json
+ switch ($r.method) {
+  'initialize' { '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  {$_ -in 'session/new','session/resume'} {
+   @{jsonrpc='2.0';id=$r.id;result=@{sessionId='acp-model-test';models=@{currentModelId='server-default';availableModels=@(@{modelId='other-model'})}}} | ConvertTo-Json -Depth 8 -Compress
+  }
+  'session/prompt' {
+   if ($r.params.prompt[0].text -ne "本次会话实际执行模型：server-default`nhello") { throw 'wrong ACP model prefix' }
+   '{"jsonrpc":"2.0","id":4,"result":{}}'
+   exit
+  }
+  'session/set_model' { throw 'missing model must use default' }
+ }
+}
+"#
+                } else {
+                    r#"
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+while ($line = [Console]::ReadLine()) {
+ $r = $line | ConvertFrom-Json
+ switch ($r.method) {
+  'initialize' { '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  {$_ -in 'thread/start','thread/resume'} { '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"codex-model-test"},"model":"server-model"}}' }
+  'turn/start' {
+   if ($r.params.input[0].text -ne "本次会话实际执行模型：server-model`nhello") { throw 'wrong Codex model prefix' }
+   '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}'
+   exit
+  }
+ }
+}
+"#
+                };
+                spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()];
+                let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let captured = logs.clone();
+                let hooks = StepHooks { on_log: Some(Arc::new(move |msg| captured.lock().unwrap().push(msg))), ..StepHooks::default() };
+                let out = spawn_and_capture(1, agent, "protocol model test", Path::new("powershell.exe"), &spec,
+                    Path::new(env!("CARGO_MANIFEST_DIR")), &hooks, StepTimeoutPolicy::default()).await.unwrap();
+                assert!(out.success, "{} {}", out.text, out.stderr);
+                assert!(out.watchdog_notes.iter().any(|n| n.contains(if agent == AgentKind::Gemini { "实际模型：server-default" } else { "实际模型：server-model" })));
+                assert!(logs.lock().unwrap().iter().any(|n| n.contains("要求模型：requested-model")));
+            }
         }
     }
 
@@ -4570,6 +4745,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-active-1","sta
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -4637,6 +4813,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-stderr-1","sta
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -4701,6 +4878,7 @@ Start-Sleep -Seconds 60
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -4802,6 +4980,7 @@ while ($true) {{
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -4894,6 +5073,7 @@ for ($i = 1; $i -le 30; $i++) {{
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -5016,6 +5196,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-ok","status":"
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -5125,6 +5306,7 @@ Start-Sleep -Seconds 60
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -5207,6 +5389,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-rec","status":
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -5263,6 +5446,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-rec","status":
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -5323,6 +5507,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-rec","status":
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -5404,6 +5589,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-nostack","stat
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -5612,6 +5798,7 @@ Start-Sleep -Seconds 60
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
@@ -5711,6 +5898,7 @@ Start-Sleep -Seconds 60
             envs: HashMap::new(),
             stdin_prompt: None,
             effective_model: None,
+            model_source: "路由配置默认值",
             effective_effort: "low".into(),
             resume_session_id: None,
             image_paths: Vec::new(),
