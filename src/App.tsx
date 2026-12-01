@@ -362,6 +362,7 @@ export default function App() {
 
   // Projects sidebar state & modals
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [visibleProjectSessions, setVisibleProjectSessions] = useState<Record<string, number>>({});
   const [addProjectModal, setAddProjectModal] = useState<{
     path: string;
     name: string;
@@ -1479,6 +1480,7 @@ export default function App() {
                 {projects.map((proj) => {
                   const isCollapsed = Boolean(collapsedProjects[proj.id]);
                   const projSessions = sessionsByProject[proj.id] ?? [];
+                  const visibleCount = visibleProjectSessions[proj.id] ?? 5;
                   return (
                     <div key={proj.id} className="ag-project-group">
                       <div
@@ -1555,7 +1557,19 @@ export default function App() {
                               暂无会话
                             </div>
                           ) : (
-                            projSessions.map((sess) => renderSessionItem(sess, true))
+                            projSessions.slice(0, visibleCount).map((sess) => renderSessionItem(sess, true))
+                          )}
+                          {projSessions.length > visibleCount && (
+                            <button
+                              type="button"
+                              className="ag-section-add-btn"
+                              onClick={() => setVisibleProjectSessions((prev) => ({
+                                ...prev,
+                                [proj.id]: (prev[proj.id] ?? 5) + 5,
+                              }))}
+                            >
+                              展示更多
+                            </button>
                           )}
                         </div>
                       )}
