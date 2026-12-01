@@ -124,7 +124,7 @@ body,
 }
 
 .ag-session-item {
-  padding: 9px 10px;
+  padding: 4px 10px;
   border-radius: 9px;
   cursor: pointer;
   border: 1px solid transparent;
@@ -149,12 +149,12 @@ body,
 }
 
 .ag-session-title {
-  font-size: 13px;
+  font-size: 12px;
+  line-height: 18px;
   font-weight: 500;
   color: #18181b;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ag-session-time {
@@ -168,8 +168,8 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  margin-top: 5px;
-  min-height: 20px;
+  margin-top: 2px;
+  min-height: 18px;
 }
 
 .ag-session-agents {
@@ -224,10 +224,10 @@ body,
   border: none;
   background: transparent;
   color: #71717a;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 5px;
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1;
   cursor: pointer;
   display: inline-flex;
@@ -1469,7 +1469,7 @@ body,
 }
 
 .ag-session-item-nested {
-  padding: 7px 9px;
+  padding: 3px 9px;
 }
 
 .ag-session-item-actions {
@@ -1483,10 +1483,10 @@ body,
   border: none;
   background: transparent;
   color: #71717a;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 5px;
-  font-size: 11px;
+  font-size: 10px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;

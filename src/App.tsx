@@ -277,6 +277,36 @@ function buildEditableSelections(
   return next;
 }
 
+function ProjectSessions({ sessions, renderItem }: {
+  sessions: Session[];
+  renderItem: (session: Session, nested: boolean) => React.ReactNode;
+}) {
+  const [visibleCount, setVisibleCount] = useState(10);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const hasMore = visibleCount < sessions.length;
+
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel || !hasMore) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      setVisibleCount((count) => Math.min(count + 10, sessions.length));
+    }, { root: sentinel.closest(".ag-sidebar-scroll") });
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [visibleCount, hasMore, sessions.length]);
+
+  return (
+    <div className="ag-project-sessions">
+      {sessions.length === 0 ? (
+        <div className="ag-project-sessions-empty">暂无会话</div>
+      ) : sessions.slice(0, visibleCount).map((session) => renderItem(session, true))}
+      {hasMore && <div ref={sentinelRef} aria-hidden="true" style={{ minHeight: 1 }} />}
+    </div>
+  );
+}
+
 export default function App() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [liveRuns, setLiveRuns] = useState<LiveStepRun[]>([]);
@@ -297,11 +327,13 @@ export default function App() {
     try {
       const update = await check({ timeout: 20000 });
       setAvailableUpdate(update);
-      setUpdateMessage(update ? `发现新版本 ${update.version}` : "当前已是最新版本");
+      setUpdateMessage(update ? `发现新版本 ${update.version}` : "已是最新版本");
       setShowUpdateDialog(manual || update !== null);
     } catch (error) {
-      setUpdateMessage(`检查更新失败：${String(error)}`);
-      setShowUpdateDialog(true);
+      console.warn("检查更新失败", error);
+      setAvailableUpdate(null);
+      setUpdateMessage(manual ? "检查更新失败，请检查网络连接后重试" : "");
+      setShowUpdateDialog(manual);
     } finally {
       updateBusyRef.current = false;
       setUpdateBusy(false);
@@ -338,7 +370,8 @@ export default function App() {
       setUpdateMessage("下载及签名校验完成，正在启动安装程序…");
       await availableUpdate.install();
     } catch (error) {
-      setUpdateMessage(`更新失败：${String(error)}`);
+      console.warn("下载或安装更新失败", error);
+      setUpdateMessage("更新失败，请稍后重试");
     } finally {
       updateBusyRef.current = false;
       setUpdateBusy(false);
@@ -362,7 +395,6 @@ export default function App() {
 
   // Projects sidebar state & modals
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
-  const [visibleProjectSessions, setVisibleProjectSessions] = useState<Record<string, number>>({});
   const [addProjectModal, setAddProjectModal] = useState<{
     path: string;
     name: string;
@@ -1480,7 +1512,6 @@ export default function App() {
                 {projects.map((proj) => {
                   const isCollapsed = Boolean(collapsedProjects[proj.id]);
                   const projSessions = sessionsByProject[proj.id] ?? [];
-                  const visibleCount = visibleProjectSessions[proj.id] ?? 5;
                   return (
                     <div key={proj.id} className="ag-project-group">
                       <div
@@ -1551,27 +1582,7 @@ export default function App() {
                         </div>
                       </div>
                       {!isCollapsed && (
-                        <div className="ag-project-sessions">
-                          {projSessions.length === 0 ? (
-                            <div className="ag-project-sessions-empty">
-                              暂无会话
-                            </div>
-                          ) : (
-                            projSessions.slice(0, visibleCount).map((sess) => renderSessionItem(sess, true))
-                          )}
-                          {projSessions.length > visibleCount && (
-                            <button
-                              type="button"
-                              className="ag-section-add-btn"
-                              onClick={() => setVisibleProjectSessions((prev) => ({
-                                ...prev,
-                                [proj.id]: (prev[proj.id] ?? 5) + 5,
-                              }))}
-                            >
-                              展示更多
-                            </button>
-                          )}
-                        </div>
+                        <ProjectSessions sessions={projSessions} renderItem={renderSessionItem} />
                       )}
                     </div>
                   );

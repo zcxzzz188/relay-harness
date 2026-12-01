@@ -72,7 +72,8 @@ async fn updater_local_manifest_new_same_and_older_versions() {
 #[tokio::test]
 #[ignore = "requires signed releases artifacts; run explicitly after post-build.ps1"]
 async fn updater_local_signed_archive_download_without_install() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../releases/v1.0.2");
+    let version = env!("CARGO_PKG_VERSION");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../releases/v{version}"));
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("latest.json")).unwrap()).unwrap();
     let original_url = manifest["platforms"]["windows-x86_64"]["url"].as_str().unwrap();
     let archive = std::fs::read(dir.join(original_url.rsplit('/').next().unwrap())).unwrap();
@@ -80,16 +81,16 @@ async fn updater_local_signed_archive_download_without_install() {
     let endpoint = format!("http://{}/latest.json", listener.local_addr().unwrap());
     manifest["platforms"]["windows-x86_64"]["url"] = endpoint.replace("latest.json", "update.nsis.zip").into();
     let server = serve(listener, vec![serde_json::to_vec(&manifest).unwrap(), archive.clone(), serde_json::to_vec(&manifest).unwrap()]);
-    let app = test_app(&endpoint, "1.0.1");
+    let app = test_app(&endpoint, "1.0.0");
     let update = app.updater_builder().no_proxy().build().unwrap().check().await.unwrap().unwrap();
-    assert_eq!(update.version, "1.0.2");
+    assert_eq!(update.version, version);
     let mut received = 0;
     let mut finished = false;
     let bytes = update.download(|chunk, _| received += chunk, || finished = true).await.unwrap();
     assert!(finished);
     assert_eq!(received, archive.len());
     assert_eq!(bytes, archive);
-    let current_app = test_app(&endpoint, "1.0.2");
+    let current_app = test_app(&endpoint, version);
     assert!(current_app.updater_builder().no_proxy().build().unwrap().check().await.unwrap().is_none());
     server.join().unwrap();
     // Deliberately never call Update::install().
