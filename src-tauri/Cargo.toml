@@ -1,6 +1,6 @@
 [package]
 name = "harness"
-version = "1.0.1"
+version = "1.0.2"
 description = "Harness multi-agent task runner"
 authors = ["Harness"]
 edition = "2021"
@@ -26,3 +26,11 @@ reqwest = { version = "0.12", default-features = false, features = ["native-tls"
 thiserror = "2"
 rfd = "0.15"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+tauri-plugin-updater = "2"
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
+[[test]]
+name = "updater"
+path = "src/updater_tests.rs"

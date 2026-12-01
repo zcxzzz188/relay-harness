@@ -19,3 +19,4 @@ harness_panic.log
 *.log
 .DS_Store
 Thumbs.db
+releases/

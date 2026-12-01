@@ -230,6 +230,7 @@ pub fn run() {
     let _ = router::get_roles_config();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let controller = AppController::new(app.handle().clone());
             controller.start_poller();

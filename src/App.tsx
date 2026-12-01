@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import { MarkdownView, normalizeLocalPathKey } from "./MarkdownView";
 import type {
   AgentCapability,
@@ -280,6 +281,76 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [liveRuns, setLiveRuns] = useState<LiveStepRun[]>([]);
   const [showSettings, setShowSettings] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [updateMessage, setUpdateMessage] = useState("");
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [showUpdateDialog, setShowUpdateDialog] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<number | undefined>();
+  const updateBusyRef = useRef(false);
+  const initialUpdateCheckRef = useRef(false);
+
+  const checkForUpdates = async (manual = true) => {
+    if (updateBusyRef.current) return;
+    updateBusyRef.current = true;
+    setUpdateBusy(true);
+    setUpdateMessage("正在检查更新…");
+    try {
+      const update = await check({ timeout: 20000 });
+      setAvailableUpdate(update);
+      setUpdateMessage(update ? `发现新版本 ${update.version}` : "当前已是最新版本");
+      setShowUpdateDialog(manual || update !== null);
+    } catch (error) {
+      setUpdateMessage(`检查更新失败：${String(error)}`);
+      setShowUpdateDialog(true);
+    } finally {
+      updateBusyRef.current = false;
+      setUpdateBusy(false);
+    }
+  };
+
+  const dismissUpdate = () => {
+    if (updateBusyRef.current) return;
+    void availableUpdate?.close().catch(() => {});
+    setAvailableUpdate(null);
+    setShowUpdateDialog(false);
+  };
+
+  const installUpdate = async () => {
+    if (!availableUpdate || updateBusyRef.current) return;
+    updateBusyRef.current = true;
+    setUpdateBusy(true);
+    setUpdateProgress(undefined);
+    let downloaded = 0;
+    let total = 0;
+    try {
+      setUpdateMessage("正在下载更新…");
+      await availableUpdate.download((event) => {
+        if (event.event === "Started") total = event.data.contentLength ?? 0;
+        if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          setUpdateProgress(total ? Math.min(100, downloaded / total * 100) : undefined);
+          setUpdateMessage(total
+            ? `正在下载更新：${Math.min(100, Math.round(downloaded / total * 100))}%`
+            : `正在下载更新：${(downloaded / 1024 / 1024).toFixed(1)} MB`);
+        }
+      });
+      setUpdateProgress(100);
+      setUpdateMessage("下载及签名校验完成，正在启动安装程序…");
+      await availableUpdate.install();
+    } catch (error) {
+      setUpdateMessage(`更新失败：${String(error)}`);
+    } finally {
+      updateBusyRef.current = false;
+      setUpdateBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (initialUpdateCheckRef.current) return;
+    initialUpdateCheckRef.current = true;
+    void checkForUpdates(false);
+  }, []);
+
 
   // Session navigation & lazy new-session draft state
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -1687,6 +1758,16 @@ export default function App() {
         {showSettings ? (
           <div className="ag-settings-page">
             <div className="ag-settings-container">
+              <div className="ag-card">
+                <div className="section-title">应用更新</div>
+                <div className="form-actions">
+                  <button type="button" className="ag-btn-primary" disabled={updateBusy}
+                    onClick={() => void checkForUpdates()}>
+                    {updateBusy ? "更新处理中…" : "检查更新"}
+                  </button>
+                  <span role="status" aria-live="polite">{updateMessage}</span>
+                </div>
+              </div>
               <form className="ag-card" onSubmit={handleSaveSettings}>
                 <div className="section-title">基础设置</div>
                 <div className="form-row">
@@ -2730,6 +2811,28 @@ export default function App() {
           </div>
         )}
       </div>
+
+      {showUpdateDialog && (
+        <div className="ag-modal-backdrop">
+          <div className="ag-modal" role="dialog" aria-modal="true" aria-labelledby="update-title">
+            <div className="ag-modal-title" id="update-title">应用更新</div>
+            <p role="status" aria-live="polite">{updateMessage}</p>
+            {availableUpdate && <>
+              <p>当前版本 {availableUpdate.currentVersion} → {availableUpdate.version}</p>
+              {availableUpdate.body && <p style={{ whiteSpace: "pre-wrap" }}>{availableUpdate.body}</p>}
+              <p>安装将退出当前程序，请先完成正在运行的任务。</p>
+            </>}
+            {updateBusy && <progress aria-label="更新进度" max={100} value={updateProgress} />}
+            <div className="ag-modal-actions">
+              <button type="button" className="ag-btn-secondary" autoFocus disabled={updateBusy} onClick={dismissUpdate}>
+                {availableUpdate ? "暂不更新" : "关闭"}
+              </button>
+              {availableUpdate && <button type="button" className="ag-btn-primary" disabled={updateBusy}
+                onClick={() => void installUpdate()}>下载并安装</button>}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add Project Modal */}
       {addProjectModal && (

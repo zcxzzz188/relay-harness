@@ -137,6 +137,32 @@ src-tauri\target\release\harness.exe
 
 ---
 
+## 发版与历史安装包（PowerShell 7）
+
+`releases/v<版本>/` 保存各版本历史安装包及更新产物，不进 Git；根目录不保留旧安装包或旧 `harness.exe`，`target/` 的其他编译缓存保留。
+
+应用启动自动检查一次，设置中的“检查更新”可手动重试；发现新版后需用户确认才会下载并安装，界面显示下载进度，Windows 安装器显示安装进度。安装前先完成运行中的任务并退出 harness，装完再打开。v1.0.1 尚无 updater，需要先手动安装一次带此功能的版本。
+
+签名私钥位于 `%USERPROFILE%\.tauri\harness.key`（Git 之外），请自行安全备份；丢失后不能为已安装客户端签发后续更新。不要重新生成或覆盖私钥，不要将私钥内容写入命令行、Git 或报告。
+
+```powershell
+# 每次发版先统一 Cargo.toml 与 tauri.conf.json 的版本号，再签名构建。
+$env:TAURI_SIGNING_PRIVATE_KEY = Join-Path $env:USERPROFILE '.tauri/harness.key'
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
+cargo tauri build
+if ($LASTEXITCODE -ne 0) { throw '构建失败，禁止清理或发布' }
+pwsh -NoProfile -File .\scripts\post-build.ps1
+if ($LASTEXITCODE -ne 0) { throw '归档失败，禁止发布' }
+```
+
+**每次构建成功后都必须运行 `scripts/post-build.ps1`**：归档产物、校验哈希后清理重复文件，并生成该版本 `latest.json`。脚本只处理根目录和 `target/release/bundle/nsis/` 的 Harness 产物，不清空其他 target 缓存，不删除历史版本。
+
+发版时把 `releases/v<版本>/` 的安装包 `.exe`、更新包 `.nsis.zip`、签名 `.nsis.zip.sig` 和 `latest.json` 四项一起上传到对应 GitHub Release；`latest.json` 的版本、URL 和签名由脚本从本次构建生成。客户端固定读取 `releases/latest/download/latest.json`，漏传它会导致检查失败；首次发布这些附件前旧 Release 上的 404 会明确提示检查失败。
+
+Tauri 2 通过注册官方 updater 插件启用更新，没有旧版 `updater.active` 字段；为按本项目约定生成 `.nsis.zip`，使用官方 `bundle.createUpdaterArtifacts: "v1Compatible"`。生产更新接口保持 HTTPS 和签名校验。
+
+---
+
 ## 首次运行配置
 
 ### 1. 配置文件实际存放位置
