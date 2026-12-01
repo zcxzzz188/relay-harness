@@ -281,28 +281,20 @@ function ProjectSessions({ sessions, renderItem }: {
   sessions: Session[];
   renderItem: (session: Session, nested: boolean) => React.ReactNode;
 }) {
-  const [visibleCount, setVisibleCount] = useState(10);
-  const sentinelRef = useRef<HTMLDivElement>(null);
+  const [visibleCount, setVisibleCount] = useState(5);
   const hasMore = visibleCount < sessions.length;
-
-  useEffect(() => {
-    const sentinel = sentinelRef.current;
-    if (!sentinel || !hasMore) return;
-    const observer = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting)) return;
-      observer.disconnect();
-      setVisibleCount((count) => Math.min(count + 10, sessions.length));
-    }, { root: sentinel.closest(".ag-sidebar-scroll") });
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [visibleCount, hasMore, sessions.length]);
 
   return (
     <div className="ag-project-sessions">
       {sessions.length === 0 ? (
         <div className="ag-project-sessions-empty">暂无会话</div>
       ) : sessions.slice(0, visibleCount).map((session) => renderItem(session, true))}
-      {hasMore && <div ref={sentinelRef} aria-hidden="true" style={{ minHeight: 1 }} />}
+      {hasMore && (
+        <button type="button" className="ag-section-add-btn"
+          onClick={() => setVisibleCount((count) => Math.min(count + 5, sessions.length))}>
+          展开更多
+        </button>
+      )}
     </div>
   );
 }
@@ -395,6 +387,8 @@ export default function App() {
 
   // Projects sidebar state & modals
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [visibleUncategorizedCount, setVisibleUncategorizedCount] = useState(10);
+  const lastUncategorizedScrollTop = useRef(0);
   const [addProjectModal, setAddProjectModal] = useState<{
     path: string;
     name: string;
@@ -1597,7 +1591,16 @@ export default function App() {
               <span className="ag-section-label">会话列表</span>
               <span className="ag-section-count">{uncategorizedSessions.length}</span>
             </div>
-            <div className="ag-session-list">
+            <div className="ag-session-list" onScroll={(event) => {
+              const { scrollTop, clientHeight, scrollHeight } = event.currentTarget;
+              const previousTop = lastUncategorizedScrollTop.current;
+              lastUncategorizedScrollTop.current = scrollTop;
+              if (scrollHeight > clientHeight && scrollTop > previousTop &&
+                  scrollTop + clientHeight >= scrollHeight - 40 &&
+                  visibleUncategorizedCount < uncategorizedSessions.length) {
+                setVisibleUncategorizedCount(Math.min(visibleUncategorizedCount + 10, uncategorizedSessions.length));
+              }
+            }}>
               {uncategorizedSessions.length === 0 ? (
                 <div className="ag-sidebar-empty">
                   {sessions.length === 0 ? (
@@ -1612,7 +1615,7 @@ export default function App() {
                   )}
                 </div>
               ) : (
-                uncategorizedSessions.map((sess) => renderSessionItem(sess, false))
+                uncategorizedSessions.slice(0, visibleUncategorizedCount).map((sess) => renderSessionItem(sess, false))
               )}
             </div>
           </div>
