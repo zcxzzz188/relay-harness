@@ -86,6 +86,8 @@ export interface LiveStepRun {
   task_id: string;
   step_index: number;
   agent: AgentKind;
+  model?: string | null;
+  effort?: string | null;
   label: string;
   elapsed_secs: number;
   events: ProcessEvent[];
@@ -154,6 +156,7 @@ export interface Session {
   updated_at: string;
   messages: ChatMessage[];
   native_sessions?: Record<string, AgentNativeSession>;
+  last_execution?: string | null;
   running_count: number;
   queued_count?: number;
   project_id?: string | null;
@@ -176,6 +179,7 @@ export interface AgentCapability {
   models: string[];
   efforts: string[];
   model_efforts: Record<string, string[]>;
+  model_default_efforts?: Record<string, string>;
   queried_live: boolean;
   note: string | null;
 }

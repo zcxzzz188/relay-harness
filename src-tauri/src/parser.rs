@@ -3,10 +3,73 @@ use crate::models::{
 };
 use crate::router;
 
+#[cfg(test)]
+mod overhaul_tests {
+    use super::*;
+    use crate::models::MessageSendMode;
+
+    #[test]
+    fn reply_subjects_and_send_modes_preserve_task_identity() {
+        for subject in [
+            "Re: [HARNESS] T103 DISPATCH",
+            "回复：Re: [HARNESS] T103 DISPATCH",
+            "Fwd: [HARNESS] T103 DISPATCH",
+        ] {
+            assert!(is_harness_subject(subject));
+            assert_eq!(parse_dispatch_subject(subject).as_deref(), Some("T103"));
+        }
+        assert!(parse_dispatch_subject("Re: [HARNESS] T103 DONE").is_none());
+        let body = "任务编号：T103\n任务：继续检查\n步骤：\n步骤 1：agent GPT；做什么：继续；模型：gpt-6.1-sol；推理强度：高\n";
+        for (field, expected) in [
+            ("", MessageSendMode::Auto),
+            ("发送方式：排队", MessageSendMode::Queue),
+            ("发送方式：立即执行", MessageSendMode::Immediate),
+        ] {
+            let task = parse_dispatch_body(
+                &format!("{body}{field}"),
+                Some("T103"),
+                None,
+                "new-message-id",
+            )
+            .unwrap();
+            assert_eq!(task.send_mode, expected);
+            assert!(task.takeover.is_none());
+        }
+        assert!(
+            parse_dispatch_body(&format!("{body}发送方式：未知"), Some("T103"), None, "id")
+                .is_err()
+        );
+        assert!(parse_dispatch_body(body, Some("T999"), None, "id").is_err());
+    }
+
+    #[test]
+    fn explicit_email_takeover_is_distinct_and_defaults_are_preserved() {
+        let body = "任务编号：T103\n操作：接手\n接手步骤：1\n任务：继续，不放弃已有成果";
+        let task = parse_dispatch_body(body, Some("T103"), None, "takeover-id").unwrap();
+        assert!(task.steps.is_empty());
+        let request = task.takeover.unwrap();
+        assert_eq!(request.step_index, 1);
+        assert!(request.agent.is_none() && request.model.is_none() && request.effort.is_none());
+        let explicit = format!("{body}\n接手Agent：GPT\n模型：gpt-6.1-sol\n推理强度：ultra");
+        let task = parse_dispatch_body(&explicit, Some("T103"), None, "id").unwrap();
+        let request = task.takeover.unwrap();
+        assert_eq!(request.agent, Some(AgentKind::Gpt));
+        assert_eq!(request.model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(request.effort.as_deref(), Some("ultra"));
+        for invalid in [
+            body.replace("操作：接手\n", ""),
+            body.replace("接手步骤：1", "接手步骤：0"),
+            body.replace("接手步骤：1", ""),
+        ] {
+            assert!(parse_dispatch_body(&invalid, Some("T103"), None, "id").is_err());
+        }
+    }
+}
+
 /// Parse subject of the form `[HARNESS] <任务编号> DISPATCH`.
 /// Returns `Some(task_id)` only if subject starts with `[HARNESS]` and ends with `DISPATCH`.
 pub fn parse_dispatch_subject(subject: &str) -> Option<String> {
-    let trimmed = subject.trim();
+    let trimmed = normalize_reply_subject(subject);
     if !trimmed.starts_with("[HARNESS]") {
         return None;
     }
@@ -27,7 +90,19 @@ pub fn parse_dispatch_subject(subject: &str) -> Option<String> {
 
 /// Check if an email subject starts with `[HARNESS]` (ignoring leading whitespace).
 pub fn is_harness_subject(subject: &str) -> bool {
-    subject.trim_start().starts_with("[HARNESS]")
+    normalize_reply_subject(subject).starts_with("[HARNESS]")
+}
+
+fn normalize_reply_subject(mut subject: &str) -> &str {
+    loop {
+        subject = subject.trim();
+        let Some((prefix, rest)) = subject.split_once([':', '：']) else { return subject; };
+        if ["re", "fw", "fwd", "回复", "答复", "转发"].iter().any(|p| prefix.eq_ignore_ascii_case(p)) {
+            subject = rest;
+        } else {
+            return subject;
+        }
+    }
 }
 
 fn split_key_value<'a>(line: &'a str) -> Option<(&'a str, &'a str)> {
@@ -46,6 +121,12 @@ fn split_key_value<'a>(line: &'a str) -> Option<(&'a str, &'a str)> {
         "返回文件",
         "返回",
         "检查点",
+        "发送方式",
+        "操作",
+        "接手步骤",
+        "接手Agent",
+        "模型",
+        "推理强度",
     ];
     for field in FIELDS {
         if let Some(rest) = trimmed.strip_prefix(field) {
@@ -420,6 +501,12 @@ pub fn parse_dispatch_body(
     let mut expected_return = String::new();
     let mut return_files_raw = String::new();
     let mut checkpoints = String::new();
+    let mut send_mode = crate::models::MessageSendMode::Auto;
+    let mut takeover_step = None;
+    let mut takeover_agent = None;
+    let mut takeover_model = None;
+    let mut takeover_effort = None;
+    let mut is_takeover = false;
 
     let mut active_field: Option<&str> = None;
 
@@ -432,8 +519,30 @@ pub fn parse_dispatch_body(
         if let Some((field, value)) = split_key_value(line) {
             active_field = Some(field);
             match field {
+                "发送方式" => send_mode = match value.trim() {
+                    "立即执行" => crate::models::MessageSendMode::Immediate,
+                    "排队" => crate::models::MessageSendMode::Queue,
+                    _ => return Err("发送方式仅支持：立即执行 / 排队".into()),
+                },
+                "操作" => {
+                    if value != "接手" { return Err("操作仅支持：接手；普通跟进请省略操作字段".into()); }
+                    is_takeover = true;
+                }
+                "接手步骤" => takeover_step = Some(value.parse::<usize>().ok().filter(|&n| n > 0)
+                    .ok_or("接手步骤必须是大于 0 的步骤编号")?),
+                "接手Agent" => takeover_agent = Some(match value.to_ascii_lowercase().as_str() {
+                    "gpt" | "codex" => AgentKind::Gpt,
+                    "gemini" | "agy" => AgentKind::Gemini,
+                    "deepseek" | "claude" => AgentKind::DeepSeek,
+                    _ => return Err("接手Agent 无效".into()),
+                }),
+                "模型" => takeover_model = Some(value.to_string()),
+                "推理强度" => takeover_effort = Some(value.to_ascii_lowercase()),
                 "任务编号" => {
                     if !value.is_empty() {
+                        if subject_task_id.is_some_and(|id| id.trim() != value) {
+                            return Err("主题与正文任务编号不一致".into());
+                        }
                         task_id = value.to_string();
                     }
                 }
@@ -533,9 +642,19 @@ pub fn parse_dispatch_body(
     if task_id.is_empty() {
         return Err("无法解析任务编号".to_string());
     }
-    if steps.is_empty() {
+    if steps.is_empty() && !is_takeover {
         return Err(format!("任务 {task_id} 未解析到任何有效步骤"));
     }
+    if !is_takeover && (takeover_step.is_some() || takeover_agent.is_some() || takeover_model.is_some() || takeover_effort.is_some()) {
+        return Err("接手字段必须同时指定 操作：接手".into());
+    }
+    let takeover = if is_takeover {
+        if !steps.is_empty() { return Err("接手邮件不应包含普通步骤，请用接手步骤指定原步骤编号".into()); }
+        Some(crate::models::EmailTakeover {
+            step_index: takeover_step.ok_or("接手邮件缺少 接手步骤")?,
+            agent: takeover_agent, model: takeover_model, effort: takeover_effort,
+        })
+    } else { None };
 
     let reply_addr = reply_to
         .map(|s| s.trim())
@@ -561,6 +680,8 @@ pub fn parse_dispatch_body(
         dispatch_attachments: Vec::new(),
         dispatch_attachment_notes: Vec::new(),
         dispatch_attachment_total_count: 0,
+        send_mode,
+        takeover,
     })
 }
 

@@ -239,10 +239,14 @@ function getAvailableEffortsForModel(
   if (specific && specific.length > 0) {
     return specific;
   }
-  if (cap.efforts.length > 0) {
-    return cap.efforts;
-  }
-  return ["low", "medium", "high"];
+  return [];
+}
+
+function defaultEffortForModel(cap: AgentCapability | undefined, model: string): string {
+  if (!cap) return "";
+  const available = getAvailableEffortsForModel(cap, model);
+  const preferred = cap.model_default_efforts?.[model];
+  return (preferred && available.includes(preferred) ? preferred : null) || available.find((e) => e === "medium") || available[0] || "";
 }
 
 function formatEffortLabel(agentName: string, effort: string): string {
@@ -458,6 +462,15 @@ export default function App() {
     effort: string;
   } | null>(null);
   const [submittingTakeover, setSubmittingTakeover] = useState(false);
+
+  useEffect(() => {
+    if (!takeoverModal) return;
+    const cap = capabilities.find((c) => c.agent === takeoverModal.agent);
+    const available = cap?.model_efforts?.[takeoverModal.model] ?? [];
+    if (available.length && !available.includes(takeoverModal.effort)) {
+      setTakeoverModal((prev) => prev ? { ...prev, effort: defaultEffortForModel(cap, prev.model) } : null);
+    }
+  }, [capabilities, takeoverModal]);
 
   // Image preview cache (file_path -> data URL) and lightbox state
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
@@ -1259,19 +1272,37 @@ export default function App() {
     }
   };
 
-  const handleOpenTakeoverModal = (task: TaskRecord) => {
+  const handleOpenTakeoverModal = async (task: TaskRecord) => {
     const paused = task.paused_state;
     if (!paused) return;
-    const preferredAgent =
-      effectiveAllowedAgents.find((a) => a !== paused.failed_agent) ??
-      effectiveAllowedAgents[0] ??
-      "Gpt";
+    const step = paused.task.steps[paused.failed_step_pos];
+    const preferredAgent = step?.agent ?? paused.failed_agent;
+    const cap = capabilities.find((c) => c.agent === preferredAgent);
+    const model = step?.model || selectionsDraft[agentDisplayName(preferredAgent)]?.model || cap?.models[0] || "";
     setTakeoverModal({
       task,
       paused,
       agent: preferredAgent,
-      model: "",
-      effort: "",
+      model,
+      effort: step?.effective_effort || step?.effort.toLowerCase() || defaultEffortForModel(cap, model),
+    });
+    try {
+      const payload = await invoke<ModelSettingsPayload>("get_model_settings", { refresh: true });
+      setCapabilities(payload.capabilities);
+    } catch (err) {
+      setSendError(`模型列表刷新失败：${String(err)}`);
+    }
+  };
+
+  const changeTakeoverConfig = (agent: AgentKind, model?: string) => {
+    setTakeoverModal((prev) => {
+      if (!prev) return null;
+      const step = prev.paused.task.steps[prev.paused.failed_step_pos];
+      const cap = capabilities.find((c) => c.agent === agent);
+      const nextModel = model ?? (agent === step?.agent ? step.model : selectionsDraft[agentDisplayName(agent)]?.model) ?? cap?.models[0] ?? "";
+      const available = cap ? getAvailableEffortsForModel(cap, nextModel) : [];
+      const effort = available.includes(prev.effort) ? prev.effort : defaultEffortForModel(cap, nextModel);
+      return { ...prev, agent, model: nextModel, effort };
     });
   };
 
@@ -1740,6 +1771,11 @@ export default function App() {
                   📁 {activeSessionProject ? activeSessionProject.name : "未归属项目"}
                 </button>
                 <div className="ag-header-badges">
+                  <span className="ag-header-agent-pill" aria-live="polite" title="当前执行请求配置；实际模型标识以 CLI 审计结果为准">
+                    {activeLiveRuns.length > 0
+                      ? activeLiveRuns.map((r) => `${agentDisplayName(r.agent)} / ${r.model || "CLI 默认模型"} / ${r.effort || "默认强度"}`).join(" · ")
+                      : activeSession.last_execution || "未执行"}
+                  </span>
                   {effectiveAllowedAgents.map((a) => (
                     <span
                       key={a}
@@ -3129,11 +3165,7 @@ export default function App() {
                             }
                           : undefined
                       }
-                      onClick={() =>
-                        setTakeoverModal((prev) =>
-                          prev ? { ...prev, agent: a } : null
-                        )
-                      }
+                      onClick={() => changeTakeoverConfig(a)}
                     >
                       {selected ? "✓ " : ""}
                       {agentDisplayName(a)}
@@ -3143,18 +3175,17 @@ export default function App() {
               </div>
             </div>
             <div className="ag-modal-field">
-              <label htmlFor="takeover-model-input">模型（可选）</label>
+              <label htmlFor="takeover-model-input">模型</label>
               <input
                 id="takeover-model-input"
                 type="text"
+                list="takeover-models"
                 value={takeoverModal.model}
-                onChange={(e) =>
-                  setTakeoverModal((prev) =>
-                    prev ? { ...prev, model: e.target.value } : null
-                  )
-                }
-                placeholder="留空则使用该 Agent 默认模型（如 gpt-6.1-sol）"
+                onChange={(e) => changeTakeoverConfig(takeoverModal.agent, e.target.value)}
               />
+              <datalist id="takeover-models">
+                {(capabilities.find((c) => c.agent === takeoverModal.agent)?.models ?? []).map((model) => <option key={model} value={model} />)}
+              </datalist>
             </div>
             <div className="ag-modal-field">
               <label htmlFor="takeover-effort-input">推理强度（可选）</label>
@@ -3167,13 +3198,8 @@ export default function App() {
                   )
                 }
               >
-                <option value="">默认（按 Agent 配置）</option>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-                <option value="xhigh">xhigh</option>
-                <option value="max">max</option>
-                <option value="ultra">ultra</option>
+                <option value="">沿用原步骤强度</option>
+                {(capabilities.find((c) => c.agent === takeoverModal.agent)?.model_efforts?.[takeoverModal.model] ?? []).map((effort) => <option key={effort} value={effort}>{effort}</option>)}
               </select>
             </div>
             <div className="ag-modal-actions" style={{ marginTop: 14 }}>

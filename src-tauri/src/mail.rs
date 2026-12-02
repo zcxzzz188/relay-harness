@@ -17,6 +17,17 @@ use crate::parser::{
     extract_session_name_hint, is_harness_subject, parse_dispatch_body, parse_dispatch_subject,
 };
 
+#[cfg(test)]
+#[test]
+fn reply_mail_routes_to_same_task_and_parses_explicit_takeover() {
+    let raw = "From: user@example.com\r\nSubject: Re: [HARNESS] T103 DISPATCH\r\nMessage-ID: <new-followup@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n任务编号：T103\r\n操作：接手\r\n接手步骤：1\r\n发送方式：排队\r\n任务：继续，不放弃已有成果\r\n";
+    let parsed = parse_dispatch_email_bytes(raw.as_bytes(), "uid:1:2").unwrap();
+    let ParsedDispatchEmail::Task { task, message_id } = parsed else { panic!("reply was swallowed"); };
+    assert_eq!(task.task_id, "T103");
+    assert_eq!(message_id.as_deref(), Some("<new-followup@example.com>"));
+    assert!(task.takeover.is_some());
+}
+
 #[derive(Debug, Clone)]
 pub struct FailedDispatchEmail {
     pub task_id: String,
@@ -165,10 +176,9 @@ fn poll_dispatch_emails_sync(
             }
             ParsedDispatchEmail::Task { task, message_id } => {
                 outcome.tasks.push(task);
-                outcome.newly_seen_ids.push(uid_key);
-                if let Some(mid) = message_id {
-                    outcome.newly_seen_ids.push(mid);
-                }
+                // The runner persists the primary ID only after the task/control
+                // message is accepted. Invalid takeovers must remain retryable.
+                let _ = message_id;
             }
             ParsedDispatchEmail::Failed(failed) => {
                 outcome.failed_dispatches.push(failed);

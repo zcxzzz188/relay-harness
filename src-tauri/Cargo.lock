@@ -1670,17 +1670,19 @@ dependencies = [
 
 [[package]]
 name = "harness"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "chrono",
  "imap",
  "lettre",
  "mailparse",
  "native-tls",
+ "regex",
  "reqwest 0.12.28",
  "rfd",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",

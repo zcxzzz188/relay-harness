@@ -200,6 +200,7 @@ pub struct StepHooks {
     pub on_native_session_id: Option<NativeSessionCallback>,
     pub watchdog_judge: Option<WatchdogJudgeCallback>,
     pub on_log: Option<LogCallback>,
+    pub on_execution_config: Option<Arc<dyn Fn(Option<String>, String) + Send + Sync>>,
     pub cancel_token: Option<StepCancelToken>,
 }
 
@@ -1674,6 +1675,133 @@ struct SpawnOutput {
     watchdog_notes: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn spawn_and_verify(
+    acceptance: Option<&crate::artifact_acceptance::ReportAcceptance>,
+    step_index: usize,
+    agent: AgentKind,
+    task_description: &str,
+    binary: &Path,
+    spec: &InvocationSpec,
+    workdir: &Path,
+    hooks: &StepHooks,
+    policy: StepTimeoutPolicy,
+) -> Result<SpawnOutput, String> {
+    let result = spawn_and_capture(
+        step_index,
+        agent,
+        task_description,
+        binary,
+        spec,
+        workdir,
+        hooks,
+        policy,
+    )
+    .await;
+    reconcile_step_artifacts(acceptance, result, hooks)
+}
+
+fn reconcile_step_artifacts(
+    acceptance: Option<&crate::artifact_acceptance::ReportAcceptance>,
+    result: Result<SpawnOutput, String>,
+    hooks: &StepHooks,
+) -> Result<SpawnOutput, String> {
+    let Some(gate) = acceptance else {
+        return result;
+    };
+    if hooks.is_cancelled()
+        || result
+            .as_ref()
+            .err()
+            .is_some_and(|e| is_any_cancel_error(e))
+    {
+        return result;
+    }
+    let recovery = !result.as_ref().is_ok_and(|out| out.success);
+    match gate.verify(recovery) {
+        Ok(note) => {
+            hooks.emit_log(format!("[产出验收] {note}"));
+            let mut output = result.unwrap_or_else(|error| SpawnOutput {
+                success: false,
+                text: String::new(),
+                stderr: error,
+                native_session_id: None,
+                process_events: Vec::new(),
+                watchdog_notes: Vec::new(),
+            });
+            if recovery {
+                output.watchdog_notes.push(format!(
+                    "{note}；进程/协议异常独立记录：{} {}",
+                    output.stderr, output.text
+                ));
+                output.text = format!("{}\n\n[Harness 产出核验] {note}", output.text)
+                    .trim()
+                    .to_string();
+            }
+            output.success = true;
+            output.watchdog_notes.push(note);
+            Ok(output)
+        }
+        Err(reason) if !recovery => Err(format!("产出验收失败：{reason}")),
+        Err(reason) => {
+            hooks.emit_log(format!("[产出验收] 未覆盖异常终态：{reason}"));
+            result
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn verified_report_overrides_nonzero_exit_but_never_cancellation() {
+    let fixture = crate::artifact_acceptance::tests::fixture();
+    let failed = || {
+        Ok(SpawnOutput {
+            success: false,
+            text: "失败字样：退出码 7，产出已生成".into(),
+            stderr: "exit=7".into(),
+            native_session_id: None,
+            process_events: vec![],
+            watchdog_notes: vec![],
+        })
+    };
+    let recovered =
+        reconcile_step_artifacts(Some(&fixture.gate), failed(), &StepHooks::default()).unwrap();
+    assert!(recovered.success);
+    assert!(recovered
+        .watchdog_notes
+        .iter()
+        .any(|n| n.contains("exit=7")));
+    let successful = SpawnOutput {
+        success: true,
+        ..failed().unwrap()
+    };
+    assert!(
+        reconcile_step_artifacts(Some(&fixture.gate), Ok(successful), &StepHooks::default())
+            .unwrap()
+            .success
+    );
+    let cancel = StepCancelToken::new();
+    cancel.cancel();
+    assert!(
+        !reconcile_step_artifacts(
+            Some(&fixture.gate),
+            failed(),
+            &StepHooks {
+                cancel_token: Some(cancel),
+                ..StepHooks::default()
+            }
+        )
+        .unwrap()
+        .success
+    );
+    std::fs::remove_file(&fixture.report).unwrap();
+    assert!(
+        !reconcile_step_artifacts(Some(&fixture.gate), failed(), &StepHooks::default())
+            .unwrap()
+            .success
+    );
+}
+
 fn create_command(binary: &Path, spec: &InvocationSpec, workdir: &Path) -> Command {
     let is_batch = binary
         .extension()
@@ -1751,6 +1879,9 @@ async fn spawn_and_capture(
         });
     }
     let wd_ctx = WatchdogRunContext::new(task_description.to_string());
+    if let Some(callback) = &hooks.on_execution_config {
+        callback(spec.effective_model.clone(), spec.effective_effort.clone());
+    }
     match spec.protocol {
         ProtocolMode::StreamCli => {
             spawn_stream_cli(step_index, agent, binary, spec, workdir, hooks, policy, wd_ctx).await
@@ -1939,6 +2070,7 @@ async fn spawn_stream_cli(
     }
 
     let raw_stdout = raw_stdout_lines.join("\n");
+    hooks.emit_log(format!("[进程终态] {}：退出码 {:?}，协议错误标志 {}", agent.cli_name(), status.code(), state.is_error_result));
     let codex_file_text = if let Some(ref out_file) = spec.codex_output_file {
         let text = if status.success() {
             std::fs::read_to_string(out_file)
@@ -2986,6 +3118,7 @@ async fn spawn_codex_app_server(
                             "turn/completed" => {
                                 let turn = params.get("turn").unwrap_or(&Value::Null);
                                 let st = turn.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                                hooks.emit_log(format!("[协议终态] codex turn/completed：status={st}；error={}", turn.get("error").unwrap_or(&Value::Null)));
                                 if st == "completed" {
                                     turn_succeeded = true;
                                     if let Some(items) = turn.get("items").and_then(|v| v.as_array())
@@ -3637,6 +3770,8 @@ where
         });
     }
 
+    let acceptance = crate::artifact_acceptance::ReportAcceptance::capture(task, step, workdir)?;
+
     let binary = resolve_cli_binary(step.agent).ok_or_else(|| {
         format!(
             "未找到 {} 命令（{}），请检查本机安装和 PATH",
@@ -3693,7 +3828,8 @@ where
                 primary_effort_label
             ));
 
-            let out = spawn_and_capture(
+            let out = spawn_and_verify(
+                acceptance.as_ref(),
                 step.index,
                 step.agent,
                 &wd_task_desc,
@@ -3763,7 +3899,8 @@ where
         );
     }
 
-    let primary_out = spawn_and_capture(
+    let primary_out = spawn_and_verify(
+                acceptance.as_ref(),
         step.index,
         step.agent,
         &wd_task_desc,
@@ -3815,7 +3952,8 @@ where
             &att_bundle.image_paths,
             &att_bundle.extra_dirs,
         )?;
-        let ef_out = spawn_and_capture(
+        let ef_out = spawn_and_verify(
+                acceptance.as_ref(),
             step.index,
             step.agent,
             &wd_task_desc,
@@ -3889,7 +4027,8 @@ where
             &att_bundle.image_paths,
             &att_bundle.extra_dirs,
         )?;
-        let fb_out = spawn_and_capture(
+        let fb_out = spawn_and_verify(
+                acceptance.as_ref(),
             step.index,
             step.agent,
             &wd_task_desc,
@@ -4273,6 +4412,8 @@ while ($line = [Console]::ReadLine()) {
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
             dispatch_attachment_total_count: 0,
+            send_mode: Default::default(),
+            takeover: None,
         };
         let step = mk_step(AgentKind::Gemini, None, EffortLevel::Low, None);
         let p = build_raw_prompt(&task, &step, &[]);
@@ -4335,6 +4476,8 @@ while ($line = [Console]::ReadLine()) {
                 dispatch_attachments: Vec::new(),
                 dispatch_attachment_notes: Vec::new(),
                 dispatch_attachment_total_count: 0,
+                send_mode: Default::default(),
+                takeover: None,
             };
             let cfg = AppConfig {
                 permission_mode: PermissionMode::FullControl,
@@ -4416,6 +4559,8 @@ while ($line = [Console]::ReadLine()) {
                 dispatch_attachments: Vec::new(),
                 dispatch_attachment_notes: Vec::new(),
                 dispatch_attachment_total_count: 0,
+                send_mode: Default::default(),
+                takeover: None,
             };
             let cfg = AppConfig {
                 permission_mode: PermissionMode::AskApproval,
@@ -4502,6 +4647,8 @@ while ($line = [Console]::ReadLine()) {
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
             dispatch_attachment_total_count: 0,
+            send_mode: Default::default(),
+            takeover: None,
         };
 
         let res = run_step_with_hooks(
@@ -5662,6 +5809,8 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-nostack","stat
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
             dispatch_attachment_total_count: 0,
+            send_mode: Default::default(),
+            takeover: None,
         };
 
         let captured_cid = Arc::new(Mutex::new(None::<String>));
@@ -5736,6 +5885,8 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-nostack","stat
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
             dispatch_attachment_total_count: 0,
+            send_mode: Default::default(),
+            takeover: None,
         };
         let ctx2 = StepExecutionContext {
             resume_session_id: Some(cid.clone()),

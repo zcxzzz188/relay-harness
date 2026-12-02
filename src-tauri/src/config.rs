@@ -331,6 +331,7 @@ pub fn load_state_from(path: &Path) -> PersistedState {
             updated_at,
             messages: legacy_msgs,
             native_sessions: HashMap::new(),
+            last_execution: None,
             running_count: 0,
             queued_count: 0,
             project_id: None,
@@ -339,7 +340,33 @@ pub fn load_state_from(path: &Path) -> PersistedState {
         state.messages.clear();
     }
 
+    reconcile_task_records(&mut state.tasks);
     state
+}
+
+/// Older versions inserted the same task ID for every follow-up. Preserve the paused
+/// pipeline instead of letting a newer, stale Running row hide its takeover state.
+pub fn reconcile_task_records(tasks: &mut Vec<crate::models::TaskRecord>) {
+    let mut unique: Vec<crate::models::TaskRecord> = Vec::new();
+    for mut record in std::mem::take(tasks) {
+        if let Some(existing) = unique.iter_mut().find(|t| t.task_id == record.task_id) {
+            let mut logs = std::mem::take(&mut existing.logs);
+            for line in &record.logs {
+                if !logs.contains(line) { logs.push(line.clone()); }
+            }
+            if existing.status == crate::models::TaskStatus::Running
+                && existing.paused_state.is_none()
+                && record.status == crate::models::TaskStatus::Paused
+                && record.paused_state.is_some()
+            {
+                std::mem::swap(existing, &mut record);
+            }
+            existing.logs = logs;
+        } else {
+            unique.push(record);
+        }
+    }
+    *tasks = unique;
 }
 
 pub fn save_state(state: &PersistedState) -> Result<(), String> {

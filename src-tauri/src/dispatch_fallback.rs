@@ -283,6 +283,8 @@ pub fn parse_and_validate_fallback_json(
         dispatch_attachments: Vec::new(),
         dispatch_attachment_notes: Vec::new(),
         dispatch_attachment_total_count: 0,
+        send_mode: Default::default(),
+        takeover: None,
     };
 
     Ok((task, json_summary))
@@ -323,7 +325,13 @@ where
     F: FnOnce(String, String) -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
-    if !fallback_enabled {
+    // Control messages must never be reinterpreted by the LLM as ordinary work.
+    let has_control_fields = body.lines().any(|line| {
+        ["操作", "接手步骤", "接手Agent", "发送方式"].iter().any(|key| {
+            line.trim().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with([':', '：']))
+        })
+    });
+    if !fallback_enabled || has_control_fields || rule_error == "主题与正文任务编号不一致" {
         return Err(TwoTierParseFailure {
             error: rule_error.to_string(),
             fallback_audit: None,

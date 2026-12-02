@@ -47,6 +47,22 @@ pub fn default_capabilities() -> Vec<AgentCapability> {
     ]
 }
 
+/// One capability map is shared by settings, UI takeover and email validation.
+pub fn efforts_for_model<'a>(cap: &'a AgentCapability, model: &str) -> &'a [String] {
+    cap.model_efforts.get(model.trim()).map(Vec::as_slice).unwrap_or(&[])
+}
+
+pub fn default_effort_for_model(cap: &AgentCapability, model: &str) -> Option<String> {
+    let available = efforts_for_model(cap, model);
+    cap.model_default_efforts.get(model).filter(|v| available.contains(v)).cloned()
+        .or_else(|| available.iter().find(|v| v.as_str() == "medium").or(available.first()).cloned())
+}
+
+fn parse_codex_default_efforts(raw: &str) -> HashMap<String, String> {
+    let Ok(cache) = serde_json::from_str::<CodexModelsCache>(raw) else { return HashMap::new(); };
+    cache.models.into_iter().filter_map(|m| m.default_reasoning_level.map(|effort| (m.slug, effort))).collect()
+}
+
 fn default_gemini_capability(note: Option<String>) -> AgentCapability {
     let efforts = vec![
         "low".to_string(),
@@ -67,6 +83,7 @@ fn default_gemini_capability(note: Option<String>) -> AgentCapability {
         models,
         efforts,
         model_efforts: HashMap::new(),
+        model_default_efforts: HashMap::new(),
         model_context_windows: HashMap::new(),
         queried_live: false,
         note,
@@ -94,6 +111,7 @@ fn default_deepseek_capability(note: Option<String>) -> AgentCapability {
         models,
         efforts,
         model_efforts,
+        model_default_efforts: HashMap::new(),
         model_context_windows: HashMap::new(),
         queried_live: false,
         note,
@@ -121,6 +139,7 @@ fn default_gpt_capability(note: Option<String>) -> AgentCapability {
         models,
         efforts,
         model_efforts: HashMap::new(),
+        model_default_efforts: HashMap::new(),
         model_context_windows: HashMap::new(),
         queried_live: false,
         note,
@@ -308,6 +327,8 @@ struct CodexModelsCache {
 struct CodexCacheModel {
     slug: String,
     #[serde(default)]
+    default_reasoning_level: Option<String>,
+    #[serde(default)]
     visibility: Option<String>,
     #[serde(default)]
     context_window: Option<usize>,
@@ -349,6 +370,7 @@ fn query_gpt_capability_sync() -> AgentCapability {
                     models,
                     efforts,
                     model_efforts,
+                    model_default_efforts: parse_codex_default_efforts(&content),
                     model_context_windows,
                     queried_live: true,
                     note: None,
@@ -503,6 +525,7 @@ async fn query_deepseek_capability(api_key: String) -> AgentCapability {
             models,
             efforts,
             model_efforts,
+            model_default_efforts: HashMap::new(),
             model_context_windows: HashMap::new(),
             queried_live: true,
             note: None,

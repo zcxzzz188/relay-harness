@@ -145,6 +145,32 @@ pub struct SavedDispatchAttachment {
     pub renamed_for_safety: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageSendMode {
+    #[default]
+    Auto,
+    Queue,
+    Immediate,
+}
+
+impl MessageSendMode {
+    pub fn as_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "自动恢复/排队",
+            Self::Queue => "排队",
+            Self::Immediate => "立即执行",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailTakeover {
+    pub step_index: usize,
+    pub agent: Option<AgentKind>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchTask {
     pub task_id: String,
@@ -180,6 +206,10 @@ pub struct DispatchTask {
     /// Total count of incoming DISPATCH attachments received in the email (saved + skipped).
     #[serde(default)]
     pub dispatch_attachment_total_count: usize,
+    #[serde(default)]
+    pub send_mode: MessageSendMode,
+    #[serde(default)]
+    pub takeover: Option<EmailTakeover>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +307,8 @@ pub struct PendingDoneEmail {
     /// True if sending failed with a permanent SMTP 5xx rejection (must not auto-spam on restart).
     #[serde(default)]
     pub permanent_failure: bool,
+    #[serde(default)]
+    pub dispatch_email_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +319,8 @@ pub struct DoneSentRecord {
     pub via: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    #[serde(default)]
+    pub dispatch_email_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +450,10 @@ pub struct LiveStepRun {
     pub task_id: String,
     pub step_index: usize,
     pub agent: AgentKind,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     pub label: String,
     pub elapsed_secs: u64,
     #[serde(default)]
@@ -475,6 +513,8 @@ pub struct Session {
     /// AgentKind::key_name() -> native CLI session state for resuming without re-sending full history
     #[serde(default)]
     pub native_sessions: HashMap<String, AgentNativeSession>,
+    #[serde(default)]
+    pub last_execution: Option<String>,
     /// Runtime-only count of active tasks running inside this session
     #[serde(default)]
     pub running_count: usize,
@@ -565,6 +605,8 @@ pub struct AgentCapability {
     /// Per-model supported effort levels (when available from live query).
     #[serde(default)]
     pub model_efforts: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub model_default_efforts: HashMap<String, String>,
     /// Optional per-model context window size in tokens (when available from live query or cache).
     #[serde(default)]
     pub model_context_windows: HashMap<String, usize>,

@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod artifact_acceptance;
 pub mod capabilities;
 pub mod config;
 pub mod context;
