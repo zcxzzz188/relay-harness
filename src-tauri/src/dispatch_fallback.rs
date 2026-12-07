@@ -13,6 +13,7 @@ use crate::semantic_router;
 use crate::watchdog;
 
 pub const DISPATCH_FALLBACK_TIMEOUT_SECS: u64 = 15;
+pub const DISPATCH_FALLBACK_MAX_TOKENS: u32 = 8192;
 pub const FALLBACK_SESSION_NOTICE: &str = "（规则解析失败，已由模型兜底解析）";
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,7 @@ pub struct FallbackAudit {
     pub rule_error: String,
     pub model_name: String,
     pub json_summary: Option<String>,
+    pub finish_reason: Option<String>,
     pub validation_result: String,
 }
 
@@ -29,6 +31,7 @@ impl FallbackAudit {
             format!("[解析兜底] 触发模型兜底解析（模型：{}）", self.model_name),
             format!("[解析兜底] 规则解析错误：{}", self.rule_error),
         ];
+        lines.push(format!("[解析兜底] finish_reason={}", self.finish_reason.as_deref().unwrap_or("unknown")));
         if let Some(ref js) = self.json_summary {
             lines.push(format!("[解析兜底] 模型返回 JSON 摘要：{}", js));
         } else {
@@ -77,7 +80,7 @@ pub fn build_fallback_prompts(body: &str, subject_task_id: &str) -> (String, Str
       "agent": "\"Gemini\" | \"DeepSeek\" | \"GPT\" | \"自动\" | null",
       "instruction": "字符串，该步骤明确要求做什么",
       "model": "字符串或 null，明确指定的模型名",
-      "effort": "\"高\" | \"中\" | \"低\" | null"
+      "effort": "原文档位字符串：low/medium/high/xhigh/max/ultra 或 高/中/低；未指定为 null，不得压缩档位"
     }
   ],
   "requirements": "字符串或 null，明确写出的要求",
@@ -237,12 +240,12 @@ pub fn parse_and_validate_fallback_json(
         let explicit_effort = opt_string_field(step_obj, "effort")
             .and_then(|raw_eff| parse_optional_effort(&raw_eff));
 
-        let decision = router::route_with_allowed(
+        let decision = router::route_dispatch_with_allowed(
             explicit_agent,
             &instruction,
             desc_ctx,
             explicit_model.as_deref(),
-            explicit_effort,
+            explicit_effort.as_deref(),
             allowed_agents.as_deref(),
         );
 
@@ -251,7 +254,7 @@ pub fn parse_and_validate_fallback_json(
             agent: decision.agent,
             instruction,
             model: decision.model,
-            effort: explicit_effort.unwrap_or(EffortLevel::Medium),
+            effort: explicit_effort.as_deref().map(EffortLevel::from_protocol).unwrap_or(EffortLevel::Medium),
             effective_effort: decision.effective_effort,
             auto_routed: decision.auto_routed,
             explicit_model,
@@ -296,10 +299,10 @@ pub async fn call_deepseek_fallback_raw(
     model: &str,
     sys_prompt: &str,
     user_prompt: &str,
-) -> Result<String, String> {
+) -> Result<semantic_router::DeepSeekChatOutput, String> {
     tokio::time::timeout(
         Duration::from_secs(DISPATCH_FALLBACK_TIMEOUT_SECS),
-        semantic_router::call_deepseek_chat_api(api_key, model, sys_prompt, user_prompt),
+        semantic_router::call_deepseek_chat_api_with_budget(api_key, model, sys_prompt, user_prompt, DISPATCH_FALLBACK_MAX_TOKENS),
     )
     .await
     .map_err(|_| {
@@ -323,7 +326,7 @@ pub async fn run_fallback_after_rule_error<F, Fut>(
 ) -> Result<(DispatchTask, FallbackAudit), TwoTierParseFailure>
 where
     F: FnOnce(String, String) -> Fut,
-    Fut: Future<Output = Result<String, String>>,
+    Fut: Future<Output = Result<semantic_router::DeepSeekChatOutput, String>>,
 {
     // Control messages must never be reinterpreted by the LLM as ordinary work.
     let has_control_fields = body.lines().any(|line| {
@@ -346,6 +349,7 @@ where
                 rule_error: rule_error.to_string(),
                 model_name: model_name.to_string(),
                 json_summary: None,
+                finish_reason: None,
                 validation_result: format!("调用失败：{call_err}"),
             };
             return Err(TwoTierParseFailure {
@@ -355,12 +359,13 @@ where
         }
     };
 
-    match parse_and_validate_fallback_json(&raw_output, subject_task_id, reply_to, email_id) {
+    match parse_and_validate_fallback_json(&raw_output.content, subject_task_id, reply_to, email_id) {
         Ok((task, json_summary)) => {
             let audit = FallbackAudit {
                 rule_error: rule_error.to_string(),
                 model_name: model_name.to_string(),
                 json_summary: Some(json_summary),
+                finish_reason: raw_output.finish_reason,
                 validation_result: format!("验证通过（共 {} 步）", task.steps.len()),
             };
             Ok((task, audit))
@@ -370,6 +375,7 @@ where
                 rule_error: rule_error.to_string(),
                 model_name: model_name.to_string(),
                 json_summary,
+                finish_reason: raw_output.finish_reason,
                 validation_result: format!("失败：{val_err}"),
             };
             Err(TwoTierParseFailure {
@@ -394,7 +400,7 @@ pub async fn parse_dispatch_two_tier<F, Fut>(
 ) -> Result<TwoTierParseSuccess, TwoTierParseFailure>
 where
     F: FnOnce(String, String) -> Fut,
-    Fut: Future<Output = Result<String, String>>,
+    Fut: Future<Output = Result<semantic_router::DeepSeekChatOutput, String>>,
 {
     match parser::parse_dispatch_body(body, Some(subject_task_id), reply_to, email_id) {
         Ok(task) => Ok(TwoTierParseSuccess {
@@ -471,20 +477,12 @@ fn opt_string_or_list_field(
     }
 }
 
-fn parse_optional_effort(raw: &str) -> Option<EffortLevel> {
+fn parse_optional_effort(raw: &str) -> Option<String> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() || s == "null" {
         return None;
     }
-    if s.contains('高') || s == "high" || s == "xhigh" || s == "max" {
-        Some(EffortLevel::High)
-    } else if s.contains('低') || s == "low" {
-        Some(EffortLevel::Low)
-    } else if s.contains('中') || s == "medium" {
-        Some(EffortLevel::Medium)
-    } else {
-        Some(parser::parse_effort(raw))
-    }
+    Some(parser::parse_effort(raw))
 }
 
 fn truncate_single_line(s: &str, max_chars: usize) -> String {
@@ -507,6 +505,33 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn fallback_preserves_the_same_named_efforts_as_rule_parser() {
+        let (prompt, _) = build_fallback_prompts("检查", "T107");
+        assert!(prompt.contains("low/medium/high/xhigh/max/ultra"));
+        for raw in ["low", "medium", "high", "XHIGH", "max", "ultra", "低", "中", "高"] {
+            let json = serde_json::json!({"task_id":"T107", "task":"检查", "steps":[{"agent":"GPT", "instruction":"检查", "model":"gpt-6.1-sol", "effort":raw}]}).to_string();
+            let (fallback, _) = parse_and_validate_fallback_json(&json, "T107", None, "test").unwrap();
+            let body = format!("任务编号：T107\n任务：检查\n步骤：\n1. GPT：检查，模型：gpt-6.1-sol，推理强度：{raw}");
+            let rule = parser::parse_dispatch_body(&body, Some("T107"), None, "test").unwrap();
+            assert_eq!(fallback.steps, rule.steps, "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_logs_finish_reason_for_success_and_empty_content() {
+        for (content, reason) in [(r#"{"task_id":"T107","task":"检查","steps":[{"agent":"GPT","instruction":"检查"}]}"#, "stop"), ("", "length")] {
+            let result = parse_dispatch_two_tier("自由格式", "T107", None, "test", "deepseek-flash", true,
+                |_, _| async { Ok(semantic_router::DeepSeekChatOutput { content: content.into(), finish_reason: Some(reason.into()) }) }).await;
+            let audit = if content.is_empty() { result.unwrap_err().fallback_audit.unwrap() } else { result.unwrap().fallback_audit.unwrap() };
+            assert!(audit.to_log_lines().iter().any(|line| line.contains(&format!("finish_reason={reason}"))));
+        }
+    }
+
+    fn model_output(content: String) -> semantic_router::DeepSeekChatOutput {
+        semantic_router::DeepSeekChatOutput { content, finish_reason: Some("stop".into()) }
+    }
 
     #[tokio::test]
     async fn rule_success_skips_model_for_both_classic_and_structured_formats() {
@@ -542,7 +567,7 @@ mod tests {
                 true,
                 move |_, _| async move {
                     calls_clone.fetch_add(1, Ordering::SeqCst);
-                    Ok("{}".to_string())
+                    Ok(model_output("{}".to_string()))
                 },
             )
             .await
@@ -608,7 +633,7 @@ mod tests {
             true,
             move |_sys, _usr| async move {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
-                Ok(mock_json.to_string())
+                Ok(model_output(mock_json.to_string()))
             },
         )
         .await
@@ -655,7 +680,7 @@ mod tests {
             "deepseek-flash",
             true,
             |_, _| async {
-                Ok(r#"{"task_id":"T202","task":"看代码","steps":[]}"#.to_string())
+                Ok(model_output(r#"{"task_id":"T202","task":"看代码","steps":[]}"#.to_string()))
             },
         )
         .await
@@ -673,7 +698,7 @@ mod tests {
             "deepseek-flash",
             true,
             |_, _| async {
-                Ok(r#"{"task_id":"T999","task":"看代码","steps":[{"agent":"Gemini","instruction":"先看代码"}]}"#.to_string())
+                Ok(model_output(r#"{"task_id":"T999","task":"看代码","steps":[{"agent":"Gemini","instruction":"先看代码"}]}"#.to_string()))
             },
         )
         .await
@@ -690,7 +715,7 @@ mod tests {
             "deepseek-flash",
             true,
             |_, _| async {
-                Ok(r#"{"task_id":"T202","task":"   ","steps":[{"agent":"Gemini","instruction":"先看代码"}]}"#.to_string())
+                Ok(model_output(r#"{"task_id":"T202","task":"   ","steps":[{"agent":"Gemini","instruction":"先看代码"}]}"#.to_string()))
             },
         )
         .await
@@ -707,7 +732,7 @@ mod tests {
             "deepseek-flash",
             true,
             |_, _| async {
-                Ok(r#"{"task_id":"T202","task":"写代码","steps":[{"agent":"UnknownBot","instruction":"写一个解析函数"}]}"#.to_string())
+                Ok(model_output(r#"{"task_id":"T202","task":"写代码","steps":[{"agent":"UnknownBot","instruction":"写一个解析函数"}]}"#.to_string()))
             },
         )
         .await
@@ -744,7 +769,7 @@ mod tests {
             "uid:1:503",
             "deepseek-flash",
             true,
-            |_, _| async { Ok("抱歉，我无法解析这封邮件".to_string()) },
+            |_, _| async { Ok(model_output("抱歉，我无法解析这封邮件".to_string())) },
         )
         .await
         .unwrap_err();
@@ -767,7 +792,7 @@ mod tests {
             false,
             move |_, _| async move {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
-                Ok("{}".to_string())
+                Ok(model_output("{}".to_string()))
             },
         )
         .await

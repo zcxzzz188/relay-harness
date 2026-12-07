@@ -68,6 +68,15 @@ pub enum EffortLevel {
 }
 
 impl EffortLevel {
+    /// Legacy three-level summary; execution uses the preserved protocol string.
+    pub fn from_protocol(raw: &str) -> Self {
+        match raw {
+            "low" => Self::Low,
+            "high" | "xhigh" | "max" | "ultra" => Self::High,
+            _ => Self::Medium,
+        }
+    }
+
     pub fn as_cli_str(&self) -> &'static str {
         match self {
             EffortLevel::High => "high",
@@ -104,9 +113,9 @@ pub struct TaskStep {
     /// Preserves explicit model string from DISPATCH (if any) so session-aware re-routing can honor it.
     #[serde(default)]
     pub explicit_model: Option<String>,
-    /// Preserves whether the step specified a protocol effort level in DISPATCH.
+    /// Preserves the exact named effort from DISPATCH, independent of the legacy summary.
     #[serde(default)]
-    pub explicit_effort: Option<EffortLevel>,
+    pub explicit_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

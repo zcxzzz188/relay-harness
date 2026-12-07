@@ -9,6 +9,24 @@ mod overhaul_tests {
     use crate::models::MessageSendMode;
 
     #[test]
+    fn dispatch_preserves_named_efforts_in_both_step_formats() {
+        for (raw, expected) in [("low", "low"), ("MeDiUm", "medium"), ("HIGH", "high"), ("XhIgH", "xhigh"), ("max", "max"), ("ultra", "ultra"), ("低", "low"), ("中", "medium"), ("高", "high")] {
+            for line in [
+                format!("1. GPT：检查，模型：gpt-6.1-sol，推理强度：{raw}"),
+                format!("步骤 1：agent GPT；做什么：检查；模型：gpt-6.1-sol；推理强度：{raw}"),
+            ] {
+                let body = format!("任务编号：T107\n任务：检查\n步骤：\n{line}");
+                let task = parse_dispatch_body(&body, Some("T107"), None, "test").unwrap();
+                let step = &task.steps[0];
+                assert_eq!(step.explicit_effort.as_deref(), Some(expected), "{line}");
+                assert_eq!(step.effective_effort.as_deref(), Some(expected), "{line}");
+                let saved = serde_json::to_string(step).unwrap();
+                assert_eq!(serde_json::from_str::<TaskStep>(&saved).unwrap(), *step);
+            }
+        }
+    }
+
+    #[test]
     fn reply_subjects_and_send_modes_preserve_task_identity() {
         for subject in [
             "Re: [HARNESS] T103 DISPATCH",
@@ -161,7 +179,7 @@ struct RawParsedStep {
     agent_spec: ParsedStepAgent,
     instruction: String,
     model: Option<String>,
-    effort: Option<EffortLevel>,
+    effort: Option<String>,
 }
 
 pub(crate) fn parse_agent_spec(raw: &str) -> Option<ParsedStepAgent> {
@@ -175,14 +193,19 @@ pub(crate) fn parse_agent_spec(raw: &str) -> Option<ParsedStepAgent> {
     }
 }
 
-pub(crate) fn parse_effort(raw: &str) -> EffortLevel {
+pub(crate) fn parse_effort(raw: &str) -> String {
     let s = raw.trim().to_ascii_lowercase();
-    if s.contains('高') || s == "high" {
-        EffortLevel::High
+    if s.contains('高') {
+        "high".into()
     } else if s.contains('低') || s == "low" {
-        EffortLevel::Low
+        "low".into()
+    } else if s.contains('中') {
+        "medium".into()
     } else {
-        EffortLevel::Medium
+        match s.as_str() {
+            "medium" | "high" | "xhigh" | "max" | "ultra" => s,
+            _ => "medium".into(),
+        }
     }
 }
 
@@ -331,7 +354,7 @@ fn parse_step_line(line: &str, fallback_index: usize) -> Option<RawParsedStep> {
 
             let mut instruction_parts = Vec::new();
             let mut model: Option<String> = None;
-            let mut effort: Option<EffortLevel> = None;
+            let mut effort: Option<String> = None;
 
             for part in parts {
                 if let Some(m) = strip_label(part, "模型") {
@@ -384,7 +407,7 @@ fn parse_step_line(line: &str, fallback_index: usize) -> Option<RawParsedStep> {
     let mut agent_spec: Option<ParsedStepAgent> = None;
     let mut instruction_parts: Vec<&str> = Vec::new();
     let mut model: Option<String> = None;
-    let mut effort: Option<EffortLevel> = None;
+    let mut effort: Option<String> = None;
 
     for seg in segments {
         if agent_spec.is_none() {
@@ -617,12 +640,12 @@ pub fn parse_dispatch_body(
             } else {
                 ""
             };
-            let decision = router::route_with_allowed(
+            let decision = router::route_dispatch_with_allowed(
                 explicit,
                 &raw.instruction,
                 desc_ctx,
                 raw.model.as_deref(),
-                raw.effort,
+                raw.effort.as_deref(),
                 allowed_agents.as_deref(),
             );
             TaskStep {
@@ -630,7 +653,7 @@ pub fn parse_dispatch_body(
                 agent: decision.agent,
                 instruction: raw.instruction,
                 model: decision.model,
-                effort: raw.effort.unwrap_or(EffortLevel::Medium),
+                effort: raw.effort.as_deref().map(EffortLevel::from_protocol).unwrap_or(EffortLevel::Medium),
                 effective_effort: decision.effective_effort,
                 auto_routed: decision.auto_routed,
                 explicit_model: raw.model,

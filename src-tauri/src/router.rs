@@ -9,7 +9,7 @@ use crate::capabilities;
 use crate::config;
 use crate::models::{
     default_llm_parser_fallback_enabled, default_watchdog_enabled, AgentKind, AgentModelSelection,
-    EffortLevel, SemanticRouterConfig,
+    AgentCapability, EffortLevel, SemanticRouterConfig,
 };
 
 const EMBEDDED_ROLES_JSON: &str = include_str!("../../agent-roles.json");
@@ -499,6 +499,56 @@ pub fn route_auto(step_text: &str, effort: Option<EffortLevel>) -> (AgentKind, O
     (decision.agent, decision.model)
 }
 
+/// DISPATCH carries named efforts rather than the legacy three-level summary.
+pub fn route_dispatch_with_allowed(
+    explicit_agent: Option<AgentKind>,
+    step_text: &str,
+    task_desc: &str,
+    explicit_model: Option<&str>,
+    protocol_effort: Option<&str>,
+    allowed_agents: Option<&[AgentKind]>,
+) -> RouteDecision {
+    let mut decision = route_with_allowed(
+        explicit_agent, step_text, task_desc, explicit_model, None, allowed_agents,
+    );
+    if let Some(requested) = protocol_effort {
+        decision.effective_effort = Some(resolve_dispatch_effort(
+            decision.agent, decision.model.as_deref(), requested, &[],
+        ));
+    }
+    decision
+}
+
+pub fn resolve_dispatch_effort(
+    agent: AgentKind,
+    model: Option<&str>,
+    requested: &str,
+    caps: &[AgentCapability],
+) -> String {
+    let requested = requested.trim().to_ascii_lowercase();
+    // Preserve DeepSeek's official compatibility mapping independently of other agents.
+    if agent == AgentKind::DeepSeek {
+        return map_deepseek_effort(&requested);
+    }
+    let cfg = get_roles_config();
+    let available = caps.iter().find(|c| c.agent == agent)
+        .map(|cap| capabilities::efforts_for_model(cap, model.unwrap_or("")))
+        .filter(|levels| !levels.is_empty())
+        .or_else(|| cfg.agents.iter()
+            .find(|e| parse_agent_name(&e.name) == Some(agent))
+            .map(|e| e.available_efforts.as_slice()))
+        .unwrap_or(&[]);
+    let rank = capabilities::effort_rank(&requested);
+    available.iter()
+        .filter(|level| capabilities::effort_rank(level) < 100)
+        .min_by_key(|level| {
+            let supported_rank = capabilities::effort_rank(level);
+            (supported_rank.abs_diff(rank), supported_rank)
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or(requested)
+}
+
 /// Return fallback agent from `agent-roles.json`.
 /// Gemini <-> DeepSeek; GPT never falls back and never serves as a coding fallback.
 pub fn fallback_agent(agent: AgentKind) -> Option<AgentKind> {
@@ -528,6 +578,31 @@ pub fn fallback_agent_with_allowed(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn dispatch_effort_uses_target_model_and_nearest_supported_rank() {
+        let mut caps = capabilities::default_capabilities();
+        let cap = caps.iter_mut().find(|c| c.agent == AgentKind::Gpt).unwrap();
+        cap.model_efforts.insert("restricted-model".into(), vec!["low".into(), "high".into(), "max".into()]);
+        cap.model_efforts.insert("other-model".into(), vec!["ultra".into()]);
+        for (requested, expected) in [("low", "low"), ("medium", "low"), ("high", "high"), ("xhigh", "high"), ("MAX", "max"), ("ultra", "max")] {
+            assert_eq!(resolve_dispatch_effort(AgentKind::Gpt, Some("restricted-model"), requested, &caps), expected);
+        }
+        assert_eq!(resolve_dispatch_effort(AgentKind::Gpt, Some("other-model"), "low", &caps), "ultra");
+        let legacy: crate::models::TaskStep = serde_json::from_value(serde_json::json!({
+            "index": 1, "agent": "Gpt", "instruction": "check", "model": "restricted-model",
+            "effort": "High", "explicit_effort": "High"
+        })).unwrap();
+        assert_eq!(resolve_dispatch_effort(legacy.agent, legacy.model.as_deref(), legacy.explicit_effort.as_deref().unwrap(), &caps), "high");
+    }
+
+    #[test]
+    fn dispatch_deepseek_keeps_official_string_mapping() {
+        for raw in ["low", "medium", "high", "xhigh", "max", "ultra"] {
+            let decision = route_dispatch_with_allowed(Some(AgentKind::DeepSeek), "计算", "", None, Some(raw), None);
+            assert_eq!(decision.effective_effort, Some(map_deepseek_effort(raw)));
+        }
+    }
 
     #[test]
     fn explicit_agent_overrides_keywords() {

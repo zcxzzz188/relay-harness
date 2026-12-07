@@ -279,6 +279,8 @@ struct DeepSeekChatResp {
 #[derive(Debug, Deserialize)]
 struct DeepSeekChoice {
     message: DeepSeekMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,6 +295,26 @@ pub(crate) async fn call_deepseek_chat_api(
     sys_prompt: &str,
     user_prompt: &str,
 ) -> Result<String, String> {
+    let output = call_deepseek_chat_api_with_budget(api_key, model, sys_prompt, user_prompt, 256).await?;
+    if output.content.is_empty() {
+        return Err(format!("DeepSeek 路由返回空内容（finish_reason={}）", output.finish_reason.as_deref().unwrap_or("unknown")));
+    }
+    Ok(output.content)
+}
+
+#[derive(Debug, Clone)]
+pub struct DeepSeekChatOutput {
+    pub content: String,
+    pub finish_reason: Option<String>,
+}
+
+pub(crate) async fn call_deepseek_chat_api_with_budget(
+    api_key: &str,
+    model: &str,
+    sys_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+) -> Result<DeepSeekChatOutput, String> {
     let key = api_key.trim();
     if key.is_empty() {
         return Err("未配置 DeepSeek API key".to_string());
@@ -310,7 +332,7 @@ pub(crate) async fn call_deepseek_chat_api(
             { "role": "user", "content": user_prompt }
         ],
         "temperature": 0.0,
-        "max_tokens": 256,
+        "max_tokens": max_tokens,
         "response_format": { "type": "json_object" }
     });
 
@@ -338,19 +360,17 @@ pub(crate) async fn call_deepseek_chat_api(
 
     let parsed: DeepSeekChatResp = serde_json::from_str(&text)
         .map_err(|e| format!("解析 DeepSeek API JSON 失败: {e}"))?;
-    let content = parsed
+    let choice = parsed
         .choices
         .into_iter()
-        .next()
-        .and_then(|c| c.message.content)
+        .next();
+    let finish_reason = choice.as_ref().and_then(|c| c.finish_reason.clone());
+    let content = choice.and_then(|c| c.message.content)
         .unwrap_or_default()
         .trim()
         .to_string();
 
-    if content.is_empty() {
-        return Err("DeepSeek 路由返回空内容".to_string());
-    }
-    Ok(content)
+    Ok(DeepSeekChatOutput { content, finish_reason })
 }
 
 async fn call_agy_router(

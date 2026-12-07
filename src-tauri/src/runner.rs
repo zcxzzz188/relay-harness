@@ -118,6 +118,18 @@ mod overhaul_tests {
         .is_err());
     }
 
+    #[test]
+    fn dispatch_logs_requested_and_effective_model_efforts() {
+        let mut task = crate::parser::parse_dispatch_body("任务编号：T107\n任务：检查\n步骤：\n1. GPT：检查，模型：limited，推理强度：ultra", Some("T107"), None, "test").unwrap();
+        let mut caps = capabilities::default_capabilities();
+        caps.iter_mut().find(|c| c.agent == AgentKind::Gpt).unwrap()
+            .model_efforts.insert("limited".into(), vec!["low".into(), "high".into()]);
+        let step = &mut task.steps[0];
+        step.effective_effort = Some(router::resolve_dispatch_effort(step.agent, step.model.as_deref(), step.explicit_effort.as_deref().unwrap(), &caps));
+        let (logs, _) = build_dispatch_initial_logs_and_muse_text("now", "session", None, &task, None);
+        assert!(logs.iter().any(|line| line.contains("请求：ultra；实际生效：high")));
+    }
+
     #[tokio::test]
     async fn immediate_emails_precede_fifo_without_losing_multiple_messages() {
         let registry = Arc::new(SessionExecRegistry::new());
@@ -3209,19 +3221,25 @@ impl AppController {
         } else {
             ""
         };
+        let caps = self.inner.lock().unwrap().capabilities.clone();
         for step in &mut task.steps {
             if step.auto_routed {
-                let decision = router::route_with_allowed(
+                let decision = router::route_dispatch_with_allowed(
                     None,
                     &step.instruction,
                     desc_ctx,
                     step.explicit_model.as_deref(),
-                    step.explicit_effort,
+                    step.explicit_effort.as_deref(),
                     Some(&allowed_agents),
                 );
                 step.agent = decision.agent;
                 step.model = decision.model;
                 step.effective_effort = decision.effective_effort;
+            }
+            if let Some(requested) = step.explicit_effort.as_deref() {
+                step.effective_effort = Some(router::resolve_dispatch_effort(
+                    step.agent, step.model.as_deref(), requested, &caps,
+                ));
             }
         }
 
@@ -3819,7 +3837,7 @@ impl AppController {
                                     effective_effort: eff,
                                     auto_routed: false,
                                     explicit_model: None,
-                                    explicit_effort: Some(EffortLevel::Low),
+                                    explicit_effort: Some("low".into()),
                                 };
                                 let pick_task = DispatchTask {
                                     task_id: task.task_id.clone(),
@@ -4565,8 +4583,14 @@ impl AppController {
                         true,
                     );
 
-                    let (fb_eff, fb_model) =
-                        router::resolve_effort_and_model(fb_agent, step.explicit_effort);
+                    let (mut fb_eff, fb_model) = router::resolve_effort_and_model(fb_agent, None);
+                    if let Some(requested) = step.explicit_effort.as_deref() {
+                        let caps = self.inner.lock().unwrap().capabilities.clone();
+                        fb_eff = Some(router::resolve_dispatch_effort(
+                            fb_agent, fb_model.as_deref(), requested, &caps,
+                        ));
+                    }
+                    self.append_log(&task.task_id, format!("[Fallback] 步骤 {} 实际生效推理强度：{}", step.index, fb_eff.as_deref().unwrap_or("默认")));
                     let fb_step = TaskStep {
                         index: step.index,
                         agent: fb_agent,
@@ -4576,7 +4600,7 @@ impl AppController {
                         effective_effort: fb_eff,
                         auto_routed: step.auto_routed,
                         explicit_model: None,
-                        explicit_effort: step.explicit_effort,
+                        explicit_effort: step.explicit_effort.clone(),
                     };
 
                     match self
@@ -5417,6 +5441,11 @@ pub fn build_dispatch_initial_logs_and_muse_text(
     )];
     if let Some(pnote) = project_note {
         initial_logs.push(format!("[{now}] [项目匹配] {pnote}"));
+    }
+    for step in &task.steps {
+        if let Some(requested) = &step.explicit_effort {
+            initial_logs.push(format!("[{now}] [推理强度] 步骤 {}（{}，模型：{}）请求：{}；实际生效：{}", step.index, step.agent.display_name(), step.model.as_deref().unwrap_or("默认"), requested, step.effective_effort.as_deref().unwrap_or(requested)));
+        }
     }
     if let Some(att_note) = format_dispatch_attachments_done_note(task) {
         initial_logs.push(format!("[{now}] [DISPATCH 附件] {att_note}"));
@@ -8482,6 +8511,7 @@ mod tests {
             raw_attachments: Vec::new(),
         };
         let sample_audit = FallbackAudit {
+            finish_reason: Some("stop".into()),
             rule_error: "任务 T013 未解析到任何有效步骤".into(),
             model_name: "deepseek-flash".into(),
             json_summary: Some(r#"{"task_id":"T013","task":"","steps":[]}"#.into()),
@@ -8581,6 +8611,7 @@ mod tests {
 
         // 2. Fallback-parsed success: session message carries notice, logs carry rule error + JSON + validation
         let audit = FallbackAudit {
+            finish_reason: Some("stop".into()),
             rule_error: "任务 T301 未解析到任何有效步骤".into(),
             model_name: "deepseek-flash".into(),
             json_summary: Some(r#"{"task_id":"T301","task":"补齐联机心跳","steps":[...]}"#.into()),
