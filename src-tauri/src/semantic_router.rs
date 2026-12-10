@@ -16,6 +16,11 @@ const DEEPSEEK_CHAT_COMPLETIONS_URL: &str = "https://api.deepseek.com/chat/compl
 const RECENT_CONTEXT_LIMIT: usize = 5;
 const RECENT_MSG_MAX_CHARS: usize = 300;
 
+#[cfg(test)]
+tokio::task_local! {
+    static DEEPSEEK_TEST_URL: String;
+}
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -225,7 +230,7 @@ pub async fn route_with_model(
     if model.is_empty() {
         return Err("未配置路由模型名".to_string());
     }
-    let router_label = format!("{}/{}", router_agent.display_name(), model);
+    let mut router_label = format!("{}/{}", router_agent.display_name(), model);
 
     let (sys_prompt, user_prompt) =
         build_routing_prompts(user_message, allowed_agents, recent_messages, exclude_msg_id);
@@ -233,8 +238,14 @@ pub async fn route_with_model(
     let call_future = async {
         match router_agent {
             AgentKind::DeepSeek => {
-                call_deepseek_chat_api(&app_cfg.deepseek_api_key, &model, &sys_prompt, &user_prompt)
-                    .await
+                let output =
+                    call_deepseek_chat_api(&app_cfg.deepseek_api_key, &model, &sys_prompt, &user_prompt)
+                        .await?;
+                router_label.push_str(&format!(
+                    "; finish_reason={}",
+                    output.finish_reason.as_deref().unwrap_or("unknown")
+                ));
+                Ok(output.content)
             }
             AgentKind::Gemini => call_agy_router(&model, &sys_prompt, &user_prompt, workdir).await,
             AgentKind::Gpt => call_codex_router(&model, &sys_prompt, &user_prompt, workdir).await,
@@ -294,12 +305,16 @@ pub(crate) async fn call_deepseek_chat_api(
     model: &str,
     sys_prompt: &str,
     user_prompt: &str,
-) -> Result<String, String> {
-    let output = call_deepseek_chat_api_with_budget(api_key, model, sys_prompt, user_prompt, 256).await?;
-    if output.content.is_empty() {
-        return Err(format!("DeepSeek 路由返回空内容（finish_reason={}）", output.finish_reason.as_deref().unwrap_or("unknown")));
+) -> Result<DeepSeekChatOutput, String> {
+    let output = call_deepseek_chat_api_with_budget(api_key, model, sys_prompt, user_prompt, 8192).await?;
+    let finish_reason = output.finish_reason.as_deref().unwrap_or("unknown");
+    if finish_reason == "length" {
+        return Err(format!("DeepSeek 判断返回内容被截断（finish_reason={finish_reason}）"));
     }
-    Ok(output.content)
+    if output.content.is_empty() {
+        return Err(format!("DeepSeek 判断返回空内容（finish_reason={finish_reason}）"));
+    }
+    Ok(output)
 }
 
 #[derive(Debug, Clone)]
@@ -336,8 +351,11 @@ pub(crate) async fn call_deepseek_chat_api_with_budget(
         "response_format": { "type": "json_object" }
     });
 
+    let url = DEEPSEEK_CHAT_COMPLETIONS_URL;
+    #[cfg(test)]
+    let url = DEEPSEEK_TEST_URL.try_with(Clone::clone).unwrap_or_else(|_| url.to_string());
     let resp = client
-        .post(DEEPSEEK_CHAT_COMPLETIONS_URL)
+        .post(url)
         .bearer_auth(key)
         .json(&payload)
         .send()
@@ -498,6 +516,111 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use crate::models::ChatSender;
+
+    async fn call_judgment_with_mock_response(
+        use_watchdog: bool,
+        content: Option<&str>,
+        finish_reason: Option<&str>,
+    ) -> (Result<String, String>, serde_json::Value) {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let body = json!({
+            "choices": [{"message": {"content": content}, "finish_reason": finish_reason}]
+        }).to_string();
+        let request = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                assert!(socket.read_buf(&mut bytes).await.unwrap() > 0);
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]);
+            let content_len: usize = headers.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            }).unwrap();
+            while bytes.len() < header_end + content_len {
+                assert!(socket.read_buf(&mut bytes).await.unwrap() > 0);
+            }
+            let payload = serde_json::from_slice(&bytes[header_end..header_end + content_len]).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            payload
+        });
+
+        let result = DEEPSEEK_TEST_URL.scope(url, async {
+            if use_watchdog {
+                crate::watchdog::evaluate_with_deepseek("test-key", "test-model", &crate::watchdog::WatchdogInput {
+                    task_description: "测试任务".into(),
+                    elapsed_secs: 1800,
+                    trigger: crate::watchdog::WatchdogTriggerKind::Periodic,
+                    trajectory_text: "cargo test".into(),
+                    event_count: 1,
+                    current_command: None,
+                }).await.map(|decision| decision.reason)
+            } else {
+                route_with_model(
+                    &SemanticRouterConfig {
+                        enabled: true,
+                        agent: "DeepSeek".into(),
+                        model: "test-model".into(),
+                    },
+                    &AppConfig { deepseek_api_key: "test-key".into(), ..Default::default() },
+                    Path::new("."), "测试路由", &[AgentKind::Gpt], &[], None,
+                ).await.map(|outcome| outcome.router_label)
+            }
+        }).await;
+        let payload = tokio::time::timeout(Duration::from_secs(5), request).await.unwrap().unwrap();
+        (result, payload)
+    }
+
+    #[tokio::test]
+    async fn routing_and_watchdog_send_8192_tokens_and_record_finish_reason() {
+        for (use_watchdog, content) in [
+            (false, r#"{"agents":["gpt"]}"#),
+            (true, r#"{"verdict":"progressing","confidence":"high","reason":"测试通过"}"#),
+        ] {
+            let (result, payload) = call_judgment_with_mock_response(use_watchdog, Some(content), Some("stop")).await;
+            assert_eq!(payload["max_tokens"], 8192);
+            assert_eq!(payload["model"], "test-model");
+            assert_eq!(payload["response_format"]["type"], "json_object");
+            assert!(result.unwrap().contains("finish_reason=stop"));
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_and_watchdog_errors_include_finish_reason() {
+        for use_watchdog in [false, true] {
+            let valid_content = if use_watchdog {
+                r#"{"verdict":"progressing","confidence":"high","reason":"测试通过"}"#
+            } else {
+                r#"{"agents":["gpt"]}"#
+            };
+            for (content, finish_reason) in [
+                (Some(""), Some("length")),
+                (None, Some("length")),
+                (Some(valid_content), Some("length")),
+                (Some(" \n "), Some("stop")),
+                (None, None),
+                (Some("invalid json"), Some("stop")),
+            ] {
+                let (result, _) = call_judgment_with_mock_response(use_watchdog, content, finish_reason).await;
+                let err = result.unwrap_err();
+                assert!(err.contains(&format!("finish_reason={}", finish_reason.unwrap_or("unknown"))), "{err}");
+                if finish_reason == Some("length") {
+                    assert!(err.contains("被截断"), "{err}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn parse_strict_and_fenced_json_and_enforce_allowlist() {

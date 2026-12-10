@@ -409,14 +409,18 @@ pub async fn evaluate_with_deepseek(
     input: &WatchdogInput,
 ) -> Result<WatchdogDecision, String> {
     let (sys_prompt, user_prompt) = build_watchdog_prompts(input);
-    let raw = tokio::time::timeout(
+    let output = tokio::time::timeout(
         Duration::from_secs(WATCHDOG_TIMEOUT_SECS),
         semantic_router::call_deepseek_chat_api(api_key, model, &sys_prompt, &user_prompt),
     )
     .await
     .map_err(|_| format!("watchdog 调用超时（>{WATCHDOG_TIMEOUT_SECS} 秒）"))??;
 
-    parse_watchdog_json(&raw)
+    let finish_reason = output.finish_reason.as_deref().unwrap_or("unknown");
+    let mut decision = parse_watchdog_json(&output.content)
+        .map_err(|err| format!("{err}（finish_reason={finish_reason}）"))?;
+    decision.reason.push_str(&format!("（finish_reason={finish_reason}）"));
+    Ok(decision)
 }
 
 /// Format a `ProcessEventKind::Watchdog` event for UI thinking chain & task logs.
