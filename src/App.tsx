@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { MarkdownView, normalizeLocalPathKey } from "./MarkdownView";
+import { CodexAccountsSettings } from "./CodexAccountsSettings";
 import type {
   AgentCapability,
   AgentKind,
@@ -1914,6 +1915,8 @@ export default function App() {
                   {saveMessage && <span className="save-msg">{saveMessage}</span>}
                 </div>
               </form>
+
+              <CodexAccountsSettings />
 
               {/* Global Permission Settings Card */}
               <div className="ag-card">

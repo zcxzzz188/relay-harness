@@ -185,6 +185,7 @@ pub struct ApprovalPrompt {
 pub type EventCallback = Arc<dyn Fn(ProcessEvent) + Send + Sync>;
 pub type NativeSessionCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type LogCallback = Arc<dyn Fn(String) + Send + Sync>;
+const CODEX_QUOTA_ERROR_PREFIX: &str = "[Codex账号额度错误] ";
 pub type ApprovalCallback =
     Arc<dyn Fn(ApprovalPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 pub type WatchdogJudgeCallback = Arc<
@@ -1698,6 +1699,15 @@ async fn spawn_and_verify(
         policy,
     )
     .await;
+    if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
+        if let Ok(out) = &result {
+            if !out.success {
+                if crate::codex_accounts::classify_quota_error(&out.stderr, chrono::Utc::now().timestamp()).is_some() {
+                    return Err(format!("{CODEX_QUOTA_ERROR_PREFIX}{}", out.stderr));
+                }
+            }
+        }
+    }
     reconcile_step_artifacts(acceptance, result, hooks)
 }
 
@@ -2070,6 +2080,14 @@ async fn spawn_stream_cli(
     }
 
     let raw_stdout = raw_stdout_lines.join("\n");
+    let quota_line = if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
+        raw_stdout_lines.iter().find(|line| {
+            serde_json::from_str::<Value>(line).ok().is_some_and(|v| {
+                matches!(v.get("type").and_then(Value::as_str), Some("error" | "turn.failed"))
+                    && crate::codex_accounts::classify_quota_error(line, chrono::Utc::now().timestamp()).is_some()
+            })
+        }).cloned()
+    } else { None };
     hooks.emit_log(format!("[进程终态] {}：退出码 {:?}，协议错误标志 {}", agent.cli_name(), status.code(), state.is_error_result));
     let codex_file_text = if let Some(ref out_file) = spec.codex_output_file {
         let text = if status.success() {
@@ -2116,9 +2134,9 @@ async fn spawn_stream_cli(
     process_events.extend(wd_ctx.take_watchdog_events());
 
     Ok(SpawnOutput {
-        success: status.success() && !state.is_error_result,
+        success: status.success() && !state.is_error_result && quota_line.is_none(),
         text: text.trim().to_string(),
-        stderr,
+        stderr: quota_line.map(|line| format!("{stderr}\n{line}")).unwrap_or(stderr),
         native_session_id: sid,
         process_events,
         watchdog_notes: wd_ctx.take_action_notes(),
@@ -2413,7 +2431,7 @@ async fn spawn_agy_acp(
                     "fs": { "readTextFile": false, "writeTextFile": false },
                     "terminal": false
                 },
-                "clientInfo": { "name": "harness", "version": "1.0.0" }
+                "clientInfo": { "name": "harness", "version": env!("CARGO_PKG_VERSION") }
             }
         }),
     )
@@ -2901,7 +2919,7 @@ async fn spawn_codex_app_server(
             "id": 1,
             "method": "initialize",
             "params": {
-                "clientInfo": { "name": "harness", "version": "1.0.0" },
+                "clientInfo": { "name": "harness", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": { "experimentalApi": false }
             }
         }),
@@ -3143,7 +3161,9 @@ async fn spawn_codex_app_server(
                                         .get("error")
                                         .and_then(|e| e.get("message").and_then(|x| x.as_str()))
                                         .unwrap_or("Codex turn 未完成");
-                                    rpc_error = Some(err_msg.to_string());
+                                    rpc_error = Some(if spec.envs.contains_key("CODEX_HOME") {
+                                        turn.get("error").unwrap_or(&Value::Null).to_string()
+                                    } else { err_msg.to_string() });
                                 }
                                 break;
                             }
@@ -3311,6 +3331,10 @@ async fn spawn_codex_app_server(
     let watchdog_notes = wd_ctx.take_action_notes();
 
     if let Some(err) = rpc_error {
+        let stderr = if spec.envs.contains_key("CODEX_HOME")
+            && crate::codex_accounts::classify_quota_error(&err, chrono::Utc::now().timestamp()).is_some() {
+            format!("{stderr}\n{err}")
+        } else { stderr };
         return Ok(SpawnOutput {
             success: false,
             text: err,
@@ -3755,6 +3779,86 @@ pub async fn run_step_with_hooks_and_policy<F>(
 where
     F: FnMut(String),
 {
+    let store = crate::codex_accounts::AccountStore::current();
+    if step.agent != AgentKind::Gpt || !store.configured()? {
+        return run_step_attempt(task, step, previous_outputs, exec_ctx, config, workdir, hooks, policy, &mut log, None).await;
+    }
+
+    let mut tried = std::collections::HashSet::new();
+    loop {
+        if hooks.is_cancelled() {
+            return run_step_attempt(task, step, previous_outputs, exec_ctx, config, workdir, hooks, policy, &mut log, None).await;
+        }
+        let Some(account) = store.next_account(&mut tried)? else {
+            let report = store.unavailable_report()?;
+            log(report.clone());
+            return Err(report);
+        };
+        let home = store.home(&account.name)?;
+        let mut ctx = exec_ctx.clone();
+        ctx.resume_session_id = if tried.len() > 1 { None } else {
+            store.resume_for(exec_ctx.resume_session_id.as_deref(), &account.name)?
+        };
+        if tried.len() > 1 {
+            ctx.full_history_block = format!("{}\n\n{}", crate::codex_accounts::CONTINUATION_NOTICE, exec_ctx.full_history_block);
+        }
+        log(format!("[Codex账号池] 选用账号 {}；{}", account.name,
+            if ctx.resume_session_id.is_some() { "同账号原生续接" } else { "新会话" }));
+
+        let mut account_hooks = hooks.clone();
+        let original_callback = hooks.on_native_session_id.clone();
+        let session_store = store.clone();
+        let account_name = account.name.clone();
+        let log_hook = hooks.on_log.clone();
+        account_hooks.on_native_session_id = Some(Arc::new(move |sid| {
+            if let Err(err) = session_store.remember_session(sid.clone(), account_name.clone()) {
+                if let Some(log) = &log_hook { log(format!("[Codex账号池] 无法记录会话归属，后续不会跨账号续接：{err}")); }
+            }
+            if let Some(callback) = &original_callback { callback(sid); }
+        }));
+        match run_step_attempt(task, step, previous_outputs, &ctx, config, workdir,
+            &account_hooks, policy, &mut log, Some(&home)).await {
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                if hooks.is_cancelled() || is_step_timeout_error(&err) { return Err(err); }
+                let Some(raw_error) = err.strip_prefix(CODEX_QUOTA_ERROR_PREFIX) else { return Err(err); };
+                let Some(quota) = crate::codex_accounts::classify_quota_error(raw_error, chrono::Utc::now().timestamp()) else {
+                    return Err(err);
+                };
+                store.mark_exhausted(&account.name, quota.retry_at)?;
+                log(format!("[Codex账号池] 账号 {} 额度错误原始行：{}", account.name, quota.raw_line));
+                log(format!("[Codex账号池] 账号 {} 标记耗尽，预计恢复 {}{}；自动选择下一账号续跑本步骤",
+                    account.name,
+                    chrono::DateTime::from_timestamp(quota.retry_at, 0).map(|t| t.to_rfc3339()).unwrap_or_default(),
+                    if quota.short_rate_limit { "（短时 rate limit；无重置时间时冷却 60 秒）" } else { "" }));
+            }
+        }
+    }
+}
+
+fn set_codex_home(spec: &mut InvocationSpec, home: Option<&Path>) {
+    if let Some(home) = home {
+        spec.envs.insert("CODEX_HOME".into(), home.display().to_string());
+        spec.args.splice(0..0, ["-c".into(), "cli_auth_credentials_store=\"file\"".into()]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_step_attempt<F>(
+    task: &DispatchTask,
+    step: &TaskStep,
+    previous_outputs: &[(usize, AgentKind, String)],
+    exec_ctx: &StepExecutionContext,
+    config: &AppConfig,
+    workdir: &Path,
+    hooks: &StepHooks,
+    policy: StepTimeoutPolicy,
+    mut log: F,
+    codex_home: Option<&Path>,
+) -> Result<AgentRunResult, String>
+where
+    F: FnMut(String),
+{
     if let Some(reason) = hooks.cancel_reason() {
         return Err(match reason {
             CancelReason::ManualInterrupt => format!(
@@ -3806,7 +3910,7 @@ where
                 &raw_prompt,
                 &att_bundle.prompt_text,
             );
-            let resume_spec = build_invocation(
+            let mut resume_spec = build_invocation(
                 step,
                 &resume_prompt,
                 config,
@@ -3816,6 +3920,7 @@ where
                 &att_bundle.image_paths,
                 &att_bundle.extra_dirs,
             )?;
+            set_codex_home(&mut resume_spec, codex_home);
 
             log(format!(
                 "启动步骤 {} ({} -> {}, 原生续接会话 {}, 工作目录: {}), 模型: {}, 推理强度: {}",
@@ -3872,7 +3977,7 @@ where
         &raw_prompt,
         &att_bundle.prompt_text,
     );
-    let primary_spec = build_invocation(
+    let mut primary_spec = build_invocation(
         step,
         &full_prompt,
         config,
@@ -3882,6 +3987,7 @@ where
         &att_bundle.image_paths,
         &att_bundle.extra_dirs,
     )?;
+    set_codex_home(&mut primary_spec, codex_home);
 
     log(format!(
         "启动步骤 {} ({} -> {}, 工作目录: {}), 模型: {}, 推理强度: {}",
@@ -3942,7 +4048,7 @@ where
             primary_effort_label,
             base_effort
         ));
-        let effort_fb_spec = build_invocation(
+        let mut effort_fb_spec = build_invocation(
             step,
             &full_prompt,
             config,
@@ -3952,6 +4058,7 @@ where
             &att_bundle.image_paths,
             &att_bundle.extra_dirs,
         )?;
+        set_codex_home(&mut effort_fb_spec, codex_home);
         let ef_out = spawn_and_verify(
                 acceptance.as_ref(),
             step.index,
@@ -4017,7 +4124,7 @@ where
         let note = model_fallback_note(&primary_spec, step.index, step.agent.cli_name(), fb_label);
         log(format!("[模型回退] {note}"));
 
-        let fallback_spec = build_invocation(
+        let mut fallback_spec = build_invocation(
             step,
             &full_prompt,
             config,
@@ -4027,6 +4134,7 @@ where
             &att_bundle.image_paths,
             &att_bundle.extra_dirs,
         )?;
+        set_codex_home(&mut fallback_spec, codex_home);
         let fb_out = spawn_and_verify(
                 acceptance.as_ref(),
             step.index,
@@ -4083,6 +4191,71 @@ fn truncate_log(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_home_is_child_only_for_exec_and_app_server_and_absent_by_default() {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        for permission_mode in [PermissionMode::FullControl, PermissionMode::AskApproval] {
+            let cfg = AppConfig { permission_mode, ..Default::default() };
+            let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+            set_codex_home(&mut spec, None);
+            assert!(!spec.envs.contains_key("CODEX_HOME"));
+            assert!(create_command(Path::new("codex.exe"), &spec, Path::new("."))
+                .as_std().get_envs().all(|(key, _)| key != "CODEX_HOME"));
+            let home = Path::new("C:\\Harness data\\codex-accounts\\fixture");
+            set_codex_home(&mut spec, Some(home));
+            let cmd = create_command(Path::new("codex.exe"), &spec, Path::new("."));
+            assert!(cmd.as_std().get_envs().any(|(key, value)| key == "CODEX_HOME" && value == Some(home.as_os_str())));
+            assert_eq!(&spec.args[..2], &["-c", "cli_auth_credentials_store=\"file\""]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_pool_captures_quota_from_both_execution_protocols() {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        for permission_mode in [PermissionMode::FullControl, PermissionMode::AskApproval] {
+            let cfg = AppConfig { permission_mode, ..Default::default() };
+            let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+            set_codex_home(&mut spec, Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+            let script = if permission_mode == PermissionMode::FullControl {
+                r#"'{"type":"item.completed","item":{"type":"agent_message","text":"partial answer"}}'; '{"type":"turn.failed","error":{"message":"fixture stopped","codexErrorInfo":"usageLimitExceeded"}}'; exit 1"#
+            } else {
+                r#"
+while ($line = [Console]::ReadLine()) {
+ $r = $line | ConvertFrom-Json
+ switch ($r.method) {
+  'initialize' { '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  'thread/start' { '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"fixture"},"model":"fixture"}}' }
+  'turn/start' {
+   '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"fixture stopped","codexErrorInfo":"usageLimitExceeded"}}}}'
+   exit
+  }
+ }
+}
+"#
+            };
+            spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()];
+            let err = spawn_and_verify(None, 1, AgentKind::Gpt, "quota test", Path::new("powershell.exe"), &spec,
+                Path::new(env!("CARGO_MANIFEST_DIR")), &StepHooks::default(), StepTimeoutPolicy::default())
+                .await.err().expect("quota must escape normal model fallback and acceptance");
+            assert!(err.contains("usageLimitExceeded"), "{err}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_pool_does_not_treat_assistant_content_as_quota_error() {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let mut spec = build_invocation(&step, "test", &AppConfig::default(), None, None, None, &[], &[]).unwrap();
+        set_codex_home(&mut spec, Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+            r#"'{"type":"item.completed","item":{"type":"agent_message","text":"usage limit reached is an example"}}'; '{"type":"turn.failed","error":{"message":"connection reset"}}'; exit 1"#.into()];
+        let out = spawn_and_verify(None, 1, AgentKind::Gpt, "negative quota test", Path::new("powershell.exe"), &spec,
+            Path::new(env!("CARGO_MANIFEST_DIR")), &StepHooks::default(), StepTimeoutPolicy::default()).await.unwrap();
+        assert!(!out.success);
+        assert!(out.text.contains("usage limit reached"));
+    }
     use crate::models::{EffortLevel, ExecutionMode};
 
     fn mk_step(

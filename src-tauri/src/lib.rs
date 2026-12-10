@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod artifact_acceptance;
 pub mod capabilities;
+pub mod codex_accounts;
 pub mod config;
 pub mod context;
 pub mod dispatch_fallback;
@@ -35,6 +36,12 @@ fn save_settings(
     config: AppConfig,
 ) -> Result<AppSnapshot, String> {
     controller.update_config(config)
+}
+
+#[tauri::command]
+async fn codex_account_pool(action: Option<codex_accounts::PoolAction>) -> Result<Vec<codex_accounts::AccountView>, String> {
+    tokio::task::spawn_blocking(move || codex_accounts::AccountStore::current().configure(action))
+        .await.map_err(|e| format!("账号池操作失败：{e}"))?
 }
 
 #[tauri::command]
@@ -247,6 +254,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             save_settings,
+            codex_account_pool,
             send_chat_message,
             delete_session,
             pick_folder,

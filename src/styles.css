@@ -2462,3 +2462,8 @@ body,
   background: #ffffff;
   color: #111827;
 }
+/* Codex account pool settings */
+.codex-account { margin-top: 16px; padding: 16px; border: 1px solid #d1d5db; border-radius: 8px; min-width: 0; }
+.codex-account .form-actions { flex-wrap: wrap; margin-bottom: 12px; }
+.codex-account-path { overflow-wrap: anywhere; }
+.codex-account textarea { display: block; box-sizing: border-box; width: 100%; margin: 8px 0; resize: vertical; }

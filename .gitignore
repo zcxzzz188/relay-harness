@@ -15,6 +15,7 @@ harness.state.json
 done_sent/
 logs/
 attachments/
+codex-accounts/
 harness_panic.log
 *.log
 .DS_Store
