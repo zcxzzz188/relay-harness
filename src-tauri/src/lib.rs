@@ -39,9 +39,20 @@ fn save_settings(
 }
 
 #[tauri::command]
-async fn codex_account_pool(action: Option<codex_accounts::PoolAction>) -> Result<Vec<codex_accounts::AccountView>, String> {
-    tokio::task::spawn_blocking(move || codex_accounts::AccountStore::current().configure(action))
+async fn codex_account_pool(action: Option<codex_accounts::PoolAction>) -> Result<codex_accounts::PoolView, String> {
+    tokio::task::spawn_blocking(move || codex_accounts::AccountStore::current().configure(action).map(Into::into))
         .await.map_err(|e| format!("账号池操作失败：{e}"))?
+}
+
+#[tauri::command]
+async fn start_codex_account_login(name: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || codex_accounts::AccountStore::current().start_login(&name))
+        .await.map_err(|e| format!("登录终端操作失败：{e}"))?
+}
+
+#[tauri::command]
+async fn probe_codex_account(name: String) -> Result<codex_accounts::ProbeResult, String> {
+    codex_accounts::AccountStore::current().probe(&name).await
 }
 
 #[tauri::command]
@@ -255,6 +266,8 @@ pub fn run() {
             get_snapshot,
             save_settings,
             codex_account_pool,
+            start_codex_account_login,
+            probe_codex_account,
             send_chat_message,
             delete_session,
             pick_folder,

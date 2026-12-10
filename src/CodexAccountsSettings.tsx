@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 interface Account {
   name: string;
@@ -8,84 +9,159 @@ interface Account {
   status: "not_logged_in" | "available" | "exhausted" | "disabled";
   exhausted_until: number | null;
   login_command: string;
+  logged_in: boolean;
 }
 
+interface PoolView {
+  accounts: Account[];
+  available_count: number;
+  total_count: number;
+}
+
+interface RowResult { success?: boolean; detail: string }
 const STATUS = { not_logged_in: "未登录", available: "可用", exhausted: "额度耗尽", disabled: "已禁用" };
 
 export function CodexAccountsSettings() {
-  const [accounts, setAccounts] = useState<Account[] | null>(null);
+  const [pool, setPool] = useState<PoolView | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [probing, setProbing] = useState<string | null>(null);
+  const [results, setResults] = useState<Record<string, RowResult>>({});
   const [message, setMessage] = useState("");
+  const busyRef = useRef(false);
+  const mounted = useRef(true);
+  const revision = useRef(0);
 
-  useEffect(() => {
-    let active = true;
-    const refresh = () => {
-      void invoke<Account[]>("codex_account_pool", { action: null })
-        .then((rows) => { if (active) setAccounts(rows); })
-        .catch((err) => { if (active) setMessage(String(err)); });
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 5000);
-    return () => { active = false; window.clearInterval(timer); };
+  const refresh = useCallback(async () => {
+    if (busyRef.current) return;
+    const request = ++revision.current;
+    try {
+      const view = await invoke<PoolView>("codex_account_pool", { action: null });
+      if (mounted.current && request === revision.current) setPool(view);
+    } catch (err) {
+      if (mounted.current && request === revision.current) setMessage(String(err));
+    }
   }, []);
 
+  useEffect(() => {
+    mounted.current = true;
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 5000);
+    let active = true;
+    let stopFocus: (() => void) | undefined;
+    void getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+      if (focused) void refresh();
+    }).then((stop) => { if (active) stopFocus = stop; else stop(); })
+      .catch((err) => { if (active) setMessage(String(err)); });
+    return () => {
+      active = false;
+      mounted.current = false;
+      revision.current += 1;
+      window.clearInterval(timer);
+      stopFocus?.();
+    };
+  }, [refresh]);
+
   async function change(action: Record<string, unknown>) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    revision.current += 1;
     setBusy(true);
     setMessage("");
     try {
-      setAccounts(await invoke<Account[]>("codex_account_pool", { action }));
-      if (action.type === "add") setName("");
-      setMessage(action.type === "sync" ? "已单向同步主配置和 skills" : "已保存");
+      const view = await invoke<PoolView>("codex_account_pool", { action });
+      if (mounted.current) {
+        setPool(view);
+        if (action.type === "add") setName("");
+        setMessage(action.type === "sync" ? "已单向同步主配置和 skills" : "已保存");
+      }
     } catch (err) {
-      setMessage(String(err));
+      if (mounted.current) setMessage(String(err));
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  async function accountAction(account: Account, action: "login" | "probe") {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    revision.current += 1;
+    setBusy(true);
+    if (action === "probe") setProbing(account.name);
+    setResults((prev) => ({ ...prev, [account.name]: { detail: action === "probe" ? "正在验证…" : "正在打开登录终端…" } }));
+    try {
+      let result: RowResult;
+      if (action === "login") {
+        await invoke("start_codex_account_login", { name: account.name });
+        result = { detail: "已打开登录终端，请在浏览器完成授权；登录后状态会自动刷新。" };
+      } else {
+        result = await invoke<RowResult>("probe_codex_account", { name: account.name });
+      }
+      if (mounted.current) setResults((prev) => ({ ...prev, [account.name]: result }));
+    } catch (err) {
+      if (mounted.current) setResults((prev) => ({ ...prev, [account.name]: { success: false, detail: String(err) } }));
+    } finally {
+      busyRef.current = false;
+      if (mounted.current) { setBusy(false); setProbing(null); void refresh(); }
     }
   }
 
   return (
     <section className="ag-card" aria-label="Codex 账号池" aria-busy={busy}>
       <div className="section-title">Codex 账号池</div>
+      <p className="codex-account-summary" role="status">可用 {pool?.available_count ?? "…"} 个 / 共 {pool?.total_count ?? "…"} 个</p>
       <p>按列表顺序选择可用账号，额度耗尽后自动切号续跑。未配置账号时使用原有默认登录。</p>
-      <p>登录状态依据本地登录文件判断，不在线预查额度；预计恢复后自动重新参与选号。</p>
-      <p>账号登录独立；新增时复制主 config.toml 和 skills，主环境更新后点击对应账号的“同步配置与 skills”。更改立即保存，移除仅移出账号池，登录目录保留。</p>
+      <p>状态依据本地登录文件和冷却标记自动刷新；“验证可用”仅在点击时发起最小模型请求，会消耗极少量额度，结果显示在对应账号行。</p>
+      {pool === null ? <p>正在读取账号池…</p> : pool.accounts.length === 0 ? <p>尚未配置账号，请在下方添加。</p> : null}
+      <ul className="codex-account-list">
+        {pool?.accounts.map((account, index) => (
+          <li key={account.name} className="codex-account">
+            <div className="codex-account-heading">
+              <strong>{index + 1}. {account.name}</strong>
+              <span className={`codex-account-status codex-account-status-${account.status}`}>
+                {STATUS[account.status]}
+                {account.status === "exhausted" && account.exhausted_until
+                  ? ` · 预计恢复 ${new Date(account.exhausted_until * 1000).toLocaleString()}` : ""}
+              </span>
+            </div>
+            <div className="form-actions">
+              <button type="button" className="ag-btn-primary" disabled={busy} onClick={() => void accountAction(account, "login")}>{account.logged_in ? "重新登录" : "登录"}</button>
+              <button type="button" disabled={busy || !account.logged_in} onClick={() => void accountAction(account, "probe")}>{probing === account.name ? "验证中…" : "验证可用"}</button>
+              <label><input type="checkbox" checked={account.enabled} disabled={busy}
+                onChange={(e) => void change({ type: "enable", name: account.name, enabled: e.target.checked })} /> 启用</label>
+              <button type="button" disabled={busy || index === 0} onClick={() => void change({ type: "move", name: account.name, delta: -1 })} aria-label={`上移 ${account.name}`}>上移</button>
+              <button type="button" disabled={busy || index === pool.accounts.length - 1} onClick={() => void change({ type: "move", name: account.name, delta: 1 })} aria-label={`下移 ${account.name}`}>下移</button>
+              <button type="button" disabled={busy} onClick={() => void change({ type: "sync", name: account.name })}>同步配置与 skills</button>
+              {account.exhausted_until && <button type="button" disabled={busy} onClick={() => void change({ type: "restore", name: account.name })}>提前恢复</button>}
+              <button type="button" disabled={busy} onClick={() => void change({ type: "remove", name: account.name })}>移除</button>
+              <button type="button" onClick={() => {
+                void navigator.clipboard.writeText(account.login_command)
+                  .then(() => setMessage(`${account.name} 的 PowerShell 7 登录命令已复制`))
+                  .catch((err) => setMessage(`复制失败，可展开“登录命令与目录”手动选择：${String(err)}`));
+              }}>复制登录命令</button>
+            </div>
+            {results[account.name] && <p role="status" className={results[account.name].success === false ? "codex-account-error" : ""}>{results[account.name].detail}</p>}
+            <details>
+              <summary>登录命令与目录</summary>
+              <p className="codex-account-path">{account.directory}</p>
+              <label htmlFor={`codex-login-${index}`}>PowerShell 7 登录命令</label>
+              <textarea id={`codex-login-${index}`} readOnly rows={3} value={account.login_command} />
+            </details>
+          </li>
+        ))}
+      </ul>
       <form onSubmit={(e) => { e.preventDefault(); void change({ type: "add", name }); }}>
         <div className="form-row">
           <label htmlFor="codex-account-name">账号名称</label>
-          <input id="codex-account-name" value={name} maxLength={48} required
+          <input id="codex-account-name" value={name} maxLength={48} required disabled={busy}
             onChange={(e) => setName(e.target.value)} placeholder="例如：工作账号" />
         </div>
         <div className="form-actions">
           <button type="submit" className="ag-btn-primary" disabled={busy || !name.trim()}>添加账号</button>
         </div>
       </form>
-      {accounts === null ? <p>正在读取账号池…</p> : accounts.length === 0 ? <p>尚未配置账号，当前使用默认 Codex 环境。</p> : null}
-      {accounts?.map((account, index) => (
-        <fieldset key={account.name} disabled={busy} className="codex-account">
-          <legend>{index + 1}. {account.name} — {STATUS[account.status]}</legend>
-          {account.status === "exhausted" && account.exhausted_until && (
-            <p>预计恢复：{new Date(account.exhausted_until * 1000).toLocaleString()}</p>
-          )}
-          <p className="codex-account-path">{account.directory}</p>
-          <div className="form-actions">
-            <label><input type="checkbox" checked={account.enabled}
-              onChange={(e) => void change({ type: "enable", name: account.name, enabled: e.target.checked })} /> 启用</label>
-            <button type="button" disabled={busy || index === 0} onClick={() => void change({ type: "move", name: account.name, delta: -1 })} aria-label={`上移 ${account.name}`}>上移</button>
-            <button type="button" disabled={busy || index === accounts.length - 1} onClick={() => void change({ type: "move", name: account.name, delta: 1 })} aria-label={`下移 ${account.name}`}>下移</button>
-            <button type="button" onClick={() => void change({ type: "sync", name: account.name })}>同步配置与 skills</button>
-            <button type="button" disabled={busy || !account.exhausted_until} onClick={() => void change({ type: "restore", name: account.name })}>提前恢复</button>
-            <button type="button" onClick={() => void change({ type: "remove", name: account.name })}>移除</button>
-          </div>
-          <label htmlFor={`codex-login-${index}`}>PowerShell 7 登录命令（用户自行登录）</label>
-          <textarea id={`codex-login-${index}`} readOnly rows={3} value={account.login_command} />
-          <button type="button" onClick={() => {
-            void navigator.clipboard.writeText(account.login_command)
-              .then(() => setMessage("登录命令已复制；登录完成后状态会自动刷新"))
-              .catch((err) => setMessage(`复制失败，可直接选择上方命令：${String(err)}`));
-          }}>复制登录命令</button>
-        </fieldset>
-      ))}
+      <p>新增时单向复制主 config.toml 和 skills；主环境更新后点击“同步配置与 skills”。更改立即保存，移除保留登录目录。</p>
       <p role="status" aria-live="polite">{message}</p>
     </section>
   );

@@ -31,6 +31,163 @@ pub struct AccountView {
     directory: String,
     status: &'static str,
     login_command: String,
+    logged_in: bool,
+}
+
+#[derive(Serialize)]
+pub struct PoolView {
+    pub accounts: Vec<AccountView>,
+    pub available_count: usize,
+    pub total_count: usize,
+}
+
+impl From<Vec<AccountView>> for PoolView {
+    fn from(accounts: Vec<AccountView>) -> Self {
+        Self {
+            available_count: accounts.iter().filter(|a| a.status == "available").count(),
+            total_count: accounts.len(),
+            accounts,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ProbeResult {
+    pub success: bool,
+    pub detail: String,
+}
+
+#[cfg(windows)]
+fn login_command(binary: &Path, home: &Path, name: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new("pwsh.exe");
+    let script = format!(
+        "$Host.UI.RawUI.WindowTitle = 'Harness Codex 登录 - {}'; & '{}' -c cli_auth_credentials_store=file login",
+        name.replace('\'', "''"), binary.display().to_string().replace('\'', "''")
+    );
+    command
+        .args(["-NoProfile", "-NoExit", "-Command", &script])
+        .env("CODEX_HOME", home)
+        .current_dir(home)
+        .creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE: login is explicitly user-interactive.
+    command
+}
+
+fn probe_command(binary: &Path, home: &Path) -> tokio::process::Command {
+    let mut command = if binary
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+    {
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.arg("/C").arg(binary);
+        cmd
+    } else {
+        tokio::process::Command::new(binary)
+    };
+    command
+        .args([
+            "-c",
+            "cli_auth_credentials_store=file",
+            "exec",
+            "--ignore-user-config",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--ephemeral",
+            "--json",
+            "Reply with OK only. Do not call tools or modify files.",
+        ])
+        .env("CODEX_HOME", home)
+        .current_dir(home)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    command
+}
+
+fn probe_result(success: bool, stdout: &str, stderr: &str) -> ProbeResult {
+    let mut completed = false;
+    let mut failed = false;
+    let mut error = None;
+    for line in stdout.lines() {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            match value.get("type").and_then(|v| v.as_str()) {
+                Some("turn.completed") => completed = true,
+                Some("turn.failed") => failed = true,
+                _ => {}
+            }
+            if matches!(
+                value.get("type").and_then(|v| v.as_str()),
+                Some("error" | "turn.failed")
+            ) {
+                if let Some(message) = value
+                    .pointer("/error/message")
+                    .or_else(|| value.get("message"))
+                    .and_then(|v| v.as_str())
+                {
+                    error = Some(message.to_string());
+                }
+            }
+        }
+    }
+    if success && completed && !failed {
+        ProbeResult {
+            success: true,
+            detail: "验证成功：账号已完成最小模型请求".into(),
+        }
+    } else {
+        let reason = error
+            .or_else(|| (!stderr.trim().is_empty()).then(|| stderr.trim().to_string()))
+            .unwrap_or_else(|| "Codex 未返回成功完成结果".into());
+        ProbeResult {
+            success: false,
+            detail: format!("验证失败：{}", reason.chars().take(400).collect::<String>()),
+        }
+    }
+}
+
+async fn run_probe(
+    mut command: tokio::process::Command,
+    timeout: std::time::Duration,
+) -> Result<ProbeResult, String> {
+    let child = command
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("启动验证失败：{e}"))?;
+    let pid = child.id();
+    // Retain the child while terminating its process tree, rather than dropping it on timeout first.
+    let mut output = Box::pin(child.wait_with_output());
+    match tokio::time::timeout(timeout, &mut output).await {
+        Ok(result) => {
+            let output = result.map_err(|e| format!("读取验证结果失败：{e}"))?;
+            Ok(probe_result(
+                output.status.success(),
+                &String::from_utf8_lossy(&output.stdout),
+                &String::from_utf8_lossy(&output.stderr),
+            ))
+        }
+        Err(_) => {
+            #[cfg(windows)]
+            if let Some(pid) = pid {
+                let _ = tokio::process::Command::new("taskkill.exe")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(0x0800_0000)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await;
+            }
+            #[cfg(not(windows))]
+            let _ = pid;
+            Err(format!(
+                "验证超时（{} 秒），已结束探活进程；可稍后重试",
+                timeout.as_secs()
+            ))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -263,6 +420,55 @@ impl AccountStore {
         Ok(home)
     }
 
+    fn configured_home(&self, name: &str) -> Result<PathBuf, String> {
+        let _lock = POOL_LOCK.lock().map_err(io_error)?;
+        if !self
+            .load()?
+            .accounts
+            .iter()
+            .any(|account| account.name == name)
+        {
+            return Err("账号不存在，请刷新列表后重试".into());
+        }
+        let home = self.home(name)?;
+        if !home.is_dir() {
+            return Err("账号目录不存在，请先同步配置".into());
+        }
+        Ok(home)
+    }
+
+    pub fn start_login(&self, name: &str) -> Result<(), String> {
+        let home = self.configured_home(name)?;
+        let binary = crate::agent::resolve_cli_binary(crate::models::AgentKind::Gpt)
+            .ok_or("未找到 Codex CLI，请检查安装和 PATH")?;
+        #[cfg(windows)]
+        {
+            login_command(&binary, &home, name)
+                .spawn()
+                .map_err(|e| format!("打开登录终端失败：{e}"))?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (binary, home);
+            Err("当前登录终端入口仅支持 Windows；请复制登录命令".into())
+        }
+    }
+
+    pub async fn probe(&self, name: &str) -> Result<ProbeResult, String> {
+        let home = self.configured_home(name)?;
+        if !has_auth(&home) {
+            return Err("账号未登录，请先完成登录".into());
+        }
+        let binary = crate::agent::resolve_cli_binary(crate::models::AgentKind::Gpt)
+            .ok_or("未找到 Codex CLI，请检查安装和 PATH")?;
+        run_probe(
+            probe_command(&binary, &home),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+    }
+
     fn sync(&self, name: &str, source: &Path) -> Result<(), String> {
         let home = self.home(name)?;
         fs::create_dir_all(&home).map_err(io_error)?;
@@ -360,6 +566,7 @@ impl AccountStore {
                 Ok(AccountView {
                     account: a.clone(),
                     status: self.status(a, now)?,
+                    logged_in: has_auth(&self.home(&a.name)?),
                     directory,
                     login_command,
                 })
@@ -666,6 +873,160 @@ mod tests {
         let q = classify_quota_error(&format!("usage limit reached; try again at {reset}"), now)
             .unwrap();
         assert!(q.retry_at > now && q.retry_at <= now + 3600);
+    }
+
+    #[test]
+    fn status_and_summary_refresh_auth_cooldown_and_disabled_accounts() {
+        let f = Fixture::new();
+        f.accounts(&["missing", "ready", "exhausted", "disabled", "recovered"]);
+        let missing_auth = f.0.home("missing").unwrap().join("auth.json");
+        fs::remove_file(&missing_auth).unwrap();
+        f.0.mark_exhausted("exhausted", Utc::now().timestamp() + 3600)
+            .unwrap();
+        f.0.mark_exhausted("recovered", Utc::now().timestamp() - 1)
+            .unwrap();
+        f.0.configure(Some(PoolAction::Enable {
+            name: "disabled".into(),
+            enabled: false,
+        }))
+        .unwrap();
+        let view: PoolView = f.0.configure(None).unwrap().into();
+        assert_eq!((view.available_count, view.total_count), (2, 5));
+        assert_eq!(
+            view.accounts.iter().map(|a| a.status).collect::<Vec<_>>(),
+            [
+                "not_logged_in",
+                "available",
+                "exhausted",
+                "disabled",
+                "available"
+            ]
+        );
+        assert!(!view.accounts[0].logged_in);
+        assert!(view.accounts[3].logged_in);
+        assert!(view.accounts[2].account.exhausted_until.unwrap() > Utc::now().timestamp());
+        fs::write(&missing_auth, "{}").unwrap();
+        assert_eq!(f.0.configure(None).unwrap()[0].status, "not_logged_in");
+        fs::write(
+            &missing_auth,
+            r#"{"tokens":{"access_token":"fixture-access","refresh_token":"fixture-refresh"}}"#,
+        )
+        .unwrap();
+        let refreshed: PoolView = f.0.configure(None).unwrap().into();
+        assert_eq!((refreshed.available_count, refreshed.total_count), (3, 5));
+        assert!(refreshed.accounts[0].logged_in);
+        let empty = PoolView::from(Vec::new());
+        assert_eq!((empty.available_count, empty.total_count), (0, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn login_command_scopes_home_and_quotes_resolved_cli() {
+        let f = Fixture::new();
+        f.accounts(&["a"]);
+        assert!(f.0.configured_home("unknown").is_err());
+        let home = f.0.configured_home("a").unwrap();
+        let command = login_command(Path::new("C:\\Codex tools\\quote'cli.exe"), &home, "a");
+        assert_eq!(command.get_program(), "pwsh.exe");
+        assert!(command.get_args().any(|a| a == "-NoExit"));
+        assert_eq!(command.get_current_dir(), Some(home.as_path()));
+        assert!(command
+            .get_envs()
+            .any(|(k, v)| k == "CODEX_HOME" && v == Some(home.as_os_str())));
+        let script = command.get_args().last().unwrap().to_string_lossy();
+        assert!(script.contains("& 'C:\\Codex tools\\quote''cli.exe'"));
+        assert!(script.ends_with("-c cli_auth_credentials_store=file login"));
+    }
+
+    #[test]
+    fn manual_probe_command_uses_only_selected_auth_and_no_shared_mcp_config() {
+        let f = Fixture::new();
+        f.accounts(&["a"]);
+        let home = f.0.home("a").unwrap();
+        let command = probe_command(Path::new("codex.exe"), &home);
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        for expected in [
+            "exec",
+            "--ignore-user-config",
+            "--ephemeral",
+            "--json",
+            "read-only",
+            "cli_auth_credentials_store=file",
+        ] {
+            assert!(args.iter().any(|arg| arg == expected), "{expected}");
+        }
+        assert!(!args.iter().any(|arg| arg == "resume"));
+        assert_eq!(command.as_std().get_current_dir(), Some(home.as_path()));
+        assert!(command
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "CODEX_HOME" && v == Some(home.as_os_str())));
+    }
+
+    #[test]
+    fn probe_requires_completed_turn_and_reports_real_failure_reason() {
+        assert!(probe_result(true, r#"{"type":"turn.completed"}"#, "").success);
+        assert!(!probe_result(true, "OK", "").success);
+        assert!(!probe_result(false, r#"{"type":"turn.completed"}"#, "").success);
+        let error = r#"{"type":"turn.failed","error":{"message":"usage limit reached"}}"#;
+        let result = probe_result(true, error, "");
+        assert!(!result.success);
+        assert!(result.detail.contains("usage limit reached"));
+        assert!(probe_result(false, "", "connection reset")
+            .detail
+            .contains("connection reset"));
+        assert!(
+            probe_result(
+                true,
+                "{\"type\":\"error\",\"message\":\"retrying\"}\n{\"type\":\"turn.completed\"}",
+                ""
+            )
+            .success
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn probe_process_handles_output_and_terminates_on_timeout_without_real_codex() {
+        let mut command = tokio::process::Command::new("powershell.exe");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                r#"'{"type":"turn.completed"}'"#,
+            ])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        assert!(
+            run_probe(command, std::time::Duration::from_secs(10))
+                .await
+                .unwrap()
+                .success
+        );
+        let mut sleeping = tokio::process::Command::new("powershell.exe");
+        sleeping
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep 60",
+            ])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let start = std::time::Instant::now();
+        assert!(run_probe(sleeping, std::time::Duration::from_millis(200))
+            .await
+            .err()
+            .unwrap()
+            .contains("验证超时"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

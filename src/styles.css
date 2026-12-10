@@ -2463,7 +2463,14 @@ body,
   color: #111827;
 }
 /* Codex account pool settings */
-.codex-account { margin-top: 16px; padding: 16px; border: 1px solid #d1d5db; border-radius: 8px; min-width: 0; }
+.codex-account-list { list-style: none; padding: 0; margin: 16px 0; }
+.codex-account { padding: 14px 0; border-bottom: 1px solid #d1d5db; min-width: 0; }
+.codex-account-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 10px; }
+.codex-account-status { padding: 3px 8px; border-radius: 12px; background: #f3f4f6; color: #374151; font-size: 12px; }
+.codex-account-status-available { background: #dcfce7; color: #166534; }
+.codex-account-status-exhausted { background: #fef3c7; color: #92400e; }
+.codex-account-summary { font-weight: 600; }
+.codex-account-error { color: #b91c1c; overflow-wrap: anywhere; }
 .codex-account .form-actions { flex-wrap: wrap; margin-bottom: 12px; }
 .codex-account-path { overflow-wrap: anywhere; }
 .codex-account textarea { display: block; box-sizing: border-box; width: 100%; margin: 8px 0; resize: vertical; }
