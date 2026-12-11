@@ -164,6 +164,7 @@ async fn run_cli_capture(
 ) -> Result<String, String> {
     let mut cmd = Command::new(binary);
     cmd.args(args)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -181,11 +182,48 @@ async fn run_cli_capture(
 
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    if out.status.success() || !stdout.trim().is_empty() {
+    if out.status.success() {
         Ok(format!("{stdout}\n{stderr}"))
     } else {
-        Err(stderr.trim().to_string())
+        Err(format!("退出码 {:?}: {stdout}\n{stderr}", out.status.code()))
     }
+}
+
+fn query_error_note(provider: &str, raw: &str, status: Option<u16>, secrets: &[&str]) -> String {
+    let lower = raw.to_lowercase();
+    let reason = if status == Some(402) || ["quota exceeded", "quota exhausted", "resource_exhausted", "usage limit", "weekly limit", "额度耗尽", "余额不足"].iter().any(|s| lower.contains(s)) {
+        "额度耗尽或余额不足"
+    } else if status == Some(401) || ["not logged in", "not signed in", "unauthenticated", "login required", "sign in required", "authentication required", "invalid api key", "未登录"].iter().any(|s| lower.contains(s)) {
+        if provider == "DeepSeek" { "API key 无效或认证失败" } else { "未登录或登录已失效" }
+    } else if status == Some(429) {
+        "请求限流或额度不足"
+    } else if status == Some(403) {
+        "访问被拒绝（权限或服务策略）"
+    } else if status.is_some_and(|s| s >= 500) {
+        "服务端错误"
+    } else if ["网络", "timeout", "timed out", "超时", "dns", "tls", "certificate", "connection", "connect error", "dial tcp", "network", "failed to fetch"].iter().any(|s| lower.contains(s)) {
+        "网络请求失败或超时"
+    } else {
+        "查询失败（原因未确定）"
+    };
+    let mut safe = raw.to_string();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) { safe = safe.replace(secret, "[已隐藏]"); }
+    let sensitive = regex::Regex::new(r#"(?i)\bauthorization["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?[^"'\s,;}]+|\bBearer\s+\S+|\bsk-[a-z0-9_-]+|\beyJ[a-z0-9_.-]+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|password|secret)["']?\s*[:=]\s*["']?[^"'\s,;}]+|://[^\s/@]+@"#).unwrap();
+    safe = sensitive.replace_all(&safe, "[已隐藏]").into_owned();
+    let summary = safe.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect::<String>();
+    let http = status.map(|s| format!("HTTP {s}；")).unwrap_or_default();
+    format!("未能查询到（{provider}：{reason}；{http}{}），显示默认值", if summary.is_empty() { "命令未提供错误详情" } else { &summary })
+}
+
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(e) = source {
+        parts.push(e.to_string());
+        source = e.source();
+        if parts.len() >= 6 { break; }
+    }
+    parts.join(": ")
 }
 
 async fn query_gemini_capability() -> AgentCapability {
@@ -226,13 +264,10 @@ async fn query_gemini_capability() -> AgentCapability {
         cap.note = None;
     } else {
         cap.queried_live = false;
-        let reason = match (models_ok, efforts_ok) {
-            (false, false) => "未能查询到（agy models 与 --help 均失败），显示默认值",
-            (false, true) => "未能查询到模型列表（可能是离线或未登录），模型显示默认值",
-            (true, false) => "未能查询到强度档位，档位显示默认值",
-            (true, true) => "",
-        };
-        cap.note = Some(reason.to_string());
+        let mut failures = Vec::new();
+        if !models_ok { failures.push(format!("agy models: {}", match &models_res { Ok(raw) | Err(raw) => raw })); }
+        if !efforts_ok { failures.push(format!("agy --help: {}", match &help_res { Ok(raw) | Err(raw) => raw })); }
+        cap.note = Some(query_error_note("Gemini", &failures.join("; "), None, &[]));
     }
     cap
 }
@@ -481,10 +516,8 @@ async fn query_deepseek_capability(api_key: String) -> AgentCapability {
         .build()
     {
         Ok(c) => c,
-        Err(_) => {
-            return default_deepseek_capability(Some(
-                "未能查询到（网络初始化失败），显示默认值".to_string(),
-            ))
+        Err(e) => {
+            return default_deepseek_capability(Some(query_error_note("DeepSeek", &format!("网络初始化失败: {}", error_chain(&e)), None, &[api_key.trim()])))
         }
     };
 
@@ -495,26 +528,21 @@ async fn query_deepseek_capability(api_key: String) -> AgentCapability {
         .await
     {
         Ok(r) => r,
-        Err(_) => {
-            return default_deepseek_capability(Some(
-                "未能查询到（请求 DeepSeek API 失败），显示默认值".to_string(),
-            ))
+        Err(e) => {
+            return default_deepseek_capability(Some(query_error_note("DeepSeek", &format!("网络请求失败: {}", error_chain(&e)), None, &[api_key.trim()])))
         }
     };
 
     if !resp.status().is_success() {
-        return default_deepseek_capability(Some(format!(
-            "未能查询到（HTTP {}），显示默认值",
-            resp.status().as_u16()
-        )));
+        let status = resp.status().as_u16();
+        let raw = resp.text().await.unwrap_or_else(|e| format!("读取错误响应失败: {}", error_chain(&e)));
+        return default_deepseek_capability(Some(query_error_note("DeepSeek", &raw, Some(status), &[api_key.trim()])));
     }
 
     let body = match resp.text().await {
         Ok(t) => t,
-        Err(_) => {
-            return default_deepseek_capability(Some(
-                "未能查询到（读取响应失败），显示默认值".to_string(),
-            ))
+        Err(e) => {
+            return default_deepseek_capability(Some(query_error_note("DeepSeek", &format!("读取响应失败: {}", error_chain(&e)), None, &[api_key.trim()])))
         }
     };
 
@@ -530,9 +558,7 @@ async fn query_deepseek_capability(api_key: String) -> AgentCapability {
             queried_live: true,
             note: None,
         },
-        None => default_deepseek_capability(Some(
-            "未能查询到（响应解析失败），显示默认值".to_string(),
-        )),
+        None => default_deepseek_capability(Some(query_error_note("DeepSeek", &format!("响应解析失败: {body}"), None, &[api_key.trim()]))),
     }
 }
 
@@ -582,6 +608,24 @@ pub fn parse_deepseek_models_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_query_errors_distinguish_causes_and_redact_secrets() {
+        for (raw, expected) in [("weekly limit reached", "额度耗尽"), ("not logged in", "未登录"), ("dial tcp: connection reset", "网络请求失败"), ("unexpected response", "原因未确定"), ("查询超时", "超时")] {
+            let note = query_error_note("Gemini", raw, None, &[]);
+            assert!(note.contains(expected), "{note}");
+            assert!(note.contains(raw));
+        }
+        for (status, expected) in [(401, "认证失败"), (402, "余额不足"), (403, "访问被拒绝"), (429, "请求限流"), (503, "服务端错误")] {
+            let note = query_error_note("DeepSeek", "upstream error", Some(status), &[]);
+            assert!(note.contains(expected), "{note}");
+            assert!(note.contains(&format!("HTTP {status}")));
+        }
+        let raw = r#"key=opaque-fixture-key Authorization: Bearer fixture-token {"access_token":"fixture-access","refresh_token":"fixture-refresh"} sk-fixture-secret eyJfixture.jwt.signature"#;
+        let note = query_error_note("DeepSeek", raw, Some(401), &["opaque-fixture-key"]);
+        for secret in ["opaque-fixture-key", "fixture-token", "fixture-access", "fixture-refresh", "sk-fixture-secret", "eyJfixture"] { assert!(!note.contains(secret), "secret was not redacted"); }
+        assert!(query_error_note("Gemini", &"错".repeat(500), None, &[]).chars().count() < 310);
+    }
 
     #[test]
     fn parse_agy_models_and_efforts() {

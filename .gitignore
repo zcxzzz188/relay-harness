@@ -21,3 +21,4 @@ harness_panic.log
 .DS_Store
 Thumbs.db
 releases/
+releases-archive/

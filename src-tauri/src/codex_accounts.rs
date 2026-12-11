@@ -37,6 +37,7 @@ pub struct AccountView {
     status: &'static str,
     login_command: String,
     logged_in: bool,
+    official_usage: Option<crate::usage::Usage>,
 }
 
 #[derive(Serialize)]
@@ -44,6 +45,7 @@ pub struct PoolView {
     pub accounts: Vec<AccountView>,
     pub available_count: usize,
     pub total_count: usize,
+    pub gemini_usage: Option<crate::usage::Usage>,
 }
 
 impl From<Vec<AccountView>> for PoolView {
@@ -52,6 +54,7 @@ impl From<Vec<AccountView>> for PoolView {
             available_count: accounts.iter().filter(|a| a.status == "available").count(),
             total_count: accounts.len(),
             accounts,
+            gemini_usage: crate::usage::cached_gemini(),
         }
     }
 }
@@ -467,11 +470,61 @@ impl AccountStore {
         }
         let binary = crate::agent::resolve_cli_binary(crate::models::AgentKind::Gpt)
             .ok_or("未找到 Codex CLI，请检查安装和 PATH")?;
-        run_probe(
+        let result = run_probe(
             probe_command(&binary, &home),
             std::time::Duration::from_secs(60),
         )
-        .await
+        .await?;
+        self.record_probe_result(name, &result)?;
+        self.refresh_usage(true).await?;
+        Ok(result)
+    }
+
+    fn record_probe_result(&self, name: &str, result: &ProbeResult) -> Result<(), String> {
+        if result.success {
+            self.configure(Some(PoolAction::Restore { name: name.into() }))?;
+            crate::usage::invalidate(&self.home(name)?);
+        }
+        Ok(())
+    }
+
+    fn apply_usage(&self, observed: &Account, generation: u64, home: PathBuf, usage: crate::usage::Usage) -> Result<(), String> {
+        let _lock = POOL_LOCK.lock().map_err(io_error)?;
+        let mut pool = self.load()?;
+        if let Some(account) = pool.accounts.iter_mut().find(|a| a.name == observed.name) {
+            // A later execution error wins over a query that started before that error.
+            if account.exhausted_until != observed.exhausted_until || crate::usage::generation(&home) != generation { return Ok(()); }
+            let old = account.exhausted_until;
+            match usage.available {
+                Some(true) => account.exhausted_until = None,
+                Some(false) => account.exhausted_until = usage.retry_at.or(old).or(Some(Utc::now().timestamp() + 60)),
+                None => {}
+            }
+            if old != account.exhausted_until { self.save(&pool)?; }
+            crate::usage::put(home, usage);
+        }
+        Ok(())
+    }
+
+    pub async fn refresh_usage(&self, force: bool) -> Result<(), String> {
+        let _refresh = crate::usage::REFRESH_LOCK.lock().await;
+        let accounts = { let _lock = POOL_LOCK.lock().map_err(io_error)?; self.load()?.accounts };
+        let mut queries = tokio::task::JoinSet::new();
+        for account in accounts {
+            let home = self.home(&account.name)?;
+            if !has_auth(&home) { crate::usage::invalidate(&home); continue; }
+            if !force && crate::usage::cached(&home).is_some_and(|u| u.fresh()) { continue; }
+            let generation = crate::usage::generation(&home);
+            queries.spawn(async move {
+                let usage = crate::usage::query_codex(&home).await;
+                (account, generation, home, usage)
+            });
+        }
+        while let Some(result) = queries.join_next().await {
+            let (observed, generation, home, usage) = result.map_err(io_error)?;
+            self.apply_usage(&observed, generation, home, usage)?;
+        }
+        Ok(())
     }
 
     fn sync(&self, name: &str, source: &Path) -> Result<(), String> {
@@ -489,6 +542,10 @@ impl AccountStore {
         }
         if !has_auth(&self.home(&a.name)?) {
             return Ok("not_logged_in");
+        }
+        if let Some(available) = crate::usage::cached(&self.home(&a.name)?)
+            .filter(|u| u.fresh()).and_then(|u| u.available) {
+            return Ok(if available { "available" } else { "exhausted" });
         }
         if a.exhausted_until.is_some_and(|until| until > now) {
             return Ok("exhausted");
@@ -572,6 +629,7 @@ impl AccountStore {
                     account: a.clone(),
                     status: self.status(a, now)?,
                     logged_in: has_auth(&self.home(&a.name)?),
+                    official_usage: crate::usage::cached(&self.home(&a.name)?),
                     directory,
                     login_command,
                 })
@@ -649,6 +707,7 @@ impl AccountStore {
             .find(|a| a.name == name)
             .ok_or("执行中的账号已移出账号池，停止切换")?;
         account.exhausted_until = Some(until);
+        crate::usage::invalidate(&self.home(name)?);
         self.save(&pool)
     }
 
@@ -872,6 +931,66 @@ pub(crate) mod tests {
             assert!(self.0.root.starts_with(std::env::temp_dir()));
             remove_tree(&self.0.root).unwrap();
         }
+    }
+
+    #[test]
+    fn official_usage_overrides_cooldown_and_probe_recovers_selection() {
+        let f = Fixture::new();
+        f.accounts(&["a", "b"]);
+        f.0.mark_exhausted("a", Utc::now().timestamp() + 86400).unwrap();
+        let observed = f.0.load().unwrap().accounts[0].clone();
+        let available = crate::usage::parse_codex(&serde_json::json!({"ordinaryUsageAllowed":true,"rateLimits":{}})).unwrap();
+        let home = f.0.home("a").unwrap();
+        f.0.apply_usage(&observed, crate::usage::generation(&home), home.clone(), available.clone()).unwrap();
+        assert_eq!(f.0.load().unwrap().accounts[0].exhausted_until, None);
+        assert_eq!(f.0.next_account(&mut HashSet::new()).unwrap().unwrap().name, "a");
+
+        let before_error = f.0.load().unwrap().accounts[0].clone();
+        let before_generation = crate::usage::generation(&home);
+        f.0.mark_exhausted("a", Utc::now().timestamp() + 3600).unwrap();
+        f.0.apply_usage(&before_error, before_generation, home.clone(), available.clone()).unwrap();
+        assert!(crate::usage::cached(&home).is_none());
+        assert_eq!(f.0.next_account(&mut HashSet::new()).unwrap().unwrap().name, "b");
+
+        let same_deadline = f.0.load().unwrap().accounts[0].clone();
+        let generation = crate::usage::generation(&home);
+        f.0.mark_exhausted("a", same_deadline.exhausted_until.unwrap()).unwrap();
+        f.0.apply_usage(&same_deadline, generation, home.clone(), available).unwrap();
+        assert!(crate::usage::cached(&home).is_none(), "新额度错误即使重置时间相同也不能被旧查询覆盖");
+
+        f.0.record_probe_result("a", &ProbeResult { success: false, detail: "网络失败".into() }).unwrap();
+        assert!(f.0.load().unwrap().accounts[0].exhausted_until.is_some());
+        f.0.record_probe_result("a", &ProbeResult { success: true, detail: "OK".into() }).unwrap();
+        assert_eq!(f.0.load().unwrap().accounts[0].exhausted_until, None);
+        assert_eq!(f.0.next_account(&mut HashSet::new()).unwrap().unwrap().name, "a");
+
+        let observed = f.0.load().unwrap().accounts[0].clone();
+        let until = Utc::now().timestamp() + 7200;
+        let exhausted = crate::usage::parse_codex(&serde_json::json!({"ordinaryUsageAllowed":false,"rateLimits":{"primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":until}}})).unwrap();
+        f.0.apply_usage(&observed, crate::usage::generation(&home), home.clone(), exhausted).unwrap();
+        assert_eq!(f.0.load().unwrap().accounts[0].exhausted_until, Some(until));
+        let observed = f.0.load().unwrap().accounts[0].clone();
+        let unknown = crate::usage::parse_codex(&serde_json::json!({"rateLimits":{}})).unwrap();
+        f.0.apply_usage(&observed, crate::usage::generation(&home), home, unknown).unwrap();
+        assert_eq!(f.0.next_account(&mut HashSet::new()).unwrap().unwrap().name, "b");
+    }
+
+    #[tokio::test]
+    #[ignore = "queries official usage for the configured accounts and reconciles cooldowns"]
+    async fn refresh_official_usage_live() {
+        assert!(std::env::var("HARNESS_CONFIG_DIR").is_ok(), "请显式指定已安装应用的数据目录");
+        let store = AccountStore::current();
+        assert!(store.configure(None).unwrap().iter().any(|a| a.logged_in), "需要已登录账号，不能以空列表视为成功");
+        store.refresh_usage(true).await.unwrap();
+        for account in store.configure(None).unwrap() {
+            if !account.logged_in { continue; }
+            let u = account.official_usage.as_ref().unwrap();
+            println!("{}: status={}, usage={}", account.account.name, account.status, serde_json::to_string(u).unwrap());
+            assert!(u.error.is_none(), "{} 官方用量查询失败", account.account.name);
+        }
+        let gemini = crate::usage::refresh_gemini(true).await;
+        println!("Antigravity: {}", serde_json::to_string(&gemini).unwrap());
+        assert!(gemini.error.is_none());
     }
 
     #[test]

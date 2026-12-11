@@ -14,6 +14,7 @@ pub mod runner;
 pub mod semantic_router;
 pub mod stream_parser;
 pub mod watchdog;
+pub mod usage;
 
 use std::collections::HashMap;
 use std::fs;
@@ -39,9 +40,16 @@ fn save_settings(
 }
 
 #[tauri::command]
-async fn codex_account_pool(action: Option<codex_accounts::PoolAction>) -> Result<codex_accounts::PoolView, String> {
-    tokio::task::spawn_blocking(move || codex_accounts::AccountStore::current().configure(action).map(Into::into))
-        .await.map_err(|e| format!("账号池操作失败：{e}"))?
+async fn codex_account_pool(action: Option<codex_accounts::PoolAction>, refresh: Option<bool>) -> Result<codex_accounts::PoolView, String> {
+    let store = codex_accounts::AccountStore::current();
+    let worker = store.clone();
+    tokio::task::spawn_blocking(move || worker.configure(action))
+        .await.map_err(|e| format!("账号池操作失败：{e}"))??;
+    if refresh.unwrap_or(false) {
+        let (accounts, _) = tokio::join!(store.refresh_usage(true), usage::refresh_gemini(true));
+        accounts?;
+    }
+    store.configure(None).map(Into::into)
 }
 
 #[tauri::command]

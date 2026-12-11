@@ -3788,7 +3788,8 @@ where
     F: FnMut(String),
 {
     if step.agent != AgentKind::Gpt {
-        return run_step_attempt(
+        if step.agent == AgentKind::Gemini { crate::usage::refresh_gemini(true).await; }
+        let result = run_step_attempt(
             task,
             step,
             previous_outputs,
@@ -3801,10 +3802,15 @@ where
             None,
         )
         .await;
+        if step.agent == AgentKind::Gemini {
+            tokio::spawn(async { crate::usage::refresh_gemini(true).await; });
+        }
+        return result;
     }
     let store = crate::codex_accounts::AccountStore::current();
+    store.refresh_usage(true).await?;
     let log = std::sync::Mutex::new(log);
-    run_codex_account_attempts(
+    let result = run_codex_account_attempts(
         &store,
         exec_ctx,
         hooks,
@@ -3828,7 +3834,9 @@ where
         },
         |line| log.lock().unwrap()(line),
     )
-    .await
+    .await;
+    tokio::spawn(async move { let _ = store.refresh_usage(true).await; });
+    result
 }
 
 fn codex_continuation(exec_ctx: &StepExecutionContext, reason: &str) -> StepExecutionContext {
