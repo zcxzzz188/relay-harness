@@ -1384,6 +1384,17 @@ impl AppController {
         }
     }
 
+    fn clear_native_session(&self, session_id: &str, agent: AgentKind, native_id: &str) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(session) = guard.persisted.sessions.iter_mut().find(|s| s.id == session_id) {
+            if session.native_sessions.get(agent.key_name()).is_some_and(|native| native.session_id == native_id) {
+                session.native_sessions.remove(agent.key_name());
+                config::save_state(&guard.persisted)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Local chat send: appends into an existing session (or lazily creates one on first message).
     /// When the target session is busy, local messages NEVER queue: they immediately preempt the
     /// currently running step (killing its process tree via `StepCancelToken` + `kill_process_tree`)
@@ -5038,6 +5049,12 @@ impl AppController {
                 ns_controller.save_native_session(&ns_sid, ns_agent, native_sid, ns_anchor.clone());
             }
         });
+        let clear_controller = self.clone();
+        let clear_session_id = session_id.to_string();
+        let on_native_session_invalidated: agent::NativeSessionInvalidatedCallback = Arc::new(move |native_sid| {
+            if ns_has_lease { clear_controller.clear_native_session(&clear_session_id, ns_agent, &native_sid)?; }
+            Ok(())
+        });
 
         // Watchdog background judge callback (reuses semantic router's DeepSeek model regardless of router toggle)
         let wd_enabled = router::get_watchdog_enabled();
@@ -5079,6 +5096,7 @@ impl AppController {
             on_event: Some(on_event),
             on_approval: Some(on_approval),
             on_native_session_id: Some(on_native_session_id),
+            on_native_session_invalidated: Some(on_native_session_invalidated),
             watchdog_judge: Some(wd_judge),
             on_log: Some(on_log),
             on_execution_config: Some(on_execution_config),

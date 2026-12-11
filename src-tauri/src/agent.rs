@@ -186,6 +186,8 @@ pub type EventCallback = Arc<dyn Fn(ProcessEvent) + Send + Sync>;
 pub type NativeSessionCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type LogCallback = Arc<dyn Fn(String) + Send + Sync>;
 const CODEX_QUOTA_ERROR_PREFIX: &str = "[Codex账号额度错误] ";
+const CODEX_SESSION_INVALID_PREFIX: &str = "[Codex会话失效] ";
+pub type NativeSessionInvalidatedCallback = Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>;
 pub type ApprovalCallback =
     Arc<dyn Fn(ApprovalPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 pub type WatchdogJudgeCallback = Arc<
@@ -199,6 +201,7 @@ pub struct StepHooks {
     pub on_event: Option<EventCallback>,
     pub on_approval: Option<ApprovalCallback>,
     pub on_native_session_id: Option<NativeSessionCallback>,
+    pub on_native_session_invalidated: Option<NativeSessionInvalidatedCallback>,
     pub watchdog_judge: Option<WatchdogJudgeCallback>,
     pub on_log: Option<LogCallback>,
     pub on_execution_config: Option<Arc<dyn Fn(Option<String>, String) + Send + Sync>>,
@@ -1705,6 +1708,9 @@ async fn spawn_and_verify(
                 if crate::codex_accounts::classify_quota_error(&out.stderr, chrono::Utc::now().timestamp()).is_some() {
                     return Err(format!("{CODEX_QUOTA_ERROR_PREFIX}{}", out.stderr));
                 }
+                if crate::codex_accounts::classify_session_invalid_error(&out.stderr).is_some() {
+                    return Err(format!("{CODEX_SESSION_INVALID_PREFIX}{}", out.stderr));
+                }
             }
         }
     }
@@ -2080,14 +2086,15 @@ async fn spawn_stream_cli(
     }
 
     let raw_stdout = raw_stdout_lines.join("\n");
-    let quota_line = if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
-        raw_stdout_lines.iter().find(|line| {
+    let diagnostic_lines = if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
+        raw_stdout_lines.iter().filter(|line| {
             serde_json::from_str::<Value>(line).ok().is_some_and(|v| {
                 matches!(v.get("type").and_then(Value::as_str), Some("error" | "turn.failed"))
-                    && crate::codex_accounts::classify_quota_error(line, chrono::Utc::now().timestamp()).is_some()
+                    && (crate::codex_accounts::classify_quota_error(line, chrono::Utc::now().timestamp()).is_some()
+                        || crate::codex_accounts::classify_session_invalid_error(line).is_some())
             })
-        }).cloned()
-    } else { None };
+        }).cloned().collect::<Vec<_>>()
+    } else { Vec::new() };
     hooks.emit_log(format!("[进程终态] {}：退出码 {:?}，协议错误标志 {}", agent.cli_name(), status.code(), state.is_error_result));
     let codex_file_text = if let Some(ref out_file) = spec.codex_output_file {
         let text = if status.success() {
@@ -2134,9 +2141,9 @@ async fn spawn_stream_cli(
     process_events.extend(wd_ctx.take_watchdog_events());
 
     Ok(SpawnOutput {
-        success: status.success() && !state.is_error_result && quota_line.is_none(),
+        success: status.success() && !state.is_error_result && diagnostic_lines.is_empty(),
         text: text.trim().to_string(),
-        stderr: quota_line.map(|line| format!("{stderr}\n{line}")).unwrap_or(stderr),
+        stderr: if diagnostic_lines.is_empty() { stderr } else { format!("{stderr}\n{}", diagnostic_lines.join("\n")) },
         native_session_id: sid,
         process_events,
         watchdog_notes: wd_ctx.take_action_notes(),
@@ -3332,7 +3339,8 @@ async fn spawn_codex_app_server(
 
     if let Some(err) = rpc_error {
         let stderr = if spec.envs.contains_key("CODEX_HOME")
-            && crate::codex_accounts::classify_quota_error(&err, chrono::Utc::now().timestamp()).is_some() {
+            && (crate::codex_accounts::classify_quota_error(&err, chrono::Utc::now().timestamp()).is_some()
+                || crate::codex_accounts::classify_session_invalid_error(&err).is_some()) {
             format!("{stderr}\n{err}")
         } else { stderr };
         return Ok(SpawnOutput {
@@ -3779,58 +3787,250 @@ pub async fn run_step_with_hooks_and_policy<F>(
 where
     F: FnMut(String),
 {
-    let store = crate::codex_accounts::AccountStore::current();
-    if step.agent != AgentKind::Gpt || !store.configured()? {
-        return run_step_attempt(task, step, previous_outputs, exec_ctx, config, workdir, hooks, policy, &mut log, None).await;
+    if step.agent != AgentKind::Gpt {
+        return run_step_attempt(
+            task,
+            step,
+            previous_outputs,
+            exec_ctx,
+            config,
+            workdir,
+            hooks,
+            policy,
+            &mut log,
+            None,
+        )
+        .await;
     }
+    let store = crate::codex_accounts::AccountStore::current();
+    let log = std::sync::Mutex::new(log);
+    run_codex_account_attempts(
+        &store,
+        exec_ctx,
+        hooks,
+        |ctx, attempt_hooks, home| {
+            let log = &log;
+            async move {
+                run_step_attempt(
+                    task,
+                    step,
+                    previous_outputs,
+                    &ctx,
+                    config,
+                    workdir,
+                    &attempt_hooks,
+                    policy,
+                    |line| log.lock().unwrap()(line),
+                    home.as_deref(),
+                )
+                .await
+            }
+        },
+        |line| log.lock().unwrap()(line),
+    )
+    .await
+}
+
+fn codex_continuation(exec_ctx: &StepExecutionContext, reason: &str) -> StepExecutionContext {
+    let mut ctx = exec_ctx.clone();
+    ctx.resume_session_id = None;
+    ctx.full_history_block = format!(
+        "{}\n\n{}",
+        crate::codex_accounts::continuation_notice(reason),
+        exec_ctx.full_history_block
+    );
+    ctx
+}
+
+async fn run_codex_account_attempts<I, Fut, L, T>(
+    store: &crate::codex_accounts::AccountStore,
+    exec_ctx: &StepExecutionContext,
+    hooks: &StepHooks,
+    mut invoke: I,
+    mut log: L,
+) -> Result<T, String>
+where
+    I: FnMut(StepExecutionContext, StepHooks, Option<PathBuf>) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+    L: FnMut(String),
+{
+    let pooled = store.configured()?;
+    let mut previous_quota: Option<String> = None;
 
     let mut tried = std::collections::HashSet::new();
     loop {
         if hooks.is_cancelled() {
-            return run_step_attempt(task, step, previous_outputs, exec_ctx, config, workdir, hooks, policy, &mut log, None).await;
+            return invoke(exec_ctx.clone(), hooks.clone(), None).await;
         }
-        let Some(account) = store.next_account(&mut tried)? else {
-            let report = store.unavailable_report()?;
-            log(report.clone());
-            return Err(report);
+        let account = if pooled {
+            let Some(account) = store.next_account(&mut tried)? else {
+                let report = store.unavailable_report()?;
+                log(report.clone());
+                return Err(report);
+            };
+            Some(account)
+        } else {
+            None
         };
-        let home = store.home(&account.name)?;
+        let owner = account
+            .as_ref()
+            .map(|a| a.name.as_str())
+            .unwrap_or(crate::codex_accounts::DEFAULT_ENVIRONMENT);
+        let label = if owner.is_empty() {
+            "默认环境"
+        } else {
+            owner
+        };
+        let home = account.as_ref().map(|a| store.home(&a.name)).transpose()?;
+        let resume = if previous_quota.is_some() {
+            None
+        } else {
+            store.resume_for(exec_ctx.resume_session_id.as_deref(), owner)?
+        };
         let mut ctx = exec_ctx.clone();
-        ctx.resume_session_id = if tried.len() > 1 { None } else {
-            store.resume_for(exec_ctx.resume_session_id.as_deref(), &account.name)?
-        };
-        if tried.len() > 1 {
-            ctx.full_history_block = format!("{}\n\n{}", crate::codex_accounts::CONTINUATION_NOTICE, exec_ctx.full_history_block);
+        ctx.resume_session_id = resume;
+        if let Some(reason) = &previous_quota {
+            ctx = codex_continuation(exec_ctx, reason);
+        } else if let Some(sid) = exec_ctx
+            .resume_session_id
+            .as_deref()
+            .filter(|_| ctx.resume_session_id.is_none())
+        {
+            let old_owner = store
+                .session_owner(sid)?
+                .map(|name| {
+                    if name.is_empty() {
+                        "默认环境".into()
+                    } else {
+                        name
+                    }
+                })
+                .unwrap_or_else(|| "未知账号".into());
+            ctx = codex_continuation(
+                exec_ctx,
+                &format!("原会话属于 {old_owner}，当前选用 {label}，禁止跨账号 resume"),
+            );
+            if let Some(clear) = &hooks.on_native_session_invalidated {
+                clear(sid.to_string())?;
+            }
         }
-        log(format!("[Codex账号池] 选用账号 {}；{}", account.name,
-            if ctx.resume_session_id.is_some() { "同账号原生续接" } else { "新会话" }));
+        if pooled {
+            log(format!(
+                "[Codex账号池] 选用账号 {label}；{}",
+                if ctx.resume_session_id.is_some() {
+                    "同账号原生续接"
+                } else {
+                    "新会话"
+                }
+            ));
+        }
 
         let mut account_hooks = hooks.clone();
         let original_callback = hooks.on_native_session_id.clone();
         let session_store = store.clone();
-        let account_name = account.name.clone();
+        let account_name = owner.to_string();
         let log_hook = hooks.on_log.clone();
+        let last_session = Arc::new(std::sync::Mutex::new(ctx.resume_session_id.clone()));
+        let observed_session = last_session.clone();
+        let binding_error = Arc::new(std::sync::Mutex::new(None));
+        let callback_error = binding_error.clone();
         account_hooks.on_native_session_id = Some(Arc::new(move |sid| {
             if let Err(err) = session_store.remember_session(sid.clone(), account_name.clone()) {
-                if let Some(log) = &log_hook { log(format!("[Codex账号池] 无法记录会话归属，后续不会跨账号续接：{err}")); }
+                if let Some(log) = &log_hook {
+                    log(format!("[Codex账号池] 无法记录会话归属：{err}"));
+                }
+                *callback_error.lock().unwrap() = Some(err);
+                return;
             }
-            if let Some(callback) = &original_callback { callback(sid); }
+            *observed_session.lock().unwrap() = Some(sid.clone());
+            if let Some(callback) = &original_callback {
+                callback(sid);
+            }
         }));
-        match run_step_attempt(task, step, previous_outputs, &ctx, config, workdir,
-            &account_hooks, policy, &mut log, Some(&home)).await {
-            Ok(result) => return Ok(result),
-            Err(err) => {
-                if hooks.is_cancelled() || is_step_timeout_error(&err) { return Err(err); }
-                let Some(raw_error) = err.strip_prefix(CODEX_QUOTA_ERROR_PREFIX) else { return Err(err); };
-                let Some(quota) = crate::codex_accounts::classify_quota_error(raw_error, chrono::Utc::now().timestamp()) else {
-                    return Err(err);
-                };
-                store.mark_exhausted(&account.name, quota.retry_at)?;
-                log(format!("[Codex账号池] 账号 {} 额度错误原始行：{}", account.name, quota.raw_line));
-                log(format!("[Codex账号池] 账号 {} 标记耗尽，预计恢复 {}{}；自动选择下一账号续跑本步骤",
-                    account.name,
-                    chrono::DateTime::from_timestamp(quota.retry_at, 0).map(|t| t.to_rfc3339()).unwrap_or_default(),
-                    if quota.short_rate_limit { "（短时 rate limit；无重置时间时冷却 60 秒）" } else { "" }));
+        let mut replayed_session = false;
+        loop {
+            let result = invoke(ctx.clone(), account_hooks.clone(), home.clone()).await;
+            if let Some(error) = binding_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            match result {
+                Ok(result) => return Ok(result),
+                Err(err) => {
+                    if hooks.is_cancelled() || is_step_timeout_error(&err) {
+                        return Err(err);
+                    }
+                    if pooled {
+                        if let Some(raw_error) = err.strip_prefix(CODEX_SESSION_INVALID_PREFIX) {
+                            let Some(raw_line) =
+                                crate::codex_accounts::classify_session_invalid_error(raw_error)
+                            else {
+                                return Err(err);
+                            };
+                            log(format!(
+                                "[Codex会话恢复] 账号 {label} 原始错误行：{raw_line}"
+                            ));
+                            let invalid_session = last_session.lock().unwrap().take();
+                            if let Some(sid) = invalid_session {
+                                if let Some(clear) = &hooks.on_native_session_invalidated {
+                                    clear(sid.clone())?;
+                                }
+                                store.forget_session(&sid)?;
+                            }
+                            if replayed_session {
+                                return Err(err);
+                            }
+                            replayed_session = true;
+                            ctx = codex_continuation(
+                                exec_ctx,
+                                &format!("会话失效：{}", truncate_log(&raw_line, 400)),
+                            );
+                            log(format!(
+                                "[Codex会话恢复] 账号 {label} 已清除失效会话；同账号新会话重跑一次"
+                            ));
+                            continue;
+                        }
+                    }
+                    if !pooled {
+                        return Err(err);
+                    }
+                    let Some(raw_error) = err.strip_prefix(CODEX_QUOTA_ERROR_PREFIX) else {
+                        return Err(err);
+                    };
+                    let Some(quota) = crate::codex_accounts::classify_quota_error(
+                        raw_error,
+                        chrono::Utc::now().timestamp(),
+                    ) else {
+                        return Err(err);
+                    };
+                    store.mark_exhausted(owner, quota.retry_at)?;
+                    log(format!(
+                        "[Codex账号池] 账号 {label} 额度错误原始行：{}",
+                        quota.raw_line
+                    ));
+                    log(format!(
+                        "[Codex账号池] 账号 {} 标记耗尽，预计恢复 {}{}；自动选择下一账号续跑本步骤",
+                        label,
+                        chrono::DateTime::from_timestamp(quota.retry_at, 0)
+                            .map(|t| t.to_rfc3339())
+                            .unwrap_or_default(),
+                        if quota.short_rate_limit {
+                            "（短时 rate limit；无重置时间时冷却 60 秒）"
+                        } else {
+                            ""
+                        }
+                    ));
+                    if let Some(clear) = &hooks.on_native_session_invalidated {
+                        let sid = last_session.lock().unwrap().clone();
+                        if let Some(sid) = sid {
+                            clear(sid)?;
+                        }
+                    }
+                    previous_quota = Some(format!(
+                        "账号 {label} 额度耗尽：{}",
+                        truncate_log(&quota.raw_line, 400)
+                    ));
+                    break;
+                }
             }
         }
     }
@@ -4191,6 +4391,228 @@ fn truncate_log(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_resume_requires_same_account_and_account_change_carries_history() {
+        for same_account in [true, false] {
+            let f = crate::codex_accounts::tests::Fixture::new();
+            f.accounts(if same_account { &["a", "b"] } else { &["b", "a"] });
+            f.0.remember_session("a-session".into(), "a".into()).unwrap();
+            let ctx = StepExecutionContext { resume_session_id: Some("a-session".into()), full_history_block: "original shared history".into(), ..Default::default() };
+            let mut calls = 0;
+            run_codex_account_attempts(&f.0, &ctx, &StepHooks::default(), |ctx, hooks, home| {
+                calls += 1;
+                assert_eq!(home.unwrap(), f.0.home(if same_account { "a" } else { "b" }).unwrap());
+                assert_eq!(ctx.resume_session_id.as_deref(), same_account.then_some("a-session"));
+                assert!(ctx.full_history_block.contains("original shared history"));
+                if !same_account {
+                    assert!(ctx.full_history_block.contains("禁止跨账号 resume"));
+                    assert!(ctx.full_history_block.contains("先检查 git diff"));
+                }
+                hooks.emit_native_session_id(if same_account { "a-session" } else { "b-session" });
+                std::future::ready(Ok::<_, String>(()))
+            }, |_| {}).await.unwrap();
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_quota_switch_always_starts_fresh_in_both_protocols() {
+        for permission_mode in [PermissionMode::FullControl, PermissionMode::AskApproval] {
+            let f = crate::codex_accounts::tests::Fixture::new();
+            f.accounts(&["a", "b"]);
+            f.0.remember_session("old-a".into(), "a".into()).unwrap();
+            let ctx = StepExecutionContext { resume_session_id: Some("old-a".into()), full_history_block: "shared-history".into(), ..Default::default() };
+            let mut attempts = Vec::new();
+            run_codex_account_attempts(&f.0, &ctx, &StepHooks::default(), |ctx, hooks, home| {
+                let home = home.unwrap();
+                attempts.push(home.file_name().unwrap().to_string_lossy().into_owned());
+                if attempts.len() == 1 {
+                    hooks.emit_native_session_id("failed-a");
+                    std::future::ready(Err(format!("{CODEX_QUOTA_ERROR_PREFIX}You’ve hit your usage limit.")))
+                } else {
+                    assert_eq!(ctx.resume_session_id, None);
+                    assert!(ctx.full_history_block.contains("额度耗尽"));
+                    assert!(ctx.full_history_block.contains("shared-history"));
+                    let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+                    let cfg = AppConfig { permission_mode, ..Default::default() };
+                    let mut spec = build_invocation(&step, "test", &cfg, None, None, ctx.resume_session_id.as_deref(), &[], &[]).unwrap();
+                    set_codex_home(&mut spec, Some(&home));
+                    assert!(spec.resume_session_id.is_none());
+                    assert!(!spec.args.iter().any(|arg| arg == "resume" || arg == "old-a"));
+                    hooks.emit_native_session_id("new-b");
+                    std::future::ready(Ok::<_, String>(()))
+                }
+            }, |_| {}).await.unwrap();
+            assert_eq!(attempts, ["a", "b"]);
+            assert_eq!(f.0.next_account(&mut std::collections::HashSet::new()).unwrap().unwrap().name, "b");
+            assert_eq!(f.0.session_owner("new-b").unwrap().as_deref(), Some("b"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_invalid_session_clears_saved_id_and_replays_current_account_once() {
+        let f = crate::codex_accounts::tests::Fixture::new();
+        f.accounts(&["a", "b"]);
+        f.0.remember_session("old-a".into(), "a".into()).unwrap();
+        let saved = Arc::new(std::sync::Mutex::new(Some("old-a".to_string())));
+        let saved_on_id = saved.clone();
+        let saved_on_clear = saved.clone();
+        let hooks = StepHooks {
+            on_native_session_id: Some(Arc::new(move |sid| *saved_on_id.lock().unwrap() = Some(sid))),
+            on_native_session_invalidated: Some(Arc::new(move |sid| {
+                let mut saved = saved_on_clear.lock().unwrap();
+                if saved.as_deref() == Some(&sid) { *saved = None; }
+                Ok(())
+            })), ..Default::default()
+        };
+        let ctx = StepExecutionContext { resume_session_id: Some("old-a".into()), full_history_block: "original-context".into(), ..Default::default() };
+        let mut calls = 0;
+        let mut logs = Vec::new();
+        run_codex_account_attempts(&f.0, &ctx, &hooks, |ctx, hooks, home| {
+            calls += 1;
+            assert_eq!(home.unwrap(), f.0.home("a").unwrap());
+            if calls == 1 {
+                assert_eq!(ctx.resume_session_id.as_deref(), Some("old-a"));
+                std::future::ready(Err(format!("{CODEX_SESSION_INVALID_PREFIX}thread old-a not found")))
+            } else {
+                assert_eq!(ctx.resume_session_id, None);
+                assert!(saved.lock().unwrap().is_none());
+                assert!(f.0.session_owner("old-a").unwrap().is_none());
+                assert!(ctx.full_history_block.contains("thread old-a not found"));
+                assert!(ctx.full_history_block.contains("original-context"));
+                hooks.emit_native_session_id("new-a");
+                std::future::ready(Ok::<_, String>(()))
+            }
+        }, |line| logs.push(line)).await.unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(saved.lock().unwrap().as_deref(), Some("new-a"));
+        assert!(logs.iter().any(|line| line.contains("原始错误行：thread old-a not found")));
+    }
+
+    #[tokio::test]
+    async fn codex_invalid_new_session_failure_stops_after_one_replay() {
+        let f = crate::codex_accounts::tests::Fixture::new();
+        f.accounts(&["a", "b"]);
+        let mut calls = 0;
+        let result: Result<(), String> = run_codex_account_attempts(&f.0, &StepExecutionContext::default(), &StepHooks::default(), |ctx, hooks, home| {
+            calls += 1;
+            assert_eq!(home.unwrap(), f.0.home("a").unwrap());
+            assert_eq!(ctx.resume_session_id, None);
+            let sid = format!("missing-{calls}");
+            hooks.emit_native_session_id(&sid);
+            std::future::ready(Err(format!("{CODEX_SESSION_INVALID_PREFIX}thread {sid} not found")))
+        }, |_| {}).await;
+        assert!(result.unwrap_err().contains("missing-2"));
+        assert_eq!(calls, 2);
+        assert!(f.0.session_owner("missing-1").unwrap().is_none());
+        assert!(f.0.session_owner("missing-2").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_default_environment_keeps_legacy_resume_and_never_sets_home() {
+        let f = crate::codex_accounts::tests::Fixture::new();
+        let ctx = StepExecutionContext { resume_session_id: Some("legacy-default".into()), ..Default::default() };
+        let mut calls = 0;
+        run_codex_account_attempts(&f.0, &ctx, &StepHooks::default(), |ctx, hooks, home| {
+            calls += 1;
+            assert!(home.is_none());
+            assert_eq!(ctx.resume_session_id.as_deref(), Some("legacy-default"));
+            hooks.emit_native_session_id("default-new");
+            std::future::ready(Ok::<_, String>(()))
+        }, |_| {}).await.unwrap();
+        assert_eq!(calls, 1);
+        assert!(!f.0.configured().unwrap());
+        assert_eq!(f.0.session_owner("default-new").unwrap().as_deref(), Some(crate::codex_accounts::DEFAULT_ENVIRONMENT));
+        f.0.remember_session("pool-session".into(), "removed-account".into()).unwrap();
+        let ctx = StepExecutionContext { resume_session_id: Some("pool-session".into()), ..Default::default() };
+        run_codex_account_attempts(&f.0, &ctx, &StepHooks::default(), |ctx, _, home| {
+            assert!(home.is_none());
+            assert!(ctx.resume_session_id.is_none());
+            assert!(ctx.full_history_block.contains("禁止跨账号 resume"));
+            std::future::ready(Ok::<_, String>(()))
+        }, |_| {}).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_all_accounts_exhausted_stops_after_each_account_once() {
+        let f = crate::codex_accounts::tests::Fixture::new();
+        f.accounts(&["a", "b"]);
+        let mut accounts = Vec::new();
+        let result: Result<(), String> = run_codex_account_attempts(&f.0, &StepExecutionContext::default(), &StepHooks::default(), |ctx, _, home| {
+            assert!(ctx.resume_session_id.is_none());
+            accounts.push(home.unwrap().file_name().unwrap().to_string_lossy().into_owned());
+            std::future::ready(Err(format!("{CODEX_QUOTA_ERROR_PREFIX}usage_limit_exceeded")))
+        }, |_| {}).await;
+        let error = result.unwrap_err();
+        assert_eq!(accounts, ["a", "b"]);
+        assert!(error.contains("a：额度耗尽；预计恢复") && error.contains("b：额度耗尽；预计恢复"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn t160_unicode_quota_takes_priority_over_thread_stderr_in_both_protocols() {
+        for permission_mode in [PermissionMode::FullControl, PermissionMode::AskApproval] {
+            let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+            let cfg = AppConfig { permission_mode, ..Default::default() };
+            let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+            set_codex_home(&mut spec, Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+            let prelude = r#"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$message = 'You' + [char]0x2019 + 've hit your usage limit. Try again at Dec 13th, 2026 7:14 PM.'
+[Console]::Error.WriteLine('failed to record rollout items: thread missing-session not found')
+"#;
+            let script = if permission_mode == PermissionMode::FullControl {
+                format!("{prelude}\n@{{type='turn.failed';error=@{{message=$message}}}} | ConvertTo-Json -Depth 8 -Compress; exit 1")
+            } else {
+                format!("{prelude}\n{}", r#"
+while ($line = [Console]::ReadLine()) {
+ $r = $line | ConvertFrom-Json
+ switch ($r.method) {
+  'initialize' { '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  'thread/start' { '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"fixture"},"model":"fixture"}}' }
+  'turn/start' {
+   @{jsonrpc='2.0';method='turn/completed';params=@{turn=@{status='failed';error=@{message=$message}}}} | ConvertTo-Json -Depth 8 -Compress
+   exit
+  }
+ }
+}
+"#)
+            };
+            spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script];
+            let error = spawn_and_verify(None, 1, AgentKind::Gpt, "T160 terminal test", Path::new("powershell.exe"), &spec,
+                Path::new(env!("CARGO_MANIFEST_DIR")), &StepHooks::default(), StepTimeoutPolicy::default()).await.err().unwrap();
+            assert!(error.starts_with(CODEX_QUOTA_ERROR_PREFIX), "{error}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_session_lookup_errors_escape_resume_fallback_in_both_protocols() {
+        for permission_mode in [PermissionMode::FullControl, PermissionMode::AskApproval] {
+            let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+            let cfg = AppConfig { permission_mode, ..Default::default() };
+            let mut spec = build_invocation(&step, "test", &cfg, None, None, Some("missing-session"), &[], &[]).unwrap();
+            set_codex_home(&mut spec, Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+            let script = if permission_mode == PermissionMode::FullControl {
+                r#"'{"type":"turn.failed","error":{"message":"thread missing-session not found"}}'; exit 1"#
+            } else {
+                r#"
+while ($line = [Console]::ReadLine()) {
+ $r = $line | ConvertFrom-Json
+ switch ($r.method) {
+  'initialize' { '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  'thread/resume' { '{"jsonrpc":"2.0","id":2,"error":{"message":"thread missing-session not found"}}'; exit }
+ }
+}
+"#
+            };
+            spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()];
+            let error = spawn_and_verify(None, 1, AgentKind::Gpt, "invalid session terminal test", Path::new("powershell.exe"), &spec,
+                Path::new(env!("CARGO_MANIFEST_DIR")), &StepHooks::default(), StepTimeoutPolicy::default()).await.err().unwrap();
+            assert!(error.starts_with(CODEX_SESSION_INVALID_PREFIX), "{error}");
+        }
+    }
 
     #[test]
     fn codex_home_is_child_only_for_exec_and_app_server_and_absent_by_default() {

@@ -8,7 +8,12 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 static POOL_LOCK: Mutex<()> = Mutex::new(());
-pub const CONTINUATION_NOTICE: &str = "上一次尝试因 Codex 账号额度耗尽中断，工作区文件可能已改一半。先检查 git diff 和相关文件的现状，再接着完成本步骤；不要从头重做已经完成的部分。以下仍是本次任务原有的上下文与要求。";
+// Empty names cannot be configured, so this owner identifies the default Codex environment.
+pub const DEFAULT_ENVIRONMENT: &str = "";
+
+pub fn continuation_notice(reason: &str) -> String {
+    format!("本步骤从新会话续跑，原因：{reason}。工作区文件可能已改一半，先检查 git diff 和相关文件的现状，再接着完成本步骤；不要从头重做已经完成的部分。以下仍是本次任务原有的上下文与要求。")
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Account {
@@ -601,7 +606,8 @@ impl AccountStore {
             .filter(|sid| {
                 pool.session_accounts
                     .get(*sid)
-                    .is_some_and(|name| name == account)
+                    .map(|name| name == account)
+                    .unwrap_or(account == DEFAULT_ENVIRONMENT)
             })
             .map(str::to_owned))
     }
@@ -609,8 +615,29 @@ impl AccountStore {
     pub fn remember_session(&self, session: String, account: String) -> Result<(), String> {
         let _lock = POOL_LOCK.lock().map_err(io_error)?;
         let mut pool = self.load()?;
+        if pool
+            .session_accounts
+            .get(&session)
+            .is_some_and(|owner| owner != &account)
+        {
+            return Err(format!("Codex 会话 {session} 已属于另一账号，拒绝改写归属"));
+        }
         pool.session_accounts.insert(session, account);
         self.save(&pool)
+    }
+
+    pub fn session_owner(&self, session: &str) -> Result<Option<String>, String> {
+        let _lock = POOL_LOCK.lock().map_err(io_error)?;
+        Ok(self.load()?.session_accounts.get(session).cloned())
+    }
+
+    pub fn forget_session(&self, session: &str) -> Result<(), String> {
+        let _lock = POOL_LOCK.lock().map_err(io_error)?;
+        let mut pool = self.load()?;
+        if pool.session_accounts.remove(session).is_some() {
+            self.save(&pool)?;
+        }
+        Ok(())
     }
 
     pub fn mark_exhausted(&self, name: &str, until: i64) -> Result<(), String> {
@@ -656,7 +683,10 @@ impl AccountStore {
 
 pub fn classify_quota_error(error: &str, now: i64) -> Option<QuotaError> {
     for line in error.lines() {
-        let lower = line.to_ascii_lowercase();
+        let lower = line
+            .replace('’', "'")
+            .replace("\\u2019", "'")
+            .to_ascii_lowercase();
         if lower.contains("mcp") {
             continue;
         }
@@ -738,6 +768,30 @@ fn parse_reset_time(line: &str, now: i64) -> Option<i64> {
             return Some(now.saturating_add(seconds));
         }
     }
+    let dated = Regex::new(r"(?i)(?:try again|resets?) at ([a-z]+) (\d{1,2})(?:st|nd|rd|th)?,? (\d{4}) (\d{1,2}:\d{2}(?:\s*[ap]m)?)").unwrap();
+    if let Some(c) = dated.captures(line) {
+        let text = format!(
+            "{} {} {} {}",
+            &c[1],
+            &c[2],
+            &c[3],
+            c[4].to_ascii_uppercase()
+        );
+        for format in [
+            "%b %d %Y %I:%M %p",
+            "%B %d %Y %I:%M %p",
+            "%b %d %Y %H:%M",
+            "%B %d %Y %H:%M",
+        ] {
+            if let Ok(date) = NaiveDateTime::parse_from_str(&text, format) {
+                if let Some(reset) = Local.from_local_datetime(&date).single() {
+                    if reset.timestamp() > now {
+                        return Some(reset.timestamp());
+                    }
+                }
+            }
+        }
+    }
     let time =
         Regex::new(r"(?i)(?:try again|resets?) at ([0-9]{1,2}:[0-9]{2}(?:\s*[AP]M)?)").unwrap();
     if let Some(c) = time.captures(line) {
@@ -757,14 +811,34 @@ fn parse_reset_time(line: &str, now: i64) -> Option<i64> {
     None
 }
 
+pub fn classify_session_invalid_error(error: &str) -> Option<String> {
+    let missing = Regex::new(r#"(?i)\b(?:thread|session)(?:[ _]id)?\s*[:=]?\s*(?:["']?[-a-z0-9_]+["']?\s+)?(?:not found|does not exist)\b|\bunknown (?:thread|session) id\b|\bno rollout found\b"#).unwrap();
+    error
+        .lines()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            !lower.contains("mcp")
+                && (missing.is_match(line)
+                    || [
+                        "threadnotfound",
+                        "sessionnotfound",
+                        "thread_not_found",
+                        "session_not_found",
+                    ]
+                    .iter()
+                    .any(|s| lower.contains(s)))
+        })
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct Fixture(AccountStore);
+    pub(crate) struct Fixture(pub(crate) AccountStore);
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let root = std::env::temp_dir().join(format!(
                 "harness-codex-pool ' fixture-{}-{}",
                 std::process::id(),
@@ -777,7 +851,7 @@ mod tests {
             Self(AccountStore { root })
         }
 
-        fn accounts(&self, names: &[&str]) {
+        pub(crate) fn accounts(&self, names: &[&str]) {
             let mut pool = Pool::default();
             for name in names {
                 pool.accounts.push(Account {
@@ -873,6 +947,92 @@ mod tests {
         let q = classify_quota_error(&format!("usage limit reached; try again at {reset}"), now)
             .unwrap();
         assert!(q.retry_at > now && q.retry_at <= now + 3600);
+    }
+
+    #[test]
+    fn t160_smart_apostrophe_quota_preserves_full_reset_date() {
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 11, 12, 45, 32)
+            .single()
+            .unwrap()
+            .timestamp();
+        let error =
+            "You’ve hit your usage limit. Upgrade to Pro or try again at Dec 13th, 2026 7:14 PM.";
+        let quota = classify_quota_error(error, now).expect("T160 quota must be classified");
+        let reset = Local
+            .with_ymd_and_hms(2026, 12, 13, 19, 14, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        assert_eq!(quota.retry_at, reset);
+        assert_eq!(quota.raw_line, error);
+        let json_error = format!(
+            "{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"{}\"}}}}",
+            error.replace('’', "\\u2019")
+        );
+        assert_eq!(
+            classify_quota_error(&json_error, now).unwrap().retry_at,
+            reset
+        );
+    }
+
+    #[test]
+    fn session_invalid_classifier_matches_lookup_failures_only() {
+        for line in [
+            "2026-12-11T04:45:32.630081Z ERROR codex_core::session: failed to record rollout items: thread 00000000-0000-0000-0000-000000000001 not found",
+            "thread not found", "session old-session not found", "session id: missing-session does not exist",
+            "unknown thread id", "no rollout found for thread id missing", "threadNotFound", "session_not_found",
+        ] {
+            assert_eq!(classify_session_invalid_error(line).as_deref(), Some(line));
+        }
+        for line in [
+            "model not found",
+            "file not found",
+            "network 404",
+            "invalid session token",
+            "MCP server: session not found",
+            "session completed normally",
+        ] {
+            assert!(classify_session_invalid_error(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn session_owners_cannot_be_rebound_and_default_environment_is_distinct() {
+        let f = Fixture::new();
+        f.accounts(&["a", "b"]);
+        f.0.remember_session("a-session".into(), "a".into())
+            .unwrap();
+        assert!(f
+            .0
+            .remember_session("a-session".into(), "b".into())
+            .is_err());
+        assert!(f
+            .0
+            .resume_for(Some("a-session"), DEFAULT_ENVIRONMENT)
+            .unwrap()
+            .is_none());
+        f.0.remember_session("default-session".into(), DEFAULT_ENVIRONMENT.into())
+            .unwrap();
+        assert_eq!(
+            f.0.resume_for(Some("default-session"), DEFAULT_ENVIRONMENT)
+                .unwrap()
+                .as_deref(),
+            Some("default-session")
+        );
+        assert!(f
+            .0
+            .resume_for(Some("default-session"), "a")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            f.0.resume_for(Some("legacy-default"), DEFAULT_ENVIRONMENT)
+                .unwrap()
+                .as_deref(),
+            Some("legacy-default")
+        );
+        f.0.forget_session("a-session").unwrap();
+        assert!(f.0.session_owner("a-session").unwrap().is_none());
     }
 
     #[test]
