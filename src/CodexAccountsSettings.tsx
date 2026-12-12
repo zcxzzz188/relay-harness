@@ -57,6 +57,7 @@ interface PoolView {
   accounts: Account[];
   available_count: number;
   total_count: number;
+  next_session: string | null;
   gemini_usage: Usage | null;
 }
 
@@ -166,7 +167,8 @@ export function CodexAccountsSettings() {
         <div><div className="section-title">Codex 账号池</div><p className="codex-account-summary" role="status">可用 {pool?.available_count ?? "…"} 个 / 共 {pool?.total_count ?? "…"} 个</p></div>
         <div className="account-pool-toolbar"><button type="button" disabled={busy} onClick={() => void refresh(true)}>{busy ? "查询中…" : "刷新用量"}</button><button type="button" className="ag-btn-primary" disabled={busy} onClick={() => { setMessage(""); addDialog.current?.showModal(); }}>＋ 添加账号</button></div>
       </div>
-      <p className="settings-hint">按列表顺序使用可用账号。验证可用会发起一次简短模型请求。</p>
+      {pool?.next_session && <p className="settings-hint" role="status">新会话首选 {pool.next_session}</p>}
+      <p className="settings-hint">5 小时和周额度均剩余 100% 的账号优先，同为满额或均未满额时按列表顺序选择。验证可用会发起一次简短模型请求。</p>
       {pool === null ? <p>正在读取账号池…</p> : pool.accounts.length === 0 ? <p>尚未配置账号，请点击“添加账号”。</p> : null}
       <ul className="codex-account-list">
         {pool?.accounts.map((account, index) => (

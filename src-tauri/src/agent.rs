@@ -3884,7 +3884,7 @@ where
             return invoke(exec_ctx.clone(), hooks.clone(), None).await;
         }
         let account = if pooled {
-            let Some(account) = store.select_account(&mut tried, verified)? else {
+            let Some(account) = store.select_account(&mut tried, verified, exec_ctx.resume_session_id.as_deref())? else {
                 if let crate::quota::Availability::Waiting { account, reset_at, unknown } =
                     store.quota_availability(verified)?
                 {
@@ -4424,10 +4424,32 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn codex_existing_session_stays_on_owner_even_when_another_account_is_full() {
+        let f = crate::codex_accounts::tests::Fixture::new();
+        f.accounts(&["full", "owner"]);
+        f.usage("full", 0.0, 0.0);
+        f.usage("owner", 13.0, 43.0);
+        f.0.remember_session("existing".into(), "owner".into()).unwrap();
+        let ctx = StepExecutionContext {
+            resume_session_id: Some("existing".into()),
+            ..Default::default()
+        };
+        run_codex_account_attempts(&f.0, &ctx, &StepHooks::default(), |ctx, _, home| {
+            assert_eq!(home.unwrap(), f.0.home("owner").unwrap());
+            assert_eq!(ctx.resume_session_id.as_deref(), Some("existing"));
+            std::future::ready(Ok::<_, String>(()))
+        }, |_| {}).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn codex_resume_requires_same_account_and_account_change_carries_history() {
         for same_account in [true, false] {
             let f = crate::codex_accounts::tests::Fixture::new();
-            f.accounts(if same_account { &["a", "b"] } else { &["b", "a"] });
+            f.accounts(&["a", "b", "full"]);
+            f.usage("full", 0.0, 0.0);
+            if !same_account {
+                f.0.mark_exhausted("a", chrono::Utc::now().timestamp() + 3600).unwrap();
+            }
             f.0.remember_session("a-session".into(), "a".into()).unwrap();
             let ctx = StepExecutionContext { resume_session_id: Some("a-session".into()), full_history_block: "original shared history".into(), ..Default::default() };
             let mut calls = 0;
