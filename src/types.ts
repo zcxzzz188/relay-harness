@@ -128,15 +128,9 @@ export interface AttachmentUpload {
 
 export interface TaskRecord {
   task_id: string;
-  description: string;
-  mode: ExecutionMode;
-  status: TaskStatus;
-  current_step: string;
-  logs: string[];
-  created_at: string;
-  updated_at: string;
+  status: "Paused";
   session_id?: string | null;
-  paused_state?: PausedTaskState | null;
+  paused_state: PausedTaskState;
 }
 
 export interface ChatMessage {
@@ -161,10 +155,9 @@ export interface Session {
   id: string;
   title: string;
   allowed_agents: AgentKind[];
-  created_at: string;
   updated_at: string;
-  messages: ChatMessage[];
-  native_sessions?: Record<string, AgentNativeSession>;
+  message_count: number;
+  message_edits: number;
   last_execution?: string | null;
   running_count: number;
   queued_count?: number;

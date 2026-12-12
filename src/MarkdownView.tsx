@@ -50,11 +50,11 @@ interface MarkdownViewProps {
   compact?: boolean;
 }
 
-export const MarkdownView: React.FC<MarkdownViewProps> = ({
+export const MarkdownView = React.memo(function MarkdownView({
   content,
   hiddenImageKeys,
   compact = false,
-}) => {
+}: MarkdownViewProps) {
   const components: Components = {
     a: ({ href, children }) => {
       const safeHref = (href || "").trim();
@@ -131,4 +131,12 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({
       </ReactMarkdown>
     </div>
   );
-};
+}, (prev, next) => {
+  if (prev.content !== next.content || prev.compact !== next.compact) return false;
+  const a = prev.hiddenImageKeys;
+  const b = next.hiddenImageKeys;
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const key of a) if (!b.has(key)) return false;
+  return true;
+});

@@ -1,11 +1,11 @@
 {
   "name": "harness",
   "private": true,
-  "version": "1.0.14",
+  "version": "1.0.15",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --experimental-strip-types --test src/quotaWait.test.mjs",
+    "test": "node --experimental-strip-types --test src/quotaWait.test.mjs src/progress.test.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri"

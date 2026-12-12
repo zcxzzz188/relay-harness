@@ -37,7 +37,17 @@ use crate::runner::AppController;
 
 #[tauri::command]
 fn get_snapshot(controller: State<'_, AppController>) -> AppSnapshot {
-    controller.snapshot()
+    controller.initial_snapshot()
+}
+
+#[tauri::command]
+async fn get_session_messages(
+    controller: State<'_, AppController>,
+    session_id: String,
+) -> Result<Vec<models::ChatMessage>, String> {
+    let controller = controller.inner().clone();
+    tokio::task::spawn_blocking(move || controller.get_session_messages_snapshot(&session_id))
+        .await.map_err(|e| format!("读取会话失败：{e}"))
 }
 
 #[tauri::command]
@@ -292,6 +302,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            get_session_messages,
             save_settings,
             codex_account_pool,
             start_codex_account_login,

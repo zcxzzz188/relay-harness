@@ -713,10 +713,63 @@ pub struct SendMessageResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub allowed_agents: Vec<AgentKind>,
+    pub updated_at: String,
+    pub last_execution: Option<String>,
+    pub running_count: usize,
+    pub queued_count: usize,
+    pub project_id: Option<String>,
+    pub message_count: usize,
+    pub message_edits: u64,
+}
+
+impl SessionSummary {
+    pub fn new(s: &Session, running_count: usize, queued_count: usize, message_edits: u64) -> Self {
+        Self {
+            id: s.id.clone(),
+            title: s.title.clone(),
+            allowed_agents: s.allowed_agents.clone(),
+            updated_at: s.updated_at.clone(),
+            last_execution: s.last_execution.clone(),
+            running_count,
+            queued_count,
+            project_id: s.project_id.clone(),
+            message_count: s.messages.len(),
+            message_edits,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PausedTaskSummary {
+    pub task_id: String,
+    pub status: TaskStatus,
+    pub session_id: Option<String>,
+    pub paused_state: PausedTaskState,
+}
+
+impl PausedTaskSummary {
+    pub fn from_record(record: &TaskRecord) -> Option<Self> {
+        if record.status != TaskStatus::Paused {
+            return None;
+        }
+        Some(Self {
+            task_id: record.task_id.clone(),
+            status: record.status,
+            session_id: record.session_id.clone(),
+            paused_state: record.paused_state.clone()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSnapshot {
-    pub tasks: Vec<TaskRecord>,
+    pub tasks: Vec<PausedTaskSummary>,
     #[serde(default)]
-    pub sessions: Vec<Session>,
+    pub sessions: Vec<SessionSummary>,
     #[serde(default)]
     pub projects: Vec<Project>,
     #[serde(default)]

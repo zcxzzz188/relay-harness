@@ -1,3 +1,4 @@
+import { applyProgress, type LiveProgress } from "./progress";
 import { quotaWaitDetail, quotaWaitLabel, remainingPausedSteps } from "./quotaWait";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -13,6 +14,7 @@ import type {
   AppSnapshot,
   Attachment,
   AttachmentUpload,
+  ChatMessage,
   ChatSender,
   DispatchTarget,
   LiveStepRun,
@@ -45,6 +47,7 @@ const MEMBER_META: Record<ChatSender, MemberMeta> = {
   Me: { name: "我", badge: "我", color: "#111827", tint: "#f3f4f6" },
 };
 
+const NO_MESSAGES: ChatMessage[] = [];
 const ALL_AGENTS: AgentKind[] = ["Gemini", "Gpt", "DeepSeek"];
 const CUSTOM_MODEL_SENTINEL = "__CUSTOM_MODEL__";
 
@@ -180,10 +183,9 @@ function collectHiddenImageKeys(attachments: Attachment[]): Set<string> {
 
 function formatDisplayMessageContent(
   content: string,
-  attachments: Attachment[]
+  renderedKeys: Set<string>
 ): string {
   if (!content) return "";
-  const renderedKeys = collectHiddenImageKeys(attachments);
   if (renderedKeys.size === 0) return content;
 
   const lines = content.split(/\r?\n/);
@@ -488,13 +490,45 @@ export default function App() {
   const initializedSelectionRef = useRef(false);
 
   useEffect(() => {
-    let unlistenState: (() => void) | null = null;
-    let unlistenLive: (() => void) | null = null;
-
-    invoke<AppSnapshot>("get_snapshot")
-      .then((snap) => {
+    let disposed = false;
+    const stops: (() => void)[] = [];
+    const track = (stop: () => void) => {
+      if (disposed) stop();
+      else stops.push(stop);
+    };
+    // Register before reading the initial state. Replay events received during the IPC round trip.
+    let pending: (() => void)[] | null = [];
+    const deliver = (update: () => void) => {
+      if (disposed) return;
+      if (pending) pending.push(update);
+      else update();
+    };
+    Promise.allSettled([
+      listen<AppSnapshot>("harness:state-changed", ({ payload }) => deliver(() => {
+        setSnapshot(payload);
+        setPermissionMode(payload.config.permission_mode ?? "FullControl");
+      })).then(track),
+      listen<[string, string | null]>("harness:poller-status", ({ payload }) => deliver(() => {
+        const [poller_status, last_poll_at] = payload;
+        setSnapshot(prev => prev && { ...prev, poller_status, last_poll_at });
+      })).then(track),
+      listen<LiveStepRun[]>("harness:live-runs-changed", ({ payload }) => deliver(() => {
+        setLiveRuns(payload);
+      })).then(track),
+      listen<LiveProgress>("harness:live-progress", ({ payload }) => deliver(() => {
+        setLiveRuns(prev => applyProgress(prev, payload));
+      })).then(track),
+    ])
+      .then(async results => {
+        if (disposed) return;
+        for (const result of results) {
+          if (result.status === "rejected") console.error("事件监听失败", result.reason);
+        }
+        pending = [];
+        const snap = await invoke<AppSnapshot>("get_snapshot");
+        if (disposed) return;
         setSnapshot(snap);
-        setLiveRuns(snap.live_runs ?? []);
+        setLiveRuns(snap.live_runs);
         setGmailAccount(snap.config.gmail_account ?? "");
         setGmailPassword(snap.config.gmail_app_password);
         setDeepseekKey(snap.config.deepseek_api_key);
@@ -514,27 +548,15 @@ export default function App() {
           }
         }
       })
-      .catch((err) => {
-        console.error("get_snapshot failed:", err);
+      .catch(err => console.error("get_snapshot failed:", err))
+      .finally(() => {
+        if (!disposed) pending?.forEach(update => update());
+        pending = null;
       });
 
-    listen<AppSnapshot>("harness:state-changed", (event) => {
-      setSnapshot(event.payload);
-      setLiveRuns(event.payload.live_runs ?? []);
-      setPermissionMode(event.payload.config.permission_mode ?? "FullControl");
-    }).then((fn) => {
-      unlistenState = fn;
-    });
-
-    listen<LiveStepRun[]>("harness:live-runs-changed", (event) => {
-      setLiveRuns(event.payload ?? []);
-    }).then((fn) => {
-      unlistenLive = fn;
-    });
-
     return () => {
-      if (unlistenState) unlistenState();
-      if (unlistenLive) unlistenLive();
+      disposed = true;
+      stops.forEach(stop => stop());
     };
   }, []);
 
@@ -608,7 +630,34 @@ export default function App() {
     }
   }, [selectedAgent, effectiveAllowedAgents]);
 
-  const messages = activeSession?.messages ?? [];
+  const [history, setHistory] = useState<{
+    id: string;
+    messages: ChatMessage[];
+    error?: string;
+  } | null>(null);
+  const historyId = activeSession?.id;
+  const messages = history && history.id === historyId ? history.messages : NO_MESSAGES;
+
+  useEffect(() => {
+    if (!historyId) {
+      setHistory(null);
+      return;
+    }
+    let cancelled = false;
+    invoke<ChatMessage[]>("get_session_messages", { sessionId: historyId })
+      .then(items => {
+        if (!cancelled) setHistory({ id: historyId, messages: items });
+      })
+      .catch(err => {
+        if (cancelled) return;
+        setHistory(prev => ({
+          id: historyId,
+          messages: prev?.id === historyId ? prev.messages : NO_MESSAGES,
+          error: "读取会话失败：" + String(err),
+        }));
+      });
+    return () => { cancelled = true; };
+  }, [historyId, activeSession?.message_count, activeSession?.message_edits]);
 
   const activeLiveRuns = useMemo(() => {
     if (isDraftNew || !activeSessionId) return [];
@@ -656,35 +705,20 @@ export default function App() {
     liveEventCount,
   ]);
 
-  // Lazy-load image attachment thumbnails from local app data dir via Tauri command
+  const loadingImages = useRef(new Set<string>());
   useEffect(() => {
-    const needed: Attachment[] = [];
+    const pending = loadingImages.current;
     for (const msg of messages) {
       for (const att of msg.attachments ?? []) {
-        if (att.is_image && !imageUrls[att.file_path]) {
-          needed.push(att);
-        }
+        const path = att.file_path;
+        if (!att.is_image || imageUrls[path] || pending.has(path)) continue;
+        pending.add(path);
+        invoke<string>("read_attachment_data_url", { filePath: path })
+          .then(url => setImageUrls(prev => ({ ...prev, [path]: url })))
+          .catch(() => { /* Missing attachments retain their placeholder. */ })
+          .finally(() => pending.delete(path));
       }
     }
-    if (needed.length === 0) return;
-
-    let cancelled = false;
-    for (const att of needed) {
-      invoke<string>("read_attachment_data_url", { filePath: att.file_path })
-        .then((url) => {
-          if (!cancelled) {
-            setImageUrls((prev) =>
-              prev[att.file_path] ? prev : { ...prev, [att.file_path]: url }
-            );
-          }
-        })
-        .catch(() => {
-          // Ignore missing files gracefully
-        });
-    }
-    return () => {
-      cancelled = true;
-    };
   }, [messages, imageUrls]);
 
   // Esc closes modals / lightbox
@@ -1200,13 +1234,13 @@ export default function App() {
     }
   };
 
-  const handleOpenFile = async (filePath: string) => {
+  const handleOpenFile = React.useCallback(async (filePath: string) => {
     try {
       await invoke("open_attachment", { filePath });
     } catch (err) {
       setSendError(`打开文件失败: ${String(err)}`);
     }
-  };
+  }, []);
 
   const isActiveSessionRunning =
     !isDraftNew &&
@@ -1503,6 +1537,224 @@ export default function App() {
       </div>
     );
   };
+
+  const historyRows = useMemo(() => showSettings ? null : messages.map((msg) => {
+      const meta = MEMBER_META[msg.sender] ?? MEMBER_META.Muse;
+      if (msg.is_status) {
+        return (
+          <div key={msg.id} className="ag-status-line">
+            <span
+              className="ag-status-badge"
+              style={{
+                color: meta.color,
+                backgroundColor: meta.tint,
+              }}
+            >
+              {meta.name}
+            </span>
+            <span className="ag-status-content">{msg.content}</span>
+            <span className="ag-status-time">
+              {formatShortTime(msg.timestamp)}
+            </span>
+          </div>
+        );
+      }
+
+      const isMe = msg.sender === "Me";
+      const atts = msg.attachments ?? [];
+      const imgAtts = atts.filter((a) => a.is_image);
+      const fileAtts = atts.filter((a) => !a.is_image);
+      const hiddenImageKeys = collectHiddenImageKeys(atts);
+      const displayContent = formatDisplayMessageContent(msg.content, hiddenImageKeys);
+      const procEvents = msg.process_events ?? [];
+      const isProcExpanded = Boolean(expandedProcessMsgs[msg.id]);
+
+      return (
+        <div
+          key={msg.id}
+          className={`ag-msg-row ${isMe ? "ag-msg-row-me" : ""}`}
+        >
+          {!isMe && (
+            <div
+              className="ag-avatar"
+              style={{
+                color: meta.color,
+                backgroundColor: meta.tint,
+                borderColor: `${meta.color}33`,
+              }}
+              title={meta.name}
+            >
+              {meta.badge}
+            </div>
+          )}
+          <div className={`ag-msg-col ${isMe ? "ag-msg-col-me" : ""}`}>
+            <div
+              className={`ag-msg-head ${isMe ? "ag-msg-head-me" : ""}`}
+            >
+              <span className="ag-msg-sender">{meta.name}</span>
+              {msg.is_queued && (
+                <span className="ag-queued-pill">[排队中]</span>
+              )}
+              <span className="ag-msg-time">{msg.timestamp}</span>
+            </div>
+            {displayContent && (
+              <div
+                className={`ag-bubble ${
+                  isMe ? "ag-bubble-me" : "ag-bubble-other"
+                }`}
+              >
+                <MarkdownView
+                  content={displayContent}
+                  hiddenImageKeys={hiddenImageKeys}
+                />
+              </div>
+            )}
+            {imgAtts.length > 0 && (
+              <div className="ag-att-images">
+                {imgAtts.map((att) => {
+                  const url = imageUrls[att.file_path];
+                  return (
+                    <button
+                      key={att.id}
+                      type="button"
+                      className="ag-img-thumb-btn"
+                      title={`${att.file_name}（点击放大）`}
+                      onClick={() => {
+                        if (url) {
+                          setLightboxAtt({
+                            fileName: att.file_name,
+                            filePath: att.file_path,
+                            url,
+                          });
+                        } else {
+                          void handleOpenFile(att.file_path);
+                        }
+                      }}
+                    >
+                      {url ? (
+                        <img
+                          src={url}
+                          alt={att.file_name}
+                          className="ag-img-thumb"
+                        />
+                      ) : (
+                        <div className="ag-img-placeholder">
+                          {att.file_name}
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {fileAtts.length > 0 && (
+              <div className="ag-att-files">
+                {fileAtts.map((att) => (
+                  <button
+                    key={att.id}
+                    type="button"
+                    className="ag-file-card"
+                    title={`点击打开：${att.file_path}`}
+                    onClick={() => void handleOpenFile(att.file_path)}
+                  >
+                    <span className="ag-file-icon">📄</span>
+                    <span className="ag-file-meta">
+                      <span className="ag-file-name">
+                        {att.file_name}
+                      </span>
+                      <span className="ag-file-size">
+                        {formatFileSize(att.size_bytes)}
+                      </span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Completed Expandable Thinking / Process Chain (collapsed by default) */}
+            {procEvents.length > 0 && (
+              <div className="ag-process-accordion">
+                <button
+                  type="button"
+                  className="ag-process-toggle"
+                  onClick={() =>
+                    setExpandedProcessMsgs((prev) => ({
+                      ...prev,
+                      [msg.id]: !prev[msg.id],
+                    }))
+                  }
+                >
+                  <span>
+                    思考过程（
+                    {msg.process_duration_secs !== undefined &&
+                    msg.process_duration_secs !== null
+                      ? `用时 ${msg.process_duration_secs} 秒 · `
+                      : ""}
+                    {procEvents.length} 步）
+                  </span>
+                  <span className="ag-process-arrow">
+                    {isProcExpanded ? "▾" : "▸"}
+                  </span>
+                </button>
+                {isProcExpanded && (
+                  <div className="ag-process-body">
+                    {procEvents.map((ev) => (
+                      <div
+                        key={`${msg.id}-${ev.id}`}
+                        className="ag-proc-detail-item"
+                      >
+                        <div className="ag-proc-detail-head">
+                          <span className="ag-proc-kind-tag">
+                            {processKindIcon(ev.kind)}{" "}
+                            {processKindLabel(ev.kind)}
+                          </span>
+                          <span className="ag-proc-title">
+                            {ev.title}
+                          </span>
+                          <span className="ag-proc-right">
+                            {formatDurationMs(ev.duration_ms) && (
+                              <span className="ag-step-dur">
+                                {formatDurationMs(ev.duration_ms)}
+                              </span>
+                            )}
+                            <span
+                              className={`ag-proc-status ag-proc-status-${ev.status.toLowerCase()}`}
+                            >
+                              {processStatusLabel(ev.status)}
+                            </span>
+                          </span>
+                        </div>
+                        {ev.detail &&
+                          ev.detail.trim() &&
+                          ev.detail.trim() !== ev.title.trim() &&
+                          (ev.kind === "Thinking" || ev.kind === "ToolCall" ? (
+                            <div
+                              className={`ag-step-detail ${
+                                ev.kind === "Thinking"
+                                  ? "ag-step-detail-thinking"
+                                  : ""
+                              }`}
+                            >
+                              <MarkdownView
+                                content={ev.detail}
+                                compact
+                              />
+                            </div>
+                          ) : (
+                            <pre className="ag-step-detail">
+                              {ev.detail}
+                            </pre>
+                          ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }), [showSettings, messages, expandedProcessMsgs, imageUrls, handleOpenFile]);
 
   return (
     <div className="ag-shell">
@@ -2325,234 +2577,18 @@ export default function App() {
                       在上方可设置标题、所属项目与准入成员；发送第一条消息后会话才会被创建。支持拖拽或 Ctrl+V 粘贴图片与文件。
                     </p>
                   </div>
-                ) : messages.length === 0 && activeLiveRuns.length === 0 ? (
-                  <div className="ag-welcome">
-                    <p className="ag-welcome-sub">
-                      暂无消息，在下方输入内容或添加附件开始对话。
-                    </p>
-                  </div>
                 ) : (
                   <>
-                    {messages.map((msg) => {
-                      const meta = MEMBER_META[msg.sender] ?? MEMBER_META.Muse;
-                      if (msg.is_status) {
-                        return (
-                          <div key={msg.id} className="ag-status-line">
-                            <span
-                              className="ag-status-badge"
-                              style={{
-                                color: meta.color,
-                                backgroundColor: meta.tint,
-                              }}
-                            >
-                              {meta.name}
-                            </span>
-                            <span className="ag-status-content">{msg.content}</span>
-                            <span className="ag-status-time">
-                              {formatShortTime(msg.timestamp)}
-                            </span>
-                          </div>
-                        );
-                      }
-
-                      const isMe = msg.sender === "Me";
-                      const atts = msg.attachments ?? [];
-                      const imgAtts = atts.filter((a) => a.is_image);
-                      const fileAtts = atts.filter((a) => !a.is_image);
-                      const displayContent = formatDisplayMessageContent(
-                        msg.content,
-                        atts
-                      );
-                      const hiddenImageKeys = collectHiddenImageKeys(atts);
-                      const procEvents = msg.process_events ?? [];
-                      const isProcExpanded = Boolean(expandedProcessMsgs[msg.id]);
-
-                      return (
-                        <div
-                          key={msg.id}
-                          className={`ag-msg-row ${isMe ? "ag-msg-row-me" : ""}`}
-                        >
-                          {!isMe && (
-                            <div
-                              className="ag-avatar"
-                              style={{
-                                color: meta.color,
-                                backgroundColor: meta.tint,
-                                borderColor: `${meta.color}33`,
-                              }}
-                              title={meta.name}
-                            >
-                              {meta.badge}
-                            </div>
-                          )}
-                          <div className={`ag-msg-col ${isMe ? "ag-msg-col-me" : ""}`}>
-                            <div
-                              className={`ag-msg-head ${isMe ? "ag-msg-head-me" : ""}`}
-                            >
-                              <span className="ag-msg-sender">{meta.name}</span>
-                              {msg.is_queued && (
-                                <span className="ag-queued-pill">[排队中]</span>
-                              )}
-                              <span className="ag-msg-time">{msg.timestamp}</span>
-                            </div>
-                            {displayContent && (
-                              <div
-                                className={`ag-bubble ${
-                                  isMe ? "ag-bubble-me" : "ag-bubble-other"
-                                }`}
-                              >
-                                <MarkdownView
-                                  content={displayContent}
-                                  hiddenImageKeys={hiddenImageKeys}
-                                />
-                              </div>
-                            )}
-                            {imgAtts.length > 0 && (
-                              <div className="ag-att-images">
-                                {imgAtts.map((att) => {
-                                  const url = imageUrls[att.file_path];
-                                  return (
-                                    <button
-                                      key={att.id}
-                                      type="button"
-                                      className="ag-img-thumb-btn"
-                                      title={`${att.file_name}（点击放大）`}
-                                      onClick={() => {
-                                        if (url) {
-                                          setLightboxAtt({
-                                            fileName: att.file_name,
-                                            filePath: att.file_path,
-                                            url,
-                                          });
-                                        } else {
-                                          void handleOpenFile(att.file_path);
-                                        }
-                                      }}
-                                    >
-                                      {url ? (
-                                        <img
-                                          src={url}
-                                          alt={att.file_name}
-                                          className="ag-img-thumb"
-                                        />
-                                      ) : (
-                                        <div className="ag-img-placeholder">
-                                          {att.file_name}
-                                        </div>
-                                      )}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-                            {fileAtts.length > 0 && (
-                              <div className="ag-att-files">
-                                {fileAtts.map((att) => (
-                                  <button
-                                    key={att.id}
-                                    type="button"
-                                    className="ag-file-card"
-                                    title={`点击打开：${att.file_path}`}
-                                    onClick={() => void handleOpenFile(att.file_path)}
-                                  >
-                                    <span className="ag-file-icon">📄</span>
-                                    <span className="ag-file-meta">
-                                      <span className="ag-file-name">
-                                        {att.file_name}
-                                      </span>
-                                      <span className="ag-file-size">
-                                        {formatFileSize(att.size_bytes)}
-                                      </span>
-                                    </span>
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-
-                            {/* Completed Expandable Thinking / Process Chain (collapsed by default) */}
-                            {procEvents.length > 0 && (
-                              <div className="ag-process-accordion">
-                                <button
-                                  type="button"
-                                  className="ag-process-toggle"
-                                  onClick={() =>
-                                    setExpandedProcessMsgs((prev) => ({
-                                      ...prev,
-                                      [msg.id]: !prev[msg.id],
-                                    }))
-                                  }
-                                >
-                                  <span>
-                                    思考过程（
-                                    {msg.process_duration_secs !== undefined &&
-                                    msg.process_duration_secs !== null
-                                      ? `用时 ${msg.process_duration_secs} 秒 · `
-                                      : ""}
-                                    {procEvents.length} 步）
-                                  </span>
-                                  <span className="ag-process-arrow">
-                                    {isProcExpanded ? "▾" : "▸"}
-                                  </span>
-                                </button>
-                                {isProcExpanded && (
-                                  <div className="ag-process-body">
-                                    {procEvents.map((ev) => (
-                                      <div
-                                        key={`${msg.id}-${ev.id}`}
-                                        className="ag-proc-detail-item"
-                                      >
-                                        <div className="ag-proc-detail-head">
-                                          <span className="ag-proc-kind-tag">
-                                            {processKindIcon(ev.kind)}{" "}
-                                            {processKindLabel(ev.kind)}
-                                          </span>
-                                          <span className="ag-proc-title">
-                                            {ev.title}
-                                          </span>
-                                          <span className="ag-proc-right">
-                                            {formatDurationMs(ev.duration_ms) && (
-                                              <span className="ag-step-dur">
-                                                {formatDurationMs(ev.duration_ms)}
-                                              </span>
-                                            )}
-                                            <span
-                                              className={`ag-proc-status ag-proc-status-${ev.status.toLowerCase()}`}
-                                            >
-                                              {processStatusLabel(ev.status)}
-                                            </span>
-                                          </span>
-                                        </div>
-                                        {ev.detail &&
-                                          ev.detail.trim() &&
-                                          ev.detail.trim() !== ev.title.trim() &&
-                                          (ev.kind === "Thinking" || ev.kind === "ToolCall" ? (
-                                            <div
-                                              className={`ag-step-detail ${
-                                                ev.kind === "Thinking"
-                                                  ? "ag-step-detail-thinking"
-                                                  : ""
-                                              }`}
-                                            >
-                                              <MarkdownView
-                                                content={ev.detail}
-                                                compact
-                                              />
-                                            </div>
-                                          ) : (
-                                            <pre className="ag-step-detail">
-                                              {ev.detail}
-                                            </pre>
-                                          ))}
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
+                    {history?.id === historyId && history?.error ? (
+                      <p role="alert" className="ag-welcome-sub">{history.error}</p>
+                    ) : messages.length === 0 && activeLiveRuns.length === 0 && activePausedTasks.length === 0 && (
+                      <div className="ag-welcome">
+                        <p className="ag-welcome-sub">
+                          {historyId && history?.id !== historyId ? "正在加载会话…" : "暂无消息，在下方输入内容或添加附件开始对话。"}
+                        </p>
+                      </div>
+                    )}
+                    {historyRows}
 
                     {/* Live Antigravity-style Step Logs for Active Runs (disappear automatically on completion) */}
                     {activeLiveRuns.map((run) => {

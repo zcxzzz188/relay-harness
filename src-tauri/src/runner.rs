@@ -27,7 +27,7 @@ use crate::models::{
     ModelSettingsPayload, PausedTaskState, PendingApproval, PendingDoneEmail, ProcessEvent,
     ProcessEventKind, Project, ReturnFilesSpec, ReviewVerdictRecord, SaveModelResult,
     SavedDispatchAttachment, SemanticRouterConfig, SendMessageResult, Session, TaskRecord,
-    TaskStatus, TaskStep,
+    PausedTaskSummary, SessionSummary, TaskStatus, TaskStep,
 };
 use crate::parser::{format_done_body, format_done_subject};
 use crate::router;
@@ -53,6 +53,67 @@ mod overhaul_tests {
             "paused_state":{"task":task,"session_id":"session","session_title":"T103", "failed_step_pos":0,"failed_agent":"Gpt","failure_reason":"进程异常",
                 "completed_outputs":[{"step_index":2,"agent":"Gemini","output":"已完成报告"}],"partial_progress_summary":["GPT报告已写入磁盘"]}
         })).unwrap()
+    }
+
+    #[test]
+    fn session_summary_size_is_independent_of_message_bodies() {
+        let mut session: Session = serde_json::from_value(serde_json::json!({
+            "id":"s", "title":"history", "allowed_agents":["Gpt"], "created_at":"a", "updated_at":"b",
+            "messages":[{"id":"m","sender":"Me","timestamp":"t","content":"short"}]
+        })).unwrap();
+        let summary = |s: &Session, edits| serde_json::to_value(SessionSummary::new(s, 2, 3, edits)).unwrap();
+        let small = summary(&session, 0);
+        session.messages[0].content = "x".repeat(1_000_000);
+        assert_eq!(small, summary(&session, 0));
+        assert!(small.get("messages").is_none());
+        assert_eq!(small["running_count"], 2);
+        assert_eq!(small["queued_count"], 3);
+        assert_eq!(summary(&session, 1)["message_edits"], 1);
+        session.messages.push(session.messages[0].clone());
+        assert_eq!(summary(&session, 1)["message_count"], 2);
+    }
+
+    #[test]
+    fn ui_task_summary_keeps_pause_controls_without_logs() {
+        let mut task = quota_record();
+        task.logs.push("x".repeat(1_000_000));
+        let summary = serde_json::to_value(PausedTaskSummary::from_record(&task).unwrap()).unwrap();
+        assert!(summary.get("logs").is_none());
+        assert_eq!(summary["task_id"], task.task_id);
+        assert_eq!(summary["paused_state"], serde_json::to_value(&task.paused_state).unwrap());
+        assert_eq!(task.logs.last().unwrap().len(), 1_000_000);
+        task.status = TaskStatus::Completed;
+        assert!(PausedTaskSummary::from_record(&task).is_none());
+        task.status = TaskStatus::Paused;
+        task.paused_state = None;
+        assert!(PausedTaskSummary::from_record(&task).is_none());
+    }
+
+    #[test]
+    fn progress_deltas_update_initial_snapshot_without_replaying_history() {
+        let mut run: LiveStepRun = serde_json::from_value(serde_json::json!({
+            "run_id":"r", "session_id":"s", "task_id":"t", "agent":"Gpt", "step_index":1,
+            "label":"step", "elapsed_secs":0
+        })).unwrap();
+        let mut event = ProcessEvent {
+            id: "e".into(), kind: ProcessEventKind::Command, title: "start".into(),
+            detail: Some("x".repeat(100_000)), status: crate::models::ProcessEventStatus::Running,
+            duration_ms: None, timestamp: "t".into(),
+        };
+        LiveProgress::Event(event.clone()).apply(&mut run);
+        let tick = LiveProgress::Elapsed(5);
+        tick.apply(&mut run);
+        assert_eq!(serde_json::to_value(("r", tick)).unwrap(), serde_json::json!(["r", {"elapsed":5}]));
+        assert_eq!(run.elapsed_secs, 5);
+        assert_eq!(run.events[0], event);
+        event.status = crate::models::ProcessEventStatus::Done;
+        event.detail = None;
+        let change = LiveProgress::Event(event.clone());
+        change.apply(&mut run);
+        assert_eq!(run.events, vec![event]);
+        let payload = serde_json::to_value(("r", change)).unwrap();
+        assert_eq!(payload[1]["event"]["status"], "Done");
+        assert!(payload.to_string().len() < 256);
     }
 
     fn quota_record() -> TaskRecord {
@@ -640,6 +701,8 @@ pub struct SharedInner {
     pub capabilities: Vec<AgentCapability>,
     /// Runtime count of running tasks per session_id
     pub session_running_counts: HashMap<String, usize>,
+    // Appends change the message count. Edits can occur within the same timestamp.
+    message_edits: HashMap<String, u64>,
     /// Active cancellable steps per session_id (used by manual interrupt button & local message preemption)
     pub active_cancels: HashMap<String, Vec<ActiveCancelEntry>>,
     /// Monotonic generation counter per session incremented on every local message send (ensures only latest executes)
@@ -665,7 +728,31 @@ pub struct AppController {
     pub session_locks: Arc<SessionExecRegistry>,
     pub notify_poll: Arc<Notify>,
     notify_quota: Arc<Notify>,
+    // Keep full lifecycle events ordered with progress deltas without holding inner during IPC.
+    live_delivery: Arc<Mutex<()>>,
     pub app_handle: AppHandle,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LiveProgress {
+    Elapsed(u64),
+    Event(ProcessEvent),
+}
+
+impl LiveProgress {
+    fn apply(&self, run: &mut LiveStepRun) {
+        match self {
+            Self::Elapsed(seconds) => run.elapsed_secs = *seconds,
+            Self::Event(event) => {
+                if let Some(existing) = run.events.iter_mut().find(|e| e.id == event.id) {
+                    *existing = event.clone();
+                } else {
+                    run.events.push(event.clone());
+                }
+            }
+        }
+    }
 }
 
 struct StepFailure {
@@ -832,6 +919,7 @@ impl AppController {
                 active_sends: HashSet::new(),
                 capabilities: capabilities::default_capabilities(),
                 session_running_counts: HashMap::new(),
+                message_edits: HashMap::new(),
                 active_cancels: HashMap::new(),
                 latest_local_gen: HashMap::new(),
                 suspended_email_tasks: HashMap::new(),
@@ -844,6 +932,7 @@ impl AppController {
             session_locks: Arc::new(SessionExecRegistry::new()),
             notify_poll: Arc::new(Notify::new()),
             notify_quota: Arc::new(Notify::new()),
+            live_delivery: Arc::new(Mutex::new(())),
             app_handle,
         }
     }
@@ -954,30 +1043,31 @@ impl AppController {
         })
     }
 
+    pub fn initial_snapshot(&self) -> AppSnapshot {
+        self.build_snapshot(true)
+    }
+
     pub fn snapshot(&self) -> AppSnapshot {
+        self.build_snapshot(false)
+    }
+
+    fn build_snapshot(&self, include_live: bool) -> AppSnapshot {
         let guard = self.inner.lock().unwrap();
-        let mut sessions: Vec<Session> = guard
-            .persisted
-            .sessions
-            .iter()
-            .cloned()
-            .map(|mut s| {
-                s.running_count = guard
-                    .session_running_counts
-                    .get(&s.id)
-                    .copied()
-                    .unwrap_or(0);
-                s.queued_count = self.session_locks.queued_count(&s.id);
-                s
-            })
-            .collect();
+        let mut sessions: Vec<_> = guard.persisted.sessions.iter().map(|s| {
+            SessionSummary::new(
+                s,
+                guard.session_running_counts.get(&s.id).copied().unwrap_or(0),
+                self.session_locks.queued_count(&s.id),
+                guard.message_edits.get(&s.id).copied().unwrap_or(0),
+            )
+        }).collect();
         // Sort newest-updated session first
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         AppSnapshot {
-            tasks: guard.persisted.tasks.clone(),
+            tasks: guard.persisted.tasks.iter().filter_map(PausedTaskSummary::from_record).collect(),
             sessions,
             projects: guard.persisted.projects.clone(),
-            live_runs: guard.live_runs.clone(),
+            live_runs: if include_live { guard.live_runs.clone() } else { Vec::new() },
             poller_status: guard.poller_status.clone(),
             last_poll_at: guard.last_poll_at.clone(),
             config: guard.config.clone(),
@@ -985,11 +1075,24 @@ impl AppController {
     }
 
     pub fn emit_live_runs(&self) {
+        let _delivery = self.live_delivery.lock().unwrap();
         let runs = {
             let guard = self.inner.lock().unwrap();
             guard.live_runs.clone()
         };
         let _ = self.app_handle.emit("harness:live-runs-changed", runs);
+    }
+
+    fn emit_progress(&self, run_id: &str, progress: LiveProgress) {
+        let _delivery = self.live_delivery.lock().unwrap();
+        {
+            let mut guard = self.inner.lock().unwrap();
+            let Some(run) = guard.live_runs.iter_mut().find(|r| r.run_id == run_id) else {
+                return;
+            };
+            progress.apply(run);
+        }
+        let _ = self.app_handle.emit("harness:live-progress", (run_id, progress));
     }
 
     pub fn add_project(
@@ -1104,6 +1207,7 @@ impl AppController {
             guard.persisted.sessions.retain(|s| s.id != session_id);
             let removed = guard.persisted.sessions.len() < before;
             if removed {
+                guard.message_edits.remove(session_id);
                 for record in &mut guard.persisted.tasks {
                     if record.session_id.as_deref() == Some(session_id) {
                         quota::stop(record, true);
@@ -1244,6 +1348,7 @@ impl AppController {
             {
                 if let Some(m) = session.messages.iter_mut().find(|m| m.id == msg_id) {
                     m.is_queued = is_queued;
+                    *guard.message_edits.entry(session_id.to_owned()).or_default() += 1;
                 }
                 let _ = config::save_state(&guard.persisted);
             }
@@ -1464,6 +1569,7 @@ impl AppController {
             {
                 if let Some(m) = session.messages.iter_mut().find(|m| m.id == msg_id) {
                     m.content = new_content;
+                    *guard.message_edits.entry(session_id.to_owned()).or_default() += 1;
                 }
                 let _ = config::save_state(&guard.persisted);
             }
@@ -1471,7 +1577,7 @@ impl AppController {
         self.emit_snapshot();
     }
 
-    fn get_session_messages_snapshot(&self, session_id: &str) -> Vec<ChatMessage> {
+    pub fn get_session_messages_snapshot(&self, session_id: &str) -> Vec<ChatMessage> {
         let guard = self.inner.lock().unwrap();
         guard
             .persisted
@@ -3309,14 +3415,15 @@ impl AppController {
     }
 
     fn set_poller_status(&self, status: String, update_timestamp: bool) {
-        {
+        let update = {
             let mut guard = self.inner.lock().unwrap();
             guard.poller_status = status;
             if update_timestamp {
                 guard.last_poll_at = Some(now_str());
             }
-        }
-        self.emit_snapshot();
+            (guard.poller_status.clone(), guard.last_poll_at.clone())
+        };
+        let _ = self.app_handle.emit("harness:poller-status", update);
     }
 
     fn record_seen_ids(&self, ids: &[String]) {
@@ -5146,52 +5253,25 @@ impl AppController {
         let started_at = Instant::now();
         let ticker_controller = self.clone();
         let ticker_run_id = run_id.clone();
-        let ticker_task_id = task.task_id.clone();
-        let ticker_step_label = step_label.clone();
 
         let ticker_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(PROGRESS_TICK_SECS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
-            let mut tick_count: u64 = 0;
             loop {
                 interval.tick().await;
-                tick_count += 1;
-                let secs = started_at.elapsed().as_secs();
-                {
-                    let mut guard = ticker_controller.inner.lock().unwrap();
-                    if let Some(run) = guard
-                        .live_runs
-                        .iter_mut()
-                        .find(|r| r.run_id == ticker_run_id)
-                    {
-                        run.elapsed_secs = secs;
-                    }
-                }
-                ticker_controller.emit_live_runs();
-                if tick_count % 5 == 0 {
-                    ticker_controller.update_task(&ticker_task_id, |rec| {
-                        rec.current_step =
-                            format!("{}（执行中…已用 {} 秒）", ticker_step_label, secs);
-                    });
-                }
+                // Elapsed time is live UI state. Only real task transitions need a checkpoint.
+                ticker_controller.emit_progress(
+                    &ticker_run_id,
+                    LiveProgress::Elapsed(started_at.elapsed().as_secs()),
+                );
             }
         });
 
-        // Streaming process event callback -> update live_run & push to frontend immediately
         let ev_controller = self.clone();
         let ev_run_id = run_id.clone();
         let on_event = Arc::new(move |ev: ProcessEvent| {
-            {
-                let mut guard = ev_controller.inner.lock().unwrap();
-                if let Some(run) = guard.live_runs.iter_mut().find(|r| r.run_id == ev_run_id) {
-                    if let Some(existing) = run.events.iter_mut().find(|e| e.id == ev.id) {
-                        *existing = ev;
-                    } else {
-                        run.events.push(ev);
-                    }
-                }
-            }
-            ev_controller.emit_live_runs();
+            ev_controller.emit_progress(&ev_run_id, LiveProgress::Event(ev));
         });
 
         // Interactive approval callback -> expose PendingApproval to chat UI and await user click
@@ -5433,18 +5513,13 @@ impl AppController {
 
                 // Write full process chain into task logs & logs/<task_id>.log
                 let process_log_lines = stream_parser::format_events_for_log(&res.process_events);
-                if !process_log_lines.is_empty() {
-                    self.update_task(&task.task_id, |rec| {
-                        let ts = now_str();
-                        for pl in process_log_lines {
-                            rec.logs.push(format!("[{ts}] {pl}"));
-                        }
-                    });
-                }
-                self.append_log(
-                    &task.task_id,
-                    format!(
-                        "步骤 {} ({}) 完成（用时 {} 秒，原生续接：{}，过程事件：{} 条，提取附件：{} 个），输出：\n{}",
+                self.update_task(&task.task_id, |rec| {
+                    let ts = now_str();
+                    for pl in process_log_lines {
+                        rec.logs.push(format!("[{ts}] {pl}"));
+                    }
+                    rec.logs.push(format!(
+                        "[{ts}] 步骤 {} ({}) 完成（用时 {} 秒，原生续接：{}，过程事件：{} 条，提取附件：{} 个），输出：\n{}",
                         step.index,
                         step.agent.display_name(),
                         elapsed_secs,
@@ -5452,8 +5527,8 @@ impl AppController {
                         res.process_events.len(),
                         reply_attachments.len(),
                         res.output
-                    ),
-                );
+                    ));
+                });
                 let _ = self.flush_task_log_file(&task.task_id);
                 let reply_msg_id = self.append_session_message_with_process(
                     session_id,
