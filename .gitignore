@@ -11,6 +11,9 @@ harness.state.json
 .env
 .env.*
 
+# Local build and acceptance evidence
+/.work/
+
 # Runtime markers, logs, attachments & OS files
 done_sent/
 logs/

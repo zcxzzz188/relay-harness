@@ -198,6 +198,8 @@ pub type WatchdogJudgeCallback = Arc<
 
 #[derive(Clone, Default)]
 pub struct StepHooks {
+    pub quota_wait: Arc<std::sync::Mutex<Option<crate::quota::QuotaWait>>>,
+    pub quota_retry: Option<crate::quota::QuotaWait>,
     pub on_event: Option<EventCallback>,
     pub on_approval: Option<ApprovalCallback>,
     pub on_native_session_id: Option<NativeSessionCallback>,
@@ -3808,7 +3810,11 @@ where
         return result;
     }
     let store = crate::codex_accounts::AccountStore::current();
-    store.refresh_usage(true).await?;
+    if hooks.quota_retry.is_some() {
+        store.refresh_recovery_usage(false).await?;
+    } else {
+        store.refresh_usage(true).await?;
+    }
     let log = std::sync::Mutex::new(log);
     let result = run_codex_account_attempts(
         &store,
@@ -3835,7 +3841,9 @@ where
         |line| log.lock().unwrap()(line),
     )
     .await;
-    tokio::spawn(async move { let _ = store.refresh_usage(true).await; });
+    if hooks.quota_wait.lock().unwrap().is_none() {
+        tokio::spawn(async move { let _ = store.refresh_usage(true).await; });
+    }
     result
 }
 
@@ -3864,6 +3872,11 @@ where
 {
     let pooled = store.configured()?;
     let mut previous_quota: Option<String> = None;
+    let mut exhausted_session: Option<(String, Option<String>)> = None;
+    let verified = hooks.quota_retry.is_some();
+    if verified && !pooled {
+        return Err("账号池已移除，停止自动恢复".into());
+    }
 
     let mut tried = std::collections::HashSet::new();
     loop {
@@ -3871,7 +3884,23 @@ where
             return invoke(exec_ctx.clone(), hooks.clone(), None).await;
         }
         let account = if pooled {
-            let Some(account) = store.next_account(&mut tried)? else {
+            let Some(account) = store.select_account(&mut tried, verified)? else {
+                if let crate::quota::Availability::Waiting { account, reset_at, unknown } =
+                    store.quota_availability(verified)?
+                {
+                    let (owner, native) = match exhausted_session {
+                        Some(pair) => pair,
+                        None => {
+                            let native = exec_ctx.resume_session_id.clone();
+                            let owner = native.as_deref().map(|id| store.session_owner(id))
+                                .transpose()?.flatten().filter(|s| !s.is_empty()).unwrap_or(account);
+                            (owner, native)
+                        }
+                    };
+                    let checks = hooks.quota_retry.as_ref().map_or(0, |w| w.checks.saturating_add(1));
+                    *hooks.quota_wait.lock().unwrap() = Some(crate::quota::QuotaWait::new(
+                        owner, native, chrono::Utc::now().timestamp(), reset_at, unknown, checks));
+                }
                 let report = store.unavailable_report()?;
                 log(report.clone());
                 return Err(report);
@@ -3898,6 +3927,10 @@ where
         let mut ctx = exec_ctx.clone();
         ctx.resume_session_id = resume;
         if let Some(reason) = &previous_quota {
+            // Retain the final exhausted thread while waiting. Only detach when actually switching.
+            if let (Some(clear), Some((_, Some(sid)))) = (&hooks.on_native_session_invalidated, &exhausted_session) {
+                clear(sid.clone())?;
+            }
             ctx = codex_continuation(exec_ctx, reason);
         } else if let Some(sid) = exec_ctx
             .resume_session_id
@@ -4010,7 +4043,7 @@ where
                     ) else {
                         return Err(err);
                     };
-                    store.mark_exhausted(owner, quota.retry_at)?;
+                    store.record_exhaustion(owner, quota.retry_at, quota.reset_at.is_none())?;
                     log(format!(
                         "[Codex账号池] 账号 {label} 额度错误原始行：{}",
                         quota.raw_line
@@ -4018,21 +4051,11 @@ where
                     log(format!(
                         "[Codex账号池] 账号 {} 标记耗尽，预计恢复 {}{}；自动选择下一账号续跑本步骤",
                         label,
-                        chrono::DateTime::from_timestamp(quota.retry_at, 0)
-                            .map(|t| t.to_rfc3339())
-                            .unwrap_or_default(),
-                        if quota.short_rate_limit {
-                            "（短时 rate limit；无重置时间时冷却 60 秒）"
-                        } else {
-                            ""
-                        }
+                        quota.reset_at.and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                            .map(|t| t.to_rfc3339()).unwrap_or_else(|| "未知".into()),
+                        if quota.short_rate_limit { "（短时限流）" } else { "" }
                     ));
-                    if let Some(clear) = &hooks.on_native_session_invalidated {
-                        let sid = last_session.lock().unwrap().clone();
-                        if let Some(sid) = sid {
-                            clear(sid)?;
-                        }
-                    }
+                    exhausted_session = Some((owner.to_owned(), last_session.lock().unwrap().clone()));
                     previous_quota = Some(format!(
                         "账号 {label} 额度耗尽：{}",
                         truncate_log(&quota.raw_line, 400)
@@ -4244,7 +4267,7 @@ where
     let mut combined_err = format!("{}\n{}", primary_out.stderr, primary_out.text);
 
     // 3. Effort fallback on same model if extended effort is unsupported
-    if matches!(step.agent, AgentKind::Gemini | AgentKind::Gpt)
+    if step.agent == AgentKind::Gemini
         && primary_effort_label != step.effort.as_cli_str()
         && is_model_unavailable_error(&combined_err)
     {
@@ -4337,7 +4360,7 @@ where
             &full_prompt,
             config,
             Some(fb_model),
-            Some(step.effort.as_cli_str()),
+            Some(primary_effort_label),
             None,
             &att_bundle.image_paths,
             &att_bundle.extra_dirs,
@@ -4540,6 +4563,104 @@ mod tests {
             assert!(ctx.full_history_block.contains("禁止跨账号 resume"));
             std::future::ready(Ok::<_, String>(()))
         }, |_| {}).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quota_reset_resumes_owned_thread_and_switches_with_history() {
+        for recovered in ["a", "b"] {
+            let f = crate::codex_accounts::tests::Fixture::new();
+            f.accounts(&["a"]);
+            let hooks = StepHooks::default();
+            let ctx = StepExecutionContext { full_history_block: "prior-work".into(), ..Default::default() };
+            let _: Result<(), String> = run_codex_account_attempts(&f.0, &ctx, &hooks, |_, h, _| {
+                h.emit_native_session_id("original-thread");
+                std::future::ready(Err(format!("{CODEX_QUOTA_ERROR_PREFIX}You’ve hit your usage limit. Try again in 1 minute")))
+            }, |_| {}).await;
+            let wait = hooks.quota_wait.lock().unwrap().take().unwrap();
+            assert_eq!(wait.account, "a");
+            assert_eq!(wait.native_session_id.as_deref(), Some("original-thread"));
+            assert_eq!(wait.next_check_at, wait.reset_at.unwrap() + 30);
+            if recovered == "b" {
+                f.accounts(&["a","b"]);
+                f.0.remember_session("original-thread".into(), "a".into()).unwrap();
+            }
+            let available = crate::usage::parse_codex(&serde_json::json!({"ordinaryUsageAllowed":true,"rateLimits":{}})).unwrap();
+            crate::usage::put(f.0.home(recovered).unwrap(), available);
+            let retry = StepHooks { quota_retry: Some(wait.clone()), ..Default::default() };
+            let ctx = StepExecutionContext { resume_session_id: wait.native_session_id, ..ctx };
+            let mut runs = 0;
+            run_codex_account_attempts(&f.0, &ctx, &retry, |ctx, _, home| {
+                runs += 1;
+                assert_eq!(home.unwrap(), f.0.home(recovered).unwrap());
+                assert_eq!(ctx.resume_session_id.as_deref(), (recovered == "a").then_some("original-thread"));
+                if recovered == "b" { assert!(ctx.full_history_block.contains("prior-work")); }
+                std::future::ready(Ok::<_, String>(()))
+            }, |_| {}).await.unwrap();
+            assert_eq!(runs, 1);
+        }
+    }
+
+    #[test]
+    fn all_six_codex_efforts_reach_new_resume_and_app_server() {
+        for effort in crate::models::PROTOCOL_EFFORTS {
+            let step = mk_step(AgentKind::Gpt, Some(crate::models::DEFAULT_GPT_MODEL),
+                               EffortLevel::from_protocol(effort), Some(effort));
+            for permission_mode in [PermissionMode::AskApproval, PermissionMode::FullControl] {
+                let config = AppConfig { permission_mode, ..Default::default() };
+                for sid in [None, Some("same-thread")] {
+                    let spec = build_invocation(&step, "prompt", &config, None, None, sid, &[], &[]).unwrap();
+                    assert_eq!(spec.effective_effort, effort);
+                    if permission_mode == PermissionMode::FullControl {
+                        assert!(spec.args.contains(&format!("model_reasoning_effort=\"{effort}\"")));
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_requires_verified_usage_and_rearms_after_another_limit() {
+        let f = crate::codex_accounts::tests::Fixture::new();
+        f.accounts(&["a"]);
+        let now = chrono::Utc::now().timestamp();
+        f.0.remember_session("owned".into(), "a".into()).unwrap();
+        f.0.mark_exhausted("a", now - 1).unwrap();
+        let ctx = StepExecutionContext { resume_session_id: Some("owned".into()), ..Default::default() };
+        let retry = StepHooks {
+            quota_retry: Some(crate::quota::QuotaWait::new("a".into(), Some("owned".into()), now - 60, None, true, 0)),
+            ..Default::default()
+        };
+        let blocked: Result<(), String> = run_codex_account_attempts(&f.0, &ctx, &retry,
+            |_, _, _| async { panic!("冷却过期不等于官方确认恢复") }, |_| {}).await;
+        assert!(blocked.is_err());
+        let wait = retry.quota_wait.lock().unwrap().take().unwrap();
+        assert_eq!(wait.checks, 1);
+        assert_eq!(wait.native_session_id.as_deref(), Some("owned"));
+        let available = crate::usage::parse_codex(&serde_json::json!({"ordinaryUsageAllowed":true,"rateLimits":{}})).unwrap();
+        crate::usage::put(f.0.home("a").unwrap(), available);
+        let retry = StepHooks { quota_retry: Some(wait), ..Default::default() };
+        let result: Result<(), String> = run_codex_account_attempts(&f.0, &ctx, &retry, |ctx, _, _| {
+            assert_eq!(ctx.resume_session_id.as_deref(), Some("owned"));
+            std::future::ready(Err(format!("{CODEX_QUOTA_ERROR_PREFIX}You’ve hit your usage limit.")))
+        }, |_| {}).await;
+        assert!(result.is_err());
+        let wait = retry.quota_wait.lock().unwrap().take().unwrap();
+        assert_eq!(wait.checks, 2);
+        assert!(wait.next_check_at >= now + 240);
+        assert_eq!(wait.reset_at, None);
+        assert_eq!(wait.native_session_id.as_deref(), Some("owned"));
+    }
+
+    #[tokio::test]
+    async fn disabled_pool_does_not_trigger_quota_recovery() {
+        let f = crate::codex_accounts::tests::Fixture::new();
+        f.accounts(&["a"]);
+        f.0.configure(Some(crate::codex_accounts::PoolAction::Enable { name: "a".into(), enabled: false })).unwrap();
+        let hooks = StepHooks::default();
+        let result: Result<(), String> = run_codex_account_attempts(&f.0, &StepExecutionContext::default(), &hooks,
+            |_, _, _| async { panic!("未启用的账号不得执行") }, |_| {}).await;
+        assert!(result.is_err());
+        assert!(hooks.quota_wait.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -4933,7 +5054,7 @@ while ($line = [Console]::ReadLine()) {
 
         let gpt_step = mk_step(
             AgentKind::Gpt,
-            Some("gpt-6.2-sol"),
+            Some("gpt-6.3-astra"),
             EffortLevel::Medium,
             Some("medium"),
         );
@@ -4990,7 +5111,7 @@ while ($line = [Console]::ReadLine()) {
 
     #[test]
     fn model_error_detection() {
-        assert!(is_model_unavailable_error("Error: model 'gpt-6.1-sol' not found"));
+        assert!(is_model_unavailable_error("Error: model 'gpt-6.3-astra' not found"));
         assert!(is_model_unavailable_error("Invalid model specified: foo"));
         assert!(!is_model_unavailable_error("Network connection reset by peer"));
     }
@@ -5049,7 +5170,7 @@ while ($line = [Console]::ReadLine()) {
 
         let agents = [
             (AgentKind::Gemini, Some("gemini-3.8-flash"), "low"),
-            (AgentKind::Gpt, Some("gpt-6.1-sol"), "low"),
+            (AgentKind::Gpt, Some("gpt-6.3-astra"), "low"),
             (AgentKind::DeepSeek, Some("deepseek-v4-pro"), "low"),
         ];
 
@@ -5230,7 +5351,7 @@ while ($line = [Console]::ReadLine()) {
 
         let before = context::capture_image_snapshot(&context::workdir_snapshot_roots(&wd, true));
 
-        let mut step = mk_step(AgentKind::Gpt, Some("gpt-6.1-sol"), EffortLevel::Low, Some("low"));
+        let mut step = mk_step(AgentKind::Gpt, Some("gpt-6.3-astra"), EffortLevel::Low, Some("low"));
         step.instruction = "帮我画一张可爱橘猫的图片".to_string();
         let task = DispatchTask {
             task_id: "E2E_GPT_IMG".to_string(),
@@ -5339,7 +5460,7 @@ while ($line = [Console]::ReadLine()) {
 任务：审查新建的计算模块并验收
 执行方式：串行
 步骤：
-  1. GPT：审查 src/calc.py 和 src/test_calc.py，模型：gpt-6.1-sol，推理强度：低
+  1. GPT：审查 src/calc.py 和 src/test_calc.py，模型：gpt-6.3-astra，推理强度：低
 返回：审查结论
 返回文件：审查所需
 "#;

@@ -12,17 +12,49 @@ mod overhaul_tests {
     fn dispatch_preserves_named_efforts_in_both_step_formats() {
         for (raw, expected) in [("low", "low"), ("MeDiUm", "medium"), ("HIGH", "high"), ("XhIgH", "xhigh"), ("max", "max"), ("ultra", "ultra"), ("低", "low"), ("中", "medium"), ("高", "high")] {
             for line in [
-                format!("1. GPT：检查，模型：gpt-6.1-sol，推理强度：{raw}"),
-                format!("步骤 1：agent GPT；做什么：检查；模型：gpt-6.1-sol；推理强度：{raw}"),
+                format!("1. GPT：检查，模型：gpt-6.3-astra，推理强度：{raw}"),
+                format!("步骤 1：agent GPT；做什么：检查；模型：gpt-6.3-astra；推理强度：{raw}"),
             ] {
                 let body = format!("任务编号：T107\n任务：检查\n步骤：\n{line}");
                 let task = parse_dispatch_body(&body, Some("T107"), None, "test").unwrap();
                 let step = &task.steps[0];
+                assert_eq!(step.effort.as_cli_str(), expected);
                 assert_eq!(step.explicit_effort.as_deref(), Some(expected), "{line}");
                 assert_eq!(step.effective_effort.as_deref(), Some(expected), "{line}");
                 let saved = serde_json::to_string(step).unwrap();
                 assert_eq!(serde_json::from_str::<TaskStep>(&saved).unwrap(), *step);
             }
+        }
+    }
+
+    #[test]
+    fn dispatch_preflight_rejects_silent_downgrades_and_bad_paths() {
+        assert!(parse_dispatch_subject("[HARNESS] T196 TAKEOVER DISPATCH").is_none());
+        let base = "任务：检查\n步骤：\n1. GPT：检查";
+        for suffix in ["\n2. Nope：检查", "\n1. GPT：重复", "，推理强度：maybe",
+                       "\n准入：GPT、oops", "\n准入：", "\n执行方式：错", "\n模型：abc",
+                       "\n返回文件：a.md", "\n返回文件：D:\\NUL.txt", "\n返回文件：D:\\logs\\..\\a.md", r#"
+返回文件：D:\report*.md"#, "\n返回文件：D:\\a.md C:\\b.md", "\n返回文件：D:\\a.md（说明）", "\n返回文件：D:\\a.md 说明"] {
+            assert!(parse_dispatch_body(&format!("{base}{suffix}"), Some("T196"), None, "m").is_err(), "{suffix}");
+        }
+        let ok = parse_dispatch_body(&format!("{base}，推理强度：极高\n返回文件：\nD:\\my reports\\a.md\nC:\\b.md"), Some("T196"), None, "m").unwrap();
+        assert_eq!(ok.steps[0].effort, EffortLevel::XHigh);
+        assert_eq!(ok.return_files, Some(ReturnFilesSpec::Explicit(vec![r"D:\my reports\a.md".into(),r"C:\b.md".into()])));
+    }
+
+    #[test]
+    fn mixed_step_punctuation_cannot_hide_an_override() {
+        for line in [
+            "1. GPT：实现；测试，模型：custom，推理强度：max。",
+            "步骤 1：agent GPT；做什么：实现；测试，模型：custom；推理强度：max",
+        ] {
+            let body = format!("任务：发布\n步骤：{line}");
+            let task = parse_dispatch_body(&body, Some("T196"), None, "m").unwrap();
+            let step = &task.steps[0];
+            assert_eq!(step.instruction, "实现；测试");
+            assert_eq!(step.model.as_deref(), Some("custom"));
+            assert_eq!(step.explicit_effort.as_deref(), Some("max"));
+            assert!(parse_dispatch_body(&body.replace("max", "invalid"), Some("T196"), None, "m").is_err());
         }
     }
 
@@ -37,7 +69,7 @@ mod overhaul_tests {
             assert_eq!(parse_dispatch_subject(subject).as_deref(), Some("T103"));
         }
         assert!(parse_dispatch_subject("Re: [HARNESS] T103 DONE").is_none());
-        let body = "任务编号：T103\n任务：继续检查\n步骤：\n步骤 1：agent GPT；做什么：继续；模型：gpt-6.1-sol；推理强度：高\n";
+        let body = "任务编号：T103\n任务：继续检查\n步骤：\n步骤 1：agent GPT；做什么：继续；模型：gpt-6.3-astra；推理强度：高\n";
         for (field, expected) in [
             ("", MessageSendMode::Auto),
             ("发送方式：排队", MessageSendMode::Queue),
@@ -68,11 +100,11 @@ mod overhaul_tests {
         let request = task.takeover.unwrap();
         assert_eq!(request.step_index, 1);
         assert!(request.agent.is_none() && request.model.is_none() && request.effort.is_none());
-        let explicit = format!("{body}\n接手Agent：GPT\n模型：gpt-6.1-sol\n推理强度：ultra");
+        let explicit = format!("{body}\n接手Agent：GPT\n模型：gpt-6.3-astra\n推理强度：ultra");
         let task = parse_dispatch_body(&explicit, Some("T103"), None, "id").unwrap();
         let request = task.takeover.unwrap();
         assert_eq!(request.agent, Some(AgentKind::Gpt));
-        assert_eq!(request.model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(request.model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(request.effort.as_deref(), Some("ultra"));
         for invalid in [
             body.replace("操作：接手\n", ""),
@@ -93,7 +125,7 @@ pub fn parse_dispatch_subject(subject: &str) -> Option<String> {
     }
     let rest = trimmed["[HARNESS]".len()..].trim();
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if tokens.len() < 2 {
+    if tokens.len() != 2 {
         return None;
     }
     if tokens.last()?.eq_ignore_ascii_case("DISPATCH") {
@@ -160,12 +192,11 @@ fn split_key_value<'a>(line: &'a str) -> Option<(&'a str, &'a str)> {
     None
 }
 
-pub(crate) fn parse_execution_mode(raw: &str) -> ExecutionMode {
-    let s = raw.trim();
-    if s.contains("并发") || s.eq_ignore_ascii_case("parallel") {
-        ExecutionMode::Parallel
-    } else {
-        ExecutionMode::Serial
+pub(crate) fn parse_execution_mode(raw: &str) -> Result<ExecutionMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "并发" | "并行" | "parallel" => Ok(ExecutionMode::Parallel),
+        "串行" | "顺序" | "serial" => Ok(ExecutionMode::Serial),
+        _ => Err("DISPATCH 校验失败：执行方式应为串行或并发".into()),
     }
 }
 
@@ -193,20 +224,18 @@ pub(crate) fn parse_agent_spec(raw: &str) -> Option<ParsedStepAgent> {
     }
 }
 
-pub(crate) fn parse_effort(raw: &str) -> String {
-    let s = raw.trim().to_ascii_lowercase();
-    if s.contains('高') {
-        "high".into()
-    } else if s.contains('低') || s == "low" {
-        "low".into()
-    } else if s.contains('中') {
-        "medium".into()
-    } else {
-        match s.as_str() {
-            "medium" | "high" | "xhigh" | "max" | "ultra" => s,
-            _ => "medium".into(),
-        }
-    }
+pub(crate) fn parse_effort(raw: &str) -> Option<String> {
+    let normalized = raw.trim().trim_end_matches(['。', '.']).to_ascii_lowercase();
+    Some(match normalized.as_str() {
+        "低" => "low",
+        "中" | "中等" => "medium",
+        "高" => "high",
+        "极高" => "xhigh",
+        "最大" | "最高" => "max",
+        "超高" => "ultra",
+        word if crate::models::PROTOCOL_EFFORTS.contains(&word) => word,
+        _ => return None,
+    }.to_owned())
 }
 
 fn strip_step_number_prefix(line: &str) -> Option<(usize, &str)> {
@@ -319,13 +348,31 @@ fn strip_instruction_label<'a>(text: &'a str) -> Option<&'a str> {
     None
 }
 
-fn parse_step_line(line: &str, fallback_index: usize) -> Option<RawParsedStep> {
-    let (parsed_index, after_num) = strip_step_number_prefix(line)?;
-    let index = if parsed_index > 0 {
-        parsed_index
-    } else {
-        fallback_index
-    };
+// A semicolon inside the instruction must not swallow a comma-delimited model or effort.
+fn step_segments(text: &str) -> (Vec<&str>, &'static str) {
+    let has_semicolon = text.contains(['；', ';']);
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (pos, sep) in text.match_indices(['；', ';', '，', ',']) {
+        let after = pos + sep.len();
+        let part = text[start..pos].trim();
+        if has_semicolon && matches!(sep, "，" | ",")
+            && !["模型", "推理强度"].iter().any(|label|
+                strip_label(&text[after..], label).is_some() || strip_label(part, label).is_some())
+        {
+            continue;
+        }
+        if !part.is_empty() { parts.push(part); }
+        start = after;
+    }
+    let last = text[start..].trim();
+    if !last.is_empty() { parts.push(last); }
+    (parts, if has_semicolon { "；" } else { "，" })
+}
+
+fn parse_step_line(line: &str) -> Option<RawParsedStep> {
+    let (index, after_num) = strip_step_number_prefix(line)?;
+    if index == 0 { return None; }
 
     // Format 1 (classic): `<Agent>：<instruction>，模型：...，推理强度：...`
     // Also supports `agent <Agent>：<instruction>...` and semicolon separators inside `<detail>`.
@@ -337,20 +384,7 @@ fn parse_step_line(line: &str, fallback_index: usize) -> Option<RawParsedStep> {
         let prefix = after_num[..colon_idx].trim();
         if let Some(agent_spec) = parse_agent_token_flexible(prefix) {
             let detail = after_num[colon_idx + colon_len..].trim();
-            let has_semicolon = detail.contains('；') || detail.contains(';');
-            let parts: Vec<&str> = if has_semicolon {
-                detail
-                    .split(|c| c == '；' || c == ';')
-                    .map(|p| p.trim())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            } else {
-                detail
-                    .split(|c| c == '，' || c == ',')
-                    .map(|p| p.trim())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            };
+            let (parts, joiner) = step_segments(detail);
 
             let mut instruction_parts = Vec::new();
             let mut model: Option<String> = None;
@@ -358,12 +392,11 @@ fn parse_step_line(line: &str, fallback_index: usize) -> Option<RawParsedStep> {
 
             for part in parts {
                 if let Some(m) = strip_label(part, "模型") {
-                    let mv = m.trim();
-                    if !mv.is_empty() {
-                        model = Some(mv.to_string());
-                    }
+                    if m.is_empty() || model.is_some() { return None; }
+                    model = Some(m.to_string());
                 } else if let Some(e) = strip_label(part, "推理强度") {
-                    effort = Some(parse_effort(e));
+                    if effort.is_some() { return None; }
+                    effort = Some(parse_effort(e)?);
                 } else if let Some(inst) = strip_instruction_label(part) {
                     if !inst.is_empty() {
                         instruction_parts.push(inst);
@@ -373,7 +406,6 @@ fn parse_step_line(line: &str, fallback_index: usize) -> Option<RawParsedStep> {
                 }
             }
 
-            let joiner = if has_semicolon { "；" } else { "，" };
             let instruction = instruction_parts.join(joiner).trim().to_string();
             if !instruction.is_empty() {
                 return Some(RawParsedStep {
@@ -389,20 +421,7 @@ fn parse_step_line(line: &str, fallback_index: usize) -> Option<RawParsedStep> {
 
     // Format 2 (structured key-value, e.g. T012/T013):
     // `步骤 1：agent Gemini；做什么：盘点项目...；模型：gemini-4-neon；推理强度：高`
-    let has_semicolon = after_num.contains('；') || after_num.contains(';');
-    let segments: Vec<&str> = if has_semicolon {
-        after_num
-            .split(|c| c == '；' || c == ';')
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty())
-            .collect()
-    } else {
-        after_num
-            .split(|c| c == '，' || c == ',')
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty())
-            .collect()
-    };
+    let (segments, joiner) = step_segments(after_num);
 
     let mut agent_spec: Option<ParsedStepAgent> = None;
     let mut instruction_parts: Vec<&str> = Vec::new();
@@ -417,12 +436,11 @@ fn parse_step_line(line: &str, fallback_index: usize) -> Option<RawParsedStep> {
             }
         }
         if let Some(m) = strip_label(seg, "模型") {
-            let mv = m.trim();
-            if !mv.is_empty() {
-                model = Some(mv.to_string());
-            }
+            if m.is_empty() || model.is_some() { return None; }
+            model = Some(m.to_string());
         } else if let Some(e) = strip_label(seg, "推理强度") {
-            effort = Some(parse_effort(e));
+            if effort.is_some() { return None; }
+            effort = Some(parse_effort(e)?);
         } else if let Some(inst) = strip_instruction_label(seg) {
             if !inst.is_empty() {
                 instruction_parts.push(inst);
@@ -433,7 +451,6 @@ fn parse_step_line(line: &str, fallback_index: usize) -> Option<RawParsedStep> {
     }
 
     let agent_spec = agent_spec?;
-    let joiner = if has_semicolon { "；" } else { "，" };
     let instruction = instruction_parts.join(joiner).trim().to_string();
     if instruction.is_empty() {
         return None;
@@ -497,6 +514,8 @@ pub(crate) fn parse_allowed_agents(raw: &str) -> Option<Vec<AgentKind>> {
             if !out.contains(&kind) {
                 out.push(kind);
             }
+        } else {
+            return None;
         }
     }
     if out.is_empty() {
@@ -504,6 +523,86 @@ pub(crate) fn parse_allowed_agents(raw: &str) -> Option<Vec<AgentKind>> {
     } else {
         Some(out)
     }
+}
+
+fn invalid_path_component(part: &str) -> bool {
+    if part.is_empty() || part.ends_with([' ', '.']) { return true; }
+    let name = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || matches!(name.as_bytes(), [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9'])
+}
+
+// Keep spaces inside absolute paths. Never split a report assignment on whitespace.
+pub(crate) fn checked_return_files(raw: &str) -> Result<Option<ReturnFilesSpec>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "无" || raw.eq_ignore_ascii_case("none") { return Ok(None); }
+    if raw == "审查所需" || matches!(raw.to_ascii_lowercase().as_str(), "review" | "review_needed") {
+        return Ok(Some(ReturnFilesSpec::ReviewNeeded));
+    }
+    let mut paths = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let p = line.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(line);
+        let drive = p.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && p.get(1..3).is_some_and(|s| matches!(s, ":\\" | ":/"));
+        let unc = p.starts_with(r"\\") && p[2..].split('\\').count() >= 3;
+        let body = if drive { &p[3..] } else if unc { &p[2..] } else { "" };
+        let filename = body.rsplit(['/', '\\']).next().unwrap_or_default();
+        let trailing_note = filename.rsplit_once('.').is_some_and(|(_, ext)|
+            ext.chars().any(char::is_whitespace) || ext.contains(['(', '（', '#']));
+        if trailing_note || body.is_empty() || body.contains(['*', '?', '<', '>', '"', '|', ':', '：', '、', '；'])
+            || body.contains(" //") || body.contains(" #") || body.contains(" -- ")
+            || body.contains(r"\\") || body.chars().any(char::is_control)
+            || body.split(['/', '\\']).any(invalid_path_component)
+        {
+            return Err(format!("DISPATCH 校验失败：返回文件须一行一个绝对文件路径，不能带说明或通配符（{line}）"));
+        }
+        if !paths.iter().any(|v: &String| v.eq_ignore_ascii_case(p)) { paths.push(p.to_owned()); }
+    }
+    Ok(Some(ReturnFilesSpec::Explicit(paths)))
+}
+
+// A free-form dispatch can still have explicit constraints. Tier 2 must preserve them.
+#[derive(Default)]
+pub(crate) struct FallbackConstraints {
+    pub session: Option<String>,
+    pub project: Option<String>,
+    pub mode: Option<ExecutionMode>,
+    pub allowed: Option<Vec<AgentKind>>,
+    // Distinguish an omitted field from an explicit "无".
+    pub files: Option<Option<ReturnFilesSpec>>,
+}
+
+pub(crate) fn fallback_constraints(body: &str) -> Result<FallbackConstraints, String> {
+    let mut constraints = FallbackConstraints::default();
+    let mut files = None;
+    let mut in_files = false;
+    for line in body.lines() {
+        if let Some((field, value)) = split_key_value(line) {
+            in_files = field == "返回文件";
+            match field {
+                "会话" if !value.is_empty() => constraints.session = Some(value.into()),
+                "项目" if !value.is_empty() => constraints.project = Some(value.into()),
+                "执行方式" => constraints.mode = Some(parse_execution_mode(value)?),
+                "准入" => constraints.allowed = Some(parse_allowed_agents(value).ok_or("DISPATCH 校验失败：准入列表无效")?),
+                _ => {}
+            }
+            if in_files { append_text(files.get_or_insert_with(String::new), value); }
+        } else if in_files {
+            append_text(files.get_or_insert_with(String::new), line.trim());
+        }
+    }
+    constraints.files = files.as_deref().map(checked_return_files).transpose()?;
+    Ok(constraints)
+}
+
+fn push_step(steps: &mut Vec<RawParsedStep>, line: &str) -> Result<(), String> {
+    let step = parse_step_line(line)
+        .ok_or_else(|| format!("DISPATCH 校验失败：步骤格式、Agent 或推理强度有误（{line}）"))?;
+    if steps.last().is_some_and(|prev| prev.index >= step.index) {
+        return Err("DISPATCH 校验失败：步骤编号必须为递增正整数，不能重复".into());
+    }
+    steps.push(step);
+    Ok(())
 }
 
 /// Parse DISPATCH email body according to the fixed section-4 format (plus v4 optional `会话` / `准入` fields).
@@ -532,6 +631,7 @@ pub fn parse_dispatch_body(
     let mut is_takeover = false;
 
     let mut active_field: Option<&str> = None;
+    let mut seen = std::collections::HashSet::new();
 
     for raw_line in body.replace("\r\n", "\n").lines() {
         let line = raw_line.trim_end();
@@ -540,6 +640,9 @@ pub fn parse_dispatch_body(
         }
 
         if let Some((field, value)) = split_key_value(line) {
+            if !seen.insert(field.to_owned()) && !matches!(field, "要求" | "检查点" | "返回文件" | "步骤") {
+                return Err(format!("DISPATCH 校验失败：重复顶层字段 {field}"));
+            }
             active_field = Some(field);
             match field {
                 "发送方式" => send_mode = match value.trim() {
@@ -559,8 +662,9 @@ pub fn parse_dispatch_body(
                     "deepseek" | "claude" => AgentKind::DeepSeek,
                     _ => return Err("接手Agent 无效".into()),
                 }),
+                "模型" if value.is_empty() => return Err("DISPATCH 校验失败：模型不能为空".into()),
                 "模型" => takeover_model = Some(value.to_string()),
-                "推理强度" => takeover_effort = Some(value.to_ascii_lowercase()),
+                "推理强度" => takeover_effort = Some(parse_effort(value).ok_or("DISPATCH 校验失败：接手推理强度无效")?),
                 "任务编号" => {
                     if !value.is_empty() {
                         if subject_task_id.is_some_and(|id| id.trim() != value) {
@@ -582,18 +686,11 @@ pub fn parse_dispatch_body(
                         session_name = Some(v.to_string());
                     }
                 }
-                "准入" => {
-                    if let Some(parsed) = parse_allowed_agents(value) {
-                        allowed_agents = Some(parsed);
-                    }
-                }
-                "执行方式" => mode = parse_execution_mode(value),
+                "准入" => allowed_agents = Some(parse_allowed_agents(value)
+                    .ok_or("DISPATCH 校验失败：准入列表为空或含未知 Agent")?),
+                "执行方式" => mode = parse_execution_mode(value)?,
                 "步骤" => {
-                    if !value.is_empty() {
-                        if let Some(step) = parse_step_line(value, raw_steps.len() + 1) {
-                            raw_steps.push(step);
-                        }
-                    }
+                    if !value.is_empty() { push_step(&mut raw_steps, value)?; }
                 }
                 "要求" => append_text(&mut requirements, value),
                 "返回文件" => append_text(&mut return_files_raw, value),
@@ -608,11 +705,7 @@ pub fn parse_dispatch_body(
         if let Some(field) = active_field {
             let trimmed = line.trim();
             match field {
-                "步骤" => {
-                    if let Some(step) = parse_step_line(trimmed, raw_steps.len() + 1) {
-                        raw_steps.push(step);
-                    }
-                }
+                "步骤" => push_step(&mut raw_steps, trimmed)?,
                 "任务" => append_text(&mut description, trimmed),
                 "要求" => append_text(&mut requirements, trimmed),
                 "返回文件" => append_text(&mut return_files_raw, trimmed),
@@ -623,7 +716,7 @@ pub fn parse_dispatch_body(
         }
     }
 
-    let return_files = parse_return_files_spec(&return_files_raw);
+    let return_files = checked_return_files(&return_files_raw)?;
 
     let is_single_step = raw_steps.len() == 1;
     let steps: Vec<TaskStep> = raw_steps
@@ -662,8 +755,14 @@ pub fn parse_dispatch_body(
         })
         .collect();
 
-    if task_id.is_empty() {
+    if task_id.is_empty() || task_id.chars().any(char::is_whitespace) {
         return Err("无法解析任务编号".to_string());
+    }
+    if seen.contains("返回文件") && return_files_raw.trim().is_empty() {
+        return Err("DISPATCH 校验失败：返回文件为空，请填写绝对路径、审查所需或无".into());
+    }
+    if seen.contains("步骤") && steps.is_empty() {
+        return Err("DISPATCH 校验失败：步骤字段不能为空".into());
     }
     if steps.is_empty() && !is_takeover {
         return Err(format!("任务 {task_id} 未解析到任何有效步骤"));
@@ -882,7 +981,7 @@ mod tests {
 执行方式：  串行
 步骤：
   1. Gemini：编写登录表单代码，模型：gemini-3.8-flash，推理强度：高
-  2. GPT：审查代码质量，模型：gpt-6.1-sol，推理强度：中
+  2. GPT：审查代码质量，模型：gpt-6.3-astra，推理强度：中
   3. DeepSeek：补齐单元测试，推理强度：低
 要求：不引入新依赖
 返回：修改文件路径和摘要
@@ -904,7 +1003,7 @@ mod tests {
 
         assert_eq!(task.steps[1].agent, AgentKind::Gpt);
         assert_eq!(task.steps[1].instruction, "审查代码质量");
-        assert_eq!(task.steps[1].model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(task.steps[1].model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(task.steps[1].effort, EffortLevel::Medium);
 
         assert_eq!(task.steps[2].agent, AgentKind::DeepSeek);
@@ -1033,10 +1132,10 @@ mod tests {
   - docs/spec.md
   - "my dir/note.txt"
 "#;
-        let t1 = parse_dispatch_body(body_explicit, Some("T010"), None, "m10").unwrap();
-        assert_eq!(t1.expected_return, "摘要");
+        assert!(parse_dispatch_body(body_explicit, Some("T010"), None, "m10").is_err());
+        // Preserve the old list reader for non-DISPATCH callers.
         assert_eq!(
-            t1.return_files,
+            parse_return_files_spec(body_explicit.split_once("返回文件：").unwrap().1),
             Some(ReturnFilesSpec::Explicit(vec![
                 "src/lib.rs".to_string(),
                 "Cargo.toml".to_string(),
@@ -1082,7 +1181,7 @@ mod tests {
 执行方式：串行
 步骤：
 步骤 1：agent Gemini；做什么：盘点项目现有代码并继续开发联机组件，推进到下一个可验证的状态；模型：gemini-4-neon；推理强度：高
-步骤 2：agent GPT；做什么：审查步骤 1 的改动，给出审查结论（通过/不通过 + 理由）；模型：gpt-6.2-sol；推理强度：中
+步骤 2：agent GPT；做什么：审查步骤 1 的改动，给出审查结论（通过/不通过 + 理由）；模型：gpt-6.3-astra；推理强度：中
 要求：只做任务要求的事，不额外加功能；改动要能编译/运行，不要留半截代码。
 返回：现状小结 + 本轮改了什么 + 联机链路现在通到哪一步 + 还差什么。
 返回文件：审查所需
@@ -1117,7 +1216,7 @@ mod tests {
             task.steps[1].instruction,
             "审查步骤 1 的改动，给出审查结论（通过/不通过 + 理由）"
         );
-        assert_eq!(task.steps[1].model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(task.steps[1].model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(task.steps[1].effort, EffortLevel::Medium);
 
         // Variant forms: `第 1 步`, `Step 2`, `agent: DeepSeek`, bullet prefix

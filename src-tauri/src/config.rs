@@ -341,6 +341,9 @@ pub fn load_state_from(path: &Path) -> PersistedState {
     }
 
     reconcile_task_records(&mut state.tasks);
+    for record in &mut state.tasks {
+        crate::quota::on_restart(record);
+    }
     state
 }
 
@@ -379,7 +382,13 @@ pub fn save_state_to(path: &Path, state: &PersistedState) -> Result<(), String> 
     }
     let json = serde_json::to_string_pretty(state)
         .map_err(|e| format!("序列化状态失败: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("写入状态文件失败: {e}"))
+    // Replace in the same directory. A failed write leaves the last complete checkpoint intact.
+    use std::io::Write;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = fs::File::create(&temp).map_err(|e| format!("创建状态临时文件失败: {e}"))?;
+    file.write_all(json.as_bytes()).map_err(|e| format!("写入状态文件失败: {e}"))?;
+    drop(file);
+    fs::rename(&temp, path).map_err(|e| format!("替换状态文件失败: {e}"))
 }
 
 pub fn task_log_file_path(task_id: &str) -> PathBuf {

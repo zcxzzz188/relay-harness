@@ -20,6 +20,9 @@ pub struct Account {
     pub name: String,
     pub enabled: bool,
     pub exhausted_until: Option<i64>,
+    // A local cooldown is not an official reset time.
+    #[serde(default)]
+    pub reset_unknown: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -217,6 +220,7 @@ pub struct AccountStore {
 pub struct QuotaError {
     pub raw_line: String,
     pub retry_at: i64,
+    pub reset_at: Option<i64>,
     pub short_rate_limit: bool,
 }
 
@@ -494,23 +498,41 @@ impl AccountStore {
         if let Some(account) = pool.accounts.iter_mut().find(|a| a.name == observed.name) {
             // A later execution error wins over a query that started before that error.
             if account.exhausted_until != observed.exhausted_until || crate::usage::generation(&home) != generation { return Ok(()); }
-            let old = account.exhausted_until;
+            let old = (account.exhausted_until, account.reset_unknown);
             match usage.available {
-                Some(true) => account.exhausted_until = None,
-                Some(false) => account.exhausted_until = usage.retry_at.or(old).or(Some(Utc::now().timestamp() + 60)),
+                Some(true) => {
+                    account.exhausted_until = None;
+                    account.reset_unknown = false;
+                }
+                Some(false) => {
+                    let now = Utc::now().timestamp();
+                    let reset = usage.retry_at.filter(|&t| t > now)
+                        .or_else(|| old.0.filter(|&t| !old.1 && t > now));
+                    account.exhausted_until = reset.or(Some(now + 60));
+                    account.reset_unknown = reset.is_none();
+                }
                 None => {}
             }
-            if old != account.exhausted_until { self.save(&pool)?; }
+            if old != (account.exhausted_until, account.reset_unknown) { self.save(&pool)?; }
             crate::usage::put(home, usage);
         }
         Ok(())
     }
 
     pub async fn refresh_usage(&self, force: bool) -> Result<(), String> {
+        self.refresh_pool_usage(force, false).await
+    }
+
+    pub async fn refresh_recovery_usage(&self, force: bool) -> Result<(), String> {
+        self.refresh_pool_usage(force, true).await
+    }
+
+    async fn refresh_pool_usage(&self, force: bool, enabled_only: bool) -> Result<(), String> {
         let _refresh = crate::usage::REFRESH_LOCK.lock().await;
         let accounts = { let _lock = POOL_LOCK.lock().map_err(io_error)?; self.load()?.accounts };
         let mut queries = tokio::task::JoinSet::new();
         for account in accounts {
+            if enabled_only && !account.enabled { continue; }
             let home = self.home(&account.name)?;
             if !has_auth(&home) { crate::usage::invalidate(&home); continue; }
             if !force && crate::usage::cached(&home).is_some_and(|u| u.fresh()) { continue; }
@@ -572,7 +594,7 @@ impl AccountStore {
                     pool.accounts.push(Account {
                         name,
                         enabled: true,
-                        exhausted_until: None,
+                        exhausted_until: None, reset_unknown: false,
                     });
                 }
                 other => {
@@ -594,7 +616,10 @@ impl AccountStore {
                             pool.accounts.remove(i);
                         }
                         PoolAction::Enable { enabled, .. } => pool.accounts[i].enabled = enabled,
-                        PoolAction::Restore { .. } => pool.accounts[i].exhausted_until = None,
+                        PoolAction::Restore { .. } => {
+                            pool.accounts[i].exhausted_until = None;
+                            pool.accounts[i].reset_unknown = false;
+                        }
                         PoolAction::Move { delta, .. } => {
                             if delta != -1 && delta != 1 {
                                 return Err("账号移动方向无效".into());
@@ -643,9 +668,15 @@ impl AccountStore {
     }
 
     pub fn next_account(&self, tried: &mut HashSet<String>) -> Result<Option<Account>, String> {
+        self.select_account(tried, false)
+    }
+
+    pub fn select_account(&self, tried: &mut HashSet<String>, verified: bool) -> Result<Option<Account>, String> {
         let _lock = POOL_LOCK.lock().map_err(io_error)?;
         for a in self.load()?.accounts {
             if !tried.contains(&a.name) && self.status(&a, Utc::now().timestamp())? == "available" {
+                if verified && !crate::usage::cached(&self.home(&a.name)?)
+                    .is_some_and(|u| u.fresh() && u.available == Some(true)) { continue; }
                 tried.insert(a.name.clone());
                 return Ok(Some(a));
             }
@@ -699,6 +730,10 @@ impl AccountStore {
     }
 
     pub fn mark_exhausted(&self, name: &str, until: i64) -> Result<(), String> {
+        self.record_exhaustion(name, until, false)
+    }
+
+    pub fn record_exhaustion(&self, name: &str, until: i64, unknown: bool) -> Result<(), String> {
         let _lock = POOL_LOCK.lock().map_err(io_error)?;
         let mut pool = self.load()?;
         let account = pool
@@ -707,8 +742,38 @@ impl AccountStore {
             .find(|a| a.name == name)
             .ok_or("执行中的账号已移出账号池，停止切换")?;
         account.exhausted_until = Some(until);
+        account.reset_unknown = unknown;
         crate::usage::invalidate(&self.home(name)?);
         self.save(&pool)
+    }
+
+    // Automatic recovery requires a positive account/rateLimits/read result. An expired
+    // cooldown or a failed metadata query never launches a paid turn on its own.
+    pub fn quota_availability(&self, verified: bool) -> Result<crate::quota::Availability, String> {
+        use crate::quota::Availability;
+        let _lock = POOL_LOCK.lock().map_err(io_error)?;
+        let now = Utc::now().timestamp();
+        let mut first = None;
+        let mut reset_at: Option<i64> = None;
+        let mut unknown = false;
+        for a in self.load()?.accounts {
+            let state = self.status(&a, now)?;
+            if matches!(state, "disabled" | "not_logged_in") { continue; }
+            let usage = crate::usage::cached(&self.home(&a.name)?).filter(|u| u.fresh());
+            if state == "available" && (!verified || usage.as_ref().is_some_and(|u| u.available == Some(true))) {
+                return Ok(Availability::Ready);
+            }
+            first.get_or_insert(a.name);
+            if let Some(t) = a.exhausted_until.filter(|&t| !a.reset_unknown && t > now) {
+                reset_at = Some(reset_at.map_or(t, |prior| prior.min(t)));
+            } else {
+                unknown = true;
+            }
+        }
+        Ok(match first {
+            Some(account) => Availability::Waiting { account, reset_at, unknown },
+            None => Availability::Unavailable,
+        })
     }
 
     pub fn unavailable_report(&self) -> Result<String, String> {
@@ -728,12 +793,13 @@ impl AccountStore {
                 a.name,
                 state,
                 a.exhausted_until
+                    .filter(|_| !a.reset_unknown)
                     .and_then(|t| DateTime::from_timestamp(t, 0))
                     .map(|t| t
                         .with_timezone(&Local)
                         .format("%Y-%m-%d %H:%M:%S %:z")
                         .to_string())
-                    .unwrap_or_else(|| "无（需启用或登录）".into())
+                    .unwrap_or_else(|| if state == "额度耗尽" { "未知".into() } else { "无（需启用或登录）".into() })
             ));
         }
         Ok(lines.join("\n"))
@@ -741,6 +807,7 @@ impl AccountStore {
 }
 
 pub fn classify_quota_error(error: &str, now: i64) -> Option<QuotaError> {
+    let mut short = None;
     for line in error.lines() {
         let lower = line
             .replace('’', "'")
@@ -775,19 +842,24 @@ pub fn classify_quota_error(error: &str, now: i64) -> Option<QuotaError> {
         if !usage && !rate {
             continue;
         }
-        let short_rate_limit = !usage && rate;
-        let retry_at =
-            parse_reset_time(error, now).unwrap_or(now + if short_rate_limit { 60 } else { 3600 });
-        return Some(QuotaError {
-            raw_line: line.to_string(),
-            retry_at,
-            short_rate_limit,
-        });
+        let reset_at = parse_reset_time(line, now).or_else(|| parse_reset_time(error, now));
+        let quota = QuotaError {
+            raw_line: line.to_string(), reset_at,
+            retry_at: reset_at.unwrap_or(now + if usage { 3600 } else { 60 }),
+            short_rate_limit: !usage,
+        };
+        if usage { return Some(quota); }
+        short.get_or_insert(quota);
     }
-    None
+    short
 }
 
 fn parse_reset_time(line: &str, now: i64) -> Option<i64> {
+    let seconds = Regex::new(r#"(?i)(?:resets?_?in_?seconds|retry_?after_?seconds)[\s"':=]+(\d{1,9})"#).unwrap();
+    if let Some(c) = seconds.captures(line) {
+        let delay = c[1].parse::<i64>().ok()?;
+        if delay > 0 { return Some(now.saturating_add(delay)); }
+    }
     let epoch = Regex::new(r#"(?i)(?:resets?_?at|reset_timestamp)[\s"':=]+(\d{10,13})"#).unwrap();
     if let Some(c) = epoch.captures(line) {
         let mut t: i64 = c[1].parse().ok()?;
@@ -916,7 +988,7 @@ pub(crate) mod tests {
                 pool.accounts.push(Account {
                     name: name.to_string(),
                     enabled: true,
-                    exhausted_until: None,
+                    exhausted_until: None, reset_unknown: false,
                 });
                 let home = self.0.home(name).unwrap();
                 fs::create_dir_all(&home).unwrap();
@@ -1066,6 +1138,37 @@ pub(crate) mod tests {
         let q = classify_quota_error(&format!("usage limit reached; try again at {reset}"), now)
             .unwrap();
         assert!(q.retry_at > now && q.retry_at <= now + 3600);
+    }
+
+    #[test]
+    fn quota_precedes_transient_errors_and_keeps_unknown_deadlines_separate() {
+        let now = 1_800_000_000;
+        let q = classify_quota_error("rate limit exceeded\nthread not found\nYou’ve hit your usage limit", now).unwrap();
+        assert!(!q.short_rate_limit);
+        assert_eq!(q.reset_at, None);
+        assert_eq!(classify_quota_error("usage_limit_reached resets_at=1800000042", now).unwrap().reset_at, Some(now + 42));
+        assert_eq!(classify_quota_error(r#"{"code":"usage_limit_reached","resets_in_seconds":64}"#, now).unwrap().reset_at, Some(now + 64));
+        let f = Fixture::new();
+        f.accounts(&["a","b"]);
+        let deadline = Utc::now().timestamp() + 600;
+        f.0.record_exhaustion("a", deadline, true).unwrap();
+        f.0.mark_exhausted("b", deadline).unwrap();
+        assert_eq!(f.0.quota_availability(false).unwrap(), crate::quota::Availability::Waiting {
+            account: "a".into(), reset_at: Some(deadline), unknown: true
+        });
+        f.0.mark_exhausted("a", 1).unwrap();
+        assert_ne!(f.0.quota_availability(true).unwrap(), crate::quota::Availability::Ready);
+        assert!(f.0.select_account(&mut HashSet::new(), true).unwrap().is_none());
+    }
+
+    #[test]
+    fn quota_clock_only_reset_uses_the_next_local_occurrence() {
+        let now = Local.with_ymd_and_hms(2026, 12, 12, 17, 10, 0).unwrap().timestamp();
+        let expected = Local.with_ymd_and_hms(2026, 12, 12, 22, 10, 0).unwrap().timestamp();
+        let message = r#"{"type":"error","message":"You’ve hit your usage limit. Try again at 10:10 PM."}"#;
+        assert_eq!(classify_quota_error(message, now).unwrap().reset_at, Some(expected));
+        let tomorrow = Local.with_ymd_and_hms(2026, 12, 13, 22, 10, 0).unwrap().timestamp();
+        assert_eq!(classify_quota_error(message, expected + 1).unwrap().reset_at, Some(tomorrow));
     }
 
     #[test]

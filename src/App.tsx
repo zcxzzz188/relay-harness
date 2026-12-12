@@ -1,3 +1,4 @@
+import { quotaWaitDetail, quotaWaitLabel, remainingPausedSteps } from "./quotaWait";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -625,10 +626,12 @@ export default function App() {
   }, [snapshot, activeSessionId, isDraftNew]);
 
   const pausedSessionIds = useMemo(() => {
-    const ids = new Set<string>();
+    const ids = new Map<string, string>();
     for (const t of snapshot?.tasks ?? []) {
       if (t.status === "Paused" && t.session_id && t.paused_state) {
-        ids.add(t.session_id);
+        if (t.paused_state.quota_wait || !ids.has(t.session_id)) {
+          ids.set(t.session_id, quotaWaitLabel(t.paused_state.quota_wait));
+        }
       }
     }
     return ids;
@@ -1273,6 +1276,22 @@ export default function App() {
     }
   };
 
+  const stopQuotaRecovery = async (task: TaskRecord, cancel: boolean) => {
+    if (!task.session_id) return;
+    if (cancel && !window.confirm("取消任务 " + task.task_id + "？取消后将无法继续该任务的暂停步骤。")) return;
+    setSendError(null);
+    try {
+      const updated = await invoke<AppSnapshot>("stop_quota_recovery", {
+        sessionId: task.session_id,
+        taskId: task.task_id,
+        cancel,
+      });
+      setSnapshot(updated);
+    } catch (err) {
+      setSendError(String(err));
+    }
+  };
+
   const handleOpenTakeoverModal = async (task: TaskRecord) => {
     const paused = task.paused_state;
     if (!paused) return;
@@ -1403,7 +1422,7 @@ export default function App() {
               </span>
             )}
             {pausedSessionIds.has(sess.id) && (
-              <span className="ag-paused-tag">已暂停</span>
+              <span className="ag-paused-tag">{pausedSessionIds.get(sess.id)}</span>
             )}
           </div>
           <div className="ag-session-item-actions">
@@ -2650,21 +2669,26 @@ export default function App() {
                     {activePausedTasks.map((task) => {
                       const paused = task.paused_state;
                       if (!paused) return null;
+                      const wait = paused.quota_wait;
                       const failedStep = paused.task.steps[paused.failed_step_pos];
-                      const remainingSteps = paused.task.steps.slice(
-                        paused.failed_step_pos
-                      );
+                      const remainingSteps = remainingPausedSteps(paused);
                       return (
                         <div key={task.task_id} className="ag-paused-card">
                           <div className="ag-paused-head">
                             <div className="ag-paused-head-left">
-                              <span className="ag-paused-pill">已暂停</span>
+                              <span className="ag-paused-pill">{quotaWaitLabel(wait)}</span>
                               <span className="ag-paused-title">
                                 任务 {task.task_id} · 步骤{" "}
                                 {failedStep?.index ?? paused.failed_step_pos + 1}（
-                                {agentDisplayName(paused.failed_agent)}）执行失败
+                                {agentDisplayName(paused.failed_agent)}）{wait ? "" : "执行失败"}
                               </span>
                             </div>
+                            {wait && (
+                              <div className="ag-quota-actions">
+                                <button type="button" onClick={() => stopQuotaRecovery(task, false)}>暂停自动恢复</button>
+                                <button type="button" onClick={() => stopQuotaRecovery(task, true)}>取消任务</button>
+                              </div>
+                            )}
                             <button
                               type="button"
                               className="ag-takeover-btn"
@@ -2674,7 +2698,7 @@ export default function App() {
                             </button>
                           </div>
                           <div className="ag-paused-reason">
-                            失败原因：{paused.failure_reason}
+                            {wait ? quotaWaitDetail(wait) : "失败原因：" + paused.failure_reason}
                           </div>
                           <div className="ag-paused-steps">
                             <div className="ag-paused-steps-label">剩余步骤：</div>
@@ -2694,7 +2718,9 @@ export default function App() {
                                 >
                                   <span className="ag-paused-step-tag">
                                     步骤 {st.index} ·{" "}
-                                    {isFirst
+                                    {wait && (isFirst || paused.task.mode === "Parallel")
+                                      ? "待自动恢复"
+                                      : isFirst
                                       ? "待接手"
                                       : isRev
                                         ? "独立审查"

@@ -31,6 +31,8 @@ use crate::models::{
 };
 use crate::parser::{format_done_body, format_done_subject};
 use crate::router;
+use crate::quota;
+mod quota_recovery;
 use crate::semantic_router;
 use crate::stream_parser;
 
@@ -44,13 +46,178 @@ mod overhaul_tests {
     use super::*;
 
     fn paused_record() -> TaskRecord {
-        let task = crate::parser::parse_dispatch_body("任务编号：T103\n任务：检查\n执行方式：并发\n步骤：\n步骤 1：agent GPT；做什么：检查；模型：gpt-6.1-sol；推理强度：高\n步骤 2：agent Gemini；做什么：独立检查\n", Some("T103"), None, "original-id").unwrap();
+        let task = crate::parser::parse_dispatch_body("任务编号：T103\n任务：检查\n执行方式：并发\n步骤：\n步骤 1：agent GPT；做什么：检查；模型：gpt-6.3-astra；推理强度：高\n步骤 2：agent Gemini；做什么：独立检查\n", Some("T103"), None, "original-id").unwrap();
         serde_json::from_value(serde_json::json!({
             "task_id":"T103", "description":"检查", "mode":"Parallel", "status":"Paused", "current_step":"已暂停", "logs":["original-log"],
             "created_at":"2026-12-02 02:23:00", "updated_at":"2026-12-02 02:57:00", "session_id":"session",
             "paused_state":{"task":task,"session_id":"session","session_title":"T103", "failed_step_pos":0,"failed_agent":"Gpt","failure_reason":"进程异常",
                 "completed_outputs":[{"step_index":2,"agent":"Gemini","output":"已完成报告"}],"partial_progress_summary":["GPT报告已写入磁盘"]}
         })).unwrap()
+    }
+
+    fn quota_record() -> TaskRecord {
+        let mut record = paused_record();
+        record.paused_state.as_mut().unwrap().quota_wait = Some(quota::QuotaWait::new(
+            "pool-one".into(), Some("thread-one".into()), 100, Some(200), false, 0));
+        record
+    }
+
+    #[test]
+    fn quota_checkpoint_survives_restart_during_wait_and_check() {
+        let path = std::env::temp_dir().join(format!("harness-quota-state-{}.json", std::process::id()));
+        let mut state = PersistedState { tasks: vec![quota_record()], ..Default::default() };
+        config::save_state_to(&path, &state).unwrap();
+        state = config::load_state_from(&path);
+        let r = &mut state.tasks[0];
+        assert!(quota::Check::begin(r, 229).is_none());
+        let first = quota::Check::begin(r, 230).unwrap();
+        assert_eq!(first.wait.account, "pool-one");
+        assert_eq!(first.wait.native_session_id.as_deref(), Some("thread-one"));
+        config::save_state_to(&path, &state).unwrap();
+        state = config::load_state_from(&path);
+        let r = &mut state.tasks[0];
+        let check = quota::Check::begin(r, 235).unwrap();
+        let resumed = check.claim(r, &AgentKind::all()).unwrap();
+        assert_eq!((resumed.task.task_id.as_str(), resumed.session_id.as_str(), resumed.failed_step_pos), ("T103", "session", 0));
+        assert_eq!(resumed.completed_outputs[0].step_index, 2);
+        assert_eq!(resumed.task.email_id, "original-id");
+        assert!(check.claim(r, &AgentKind::all()).is_none());
+        config::save_state_to(&path, &state).unwrap();
+        state = config::load_state_from(&path);
+        let r = &mut state.tasks[0];
+        assert_eq!(r.status, TaskStatus::Paused);
+        assert!(quota::Check::begin(r, 500).is_none(), "已发起的外部执行不能在重启时重复提交");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn parallel_quota_retries_keep_distinct_threads_and_never_skip_mixed_failures() {
+        let mut record = quota_record();
+        let failed = |thread: &str, quota: bool| StepFailure {
+            quota_wait: quota.then(|| quota::QuotaWait::new(
+                "account".into(), Some(thread.into()), 100, Some(200), false, 0)),
+            agent: AgentKind::Gpt,
+            error: if quota { "额度耗尽".into() } else { "构建失败".into() },
+            process_events: vec![], duration_secs: None, interrupted: false, preempted: false,
+        };
+        let paused = record.paused_state.as_mut().unwrap();
+        paused.completed_outputs.clear();
+        paused.task.steps[1].agent = AgentKind::Gpt;
+        paused.task.steps[1].index = 5;
+        let steps = &paused.task.steps;
+        for reverse in [false, true] {
+            let mut jobs = vec![(0, failed("one", true)), (1, failed("two", false))];
+            if reverse { jobs.reverse(); }
+            let (first, fail) = quota_recovery::parallel_failure(jobs, steps).unwrap();
+            assert_eq!(first, 0);
+            assert!(fail.quota_wait.is_none());
+            assert!(fail.error.contains("构建失败"));
+        }
+        let jobs = vec![(1, failed("two", true)), (0, failed("one", true))];
+        let (first, fail) = quota_recovery::parallel_failure(jobs, steps).unwrap();
+        assert_eq!(first, 0);
+        paused.quota_wait = fail.quota_wait;
+        let check = quota::Check::begin(&mut record, 230).unwrap();
+        check.defer(&mut record, 230, Some(300), false).unwrap();
+        let mut record: TaskRecord = serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+        quota::on_restart(&mut record);
+        let check = quota::Check::begin(&mut record, 330).unwrap();
+        let resumed = check.claim(&mut record, &[AgentKind::Gpt]).unwrap();
+        for (step, expected) in resumed.task.steps.iter().zip(["one", "two"]) {
+            let (wait, _) = quota_recovery::retry_context(&resumed, step).unwrap();
+            assert_eq!(wait.native_session_id.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn parallel_quota_retries_keep_earliest_timer_and_progress_per_step() {
+        let mut previous = quota_record().paused_state.unwrap();
+        previous.completed_outputs.clear();
+        previous.task.steps[1].agent = AgentKind::Gpt;
+        let failed = |reset| StepFailure {
+            quota_wait: Some(quota::QuotaWait::new("a".into(), None, 100, Some(reset), false, 0)),
+            agent: AgentKind::Gpt, error: "额度耗尽".into(), process_events: vec![],
+            duration_secs: None, interrupted: false, preempted: false,
+        };
+        let (_, failure) = quota_recovery::parallel_failure(
+            vec![(0, failed(400)), (1, failed(200))], &previous.task.steps,
+        ).unwrap();
+        previous.quota_wait = failure.quota_wait;
+        let wait = previous.quota_wait.as_mut().unwrap();
+        assert_eq!((wait.reset_at, wait.next_check_at), (Some(200), 230));
+        wait.parallel.get_mut(&2).unwrap().actions = vec!["第二步已写入".into()];
+        previous.partial_progress_summary = vec!["第一步已写入".into()];
+        let mut next = previous.clone();
+        next.quota_wait.as_mut().unwrap().parallel.get_mut(&2).unwrap().actions.clear();
+        quota_recovery::retain_retry_progress(&previous, &mut next);
+        assert_eq!(next.partial_progress_summary, ["第一步已写入"]);
+        assert_eq!(next.quota_wait.as_ref().unwrap().parallel[&2].actions, ["第二步已写入"]);
+        next.failed_step_pos = 1;
+        next.partial_progress_summary.clear();
+        next.quota_wait.as_mut().unwrap().parallel.clear();
+        quota_recovery::retain_retry_progress(&previous, &mut next);
+        assert_eq!(next.partial_progress_summary, ["第二步已写入"]);
+    }
+
+    #[test]
+    fn quota_duplicate_wakeups_claim_exactly_once() {
+        let record = Arc::new(Mutex::new(quota_record()));
+        let jobs: Vec<_> = (0..8).map(|_| {
+            let record = record.clone();
+            std::thread::spawn(move || {
+                let Some(check) = quota::Check::begin(&mut record.lock().unwrap(), 230) else { return 0; };
+                let mut r = record.lock().unwrap();
+                usize::from(check.claim(&mut r, &AgentKind::all()).is_some())
+            })
+        }).collect();
+        assert_eq!(jobs.into_iter().map(|j| j.join().unwrap()).sum::<usize>(), 1);
+    }
+
+    #[test]
+    fn quota_manual_actions_win_while_query_in_flight() {
+        for cancel in [false, true] {
+            let mut r = quota_record();
+            let check = quota::Check::begin(&mut r, 230).unwrap();
+            assert!(quota::stop(&mut r, cancel));
+            assert!(check.claim(&mut r, &AgentKind::all()).is_none());
+            assert!(check.defer(&mut r, 230, None, true).is_none());
+            assert_eq!(r.paused_state.is_none(), cancel);
+            assert!(quota::Check::begin(&mut r, 10000).is_none());
+        }
+        let mut r = quota_record();
+        let check = quota::Check::begin(&mut r, 230).unwrap();
+        assert!(check.claim(&mut r, &[AgentKind::Gemini]).is_none());
+        begin_paused_takeover(&mut r, "session").unwrap();
+        assert!(check.claim(&mut r, &AgentKind::all()).is_none());
+        assert!(quota::Check::begin(&mut paused_record(), 10000).is_none());
+        let mut completed = quota_record();
+        completed.paused_state.as_mut().unwrap().completed_outputs[0].step_index = 1;
+        assert!(quota::Check::begin(&mut completed, 10000).is_none());
+    }
+
+    #[test]
+    fn unknown_quota_backoff_is_capped_and_yields_to_new_reset() {
+        let mut r = quota_record();
+        let mut now = 100;
+        r.paused_state.as_mut().unwrap().quota_wait = Some(quota::QuotaWait::new("a".into(), None, now, None, true, 0));
+        for expected in [60,120,240,480,960,1920,3600,3600] {
+            assert_eq!(quota::waiting(&r).unwrap().next_check_at - now, expected);
+            now += expected;
+            assert!(quota::Check::begin(&mut r, now - 1).is_none());
+            let check = quota::Check::begin(&mut r, now).unwrap();
+            check.defer(&mut r, now, None, true).unwrap();
+            assert!(check.claim(&mut r, &AgentKind::all()).is_none());
+        }
+        now += 3600;
+        let check = quota::Check::begin(&mut r, now).unwrap();
+        check.defer(&mut r, now, Some(now + 30), false).unwrap();
+        assert_eq!(quota::waiting(&r).unwrap().next_check_at, now + 60);
+    }
+
+    #[test]
+    fn later_gpt_execution_is_not_implicitly_a_review() {
+        let task = crate::parser::parse_dispatch_body("任务：构建\n步骤：\n1. GPT：修复，不设审查步骤\n2. GPT：打包", Some("T196"), None, "m").unwrap();
+        assert!(identify_review_step_indices(&task).is_empty());
     }
 
     #[test]
@@ -90,7 +257,7 @@ mod overhaul_tests {
         let mut caps = capabilities::default_capabilities();
         let cap = caps.iter_mut().find(|c| c.agent == AgentKind::Gpt).unwrap();
         cap.model_efforts
-            .insert("gpt-6.1-sol".into(), vec!["high".into(), "ultra".into()]);
+            .insert("gpt-6.3-astra".into(), vec!["high".into(), "ultra".into()]);
         cap.model_efforts
             .insert("model-low".into(), vec!["low".into(), "medium".into()]);
         cap.model_default_efforts
@@ -127,7 +294,7 @@ mod overhaul_tests {
         let step = &mut task.steps[0];
         step.effective_effort = Some(router::resolve_dispatch_effort(step.agent, step.model.as_deref(), step.explicit_effort.as_deref().unwrap(), &caps));
         let (logs, _) = build_dispatch_initial_logs_and_muse_text("now", "session", None, &task, None);
-        assert!(logs.iter().any(|line| line.contains("请求：ultra；实际生效：high")));
+        assert!(logs.iter().any(|line| line.contains("请求 ultra，映射为 high")));
     }
 
     #[tokio::test]
@@ -497,10 +664,12 @@ pub struct AppController {
     pub inner: Arc<Mutex<SharedInner>>,
     pub session_locks: Arc<SessionExecRegistry>,
     pub notify_poll: Arc<Notify>,
+    notify_quota: Arc<Notify>,
     pub app_handle: AppHandle,
 }
 
 struct StepFailure {
+    quota_wait: Option<quota::QuotaWait>,
     agent: AgentKind,
     error: String,
     process_events: Vec<ProcessEvent>,
@@ -674,6 +843,7 @@ impl AppController {
             })),
             session_locks: Arc::new(SessionExecRegistry::new()),
             notify_poll: Arc::new(Notify::new()),
+            notify_quota: Arc::new(Notify::new()),
             app_handle,
         }
     }
@@ -934,6 +1104,11 @@ impl AppController {
             guard.persisted.sessions.retain(|s| s.id != session_id);
             let removed = guard.persisted.sessions.len() < before;
             if removed {
+                for record in &mut guard.persisted.tasks {
+                    if record.session_id.as_deref() == Some(session_id) {
+                        quota::stop(record, true);
+                    }
+                }
                 let _ = config::save_state(&guard.persisted);
             }
             removed
@@ -1216,6 +1391,7 @@ impl AppController {
             allowed
         };
 
+        self.disable_queued_recovery(&session_id, &task_id)?;
         let model_clean = model_override
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -2028,7 +2204,7 @@ impl AppController {
                 agent: target.agent,
                 instruction,
                 model: target.model.clone(),
-                effort: EffortLevel::Medium,
+                effort: target.effective_effort.as_deref().map(EffortLevel::from_protocol).unwrap_or(EffortLevel::Medium),
                 effective_effort: target.effective_effort.clone(),
                 auto_routed: target.auto_routed,
                 explicit_model: None,
@@ -2259,6 +2435,9 @@ impl AppController {
                         rec.current_step = "用户中断".to_string();
                     });
                 }
+                Err(fail) if fail.quota_wait.is_some() => {
+                    self.pause_local_quota(&session_id, &task, step, &trigger_msg_id, fail);
+                }
                 Err(fail) => {
                     self.append_log(&task_id, format!("本地任务执行失败: {}", fail.error));
                     let _ = self.flush_task_log_file(&task_id);
@@ -2326,6 +2505,7 @@ impl AppController {
 
         let mut completed_count = 0usize;
         let mut preempted_any = false;
+        let mut quota_failure = None;
         let mut interrupted_steps: Vec<(usize, AgentKind)> = Vec::new();
         let mut errors: Vec<(AgentKind, String)> = Vec::new();
         while let Some(joined) = set.join_next().await {
@@ -2359,6 +2539,9 @@ impl AppController {
                         ),
                     );
                     interrupted_steps.push((step.index, fail.agent));
+                }
+                Ok((step, Err(fail))) if fail.quota_wait.is_some() => {
+                    quota_failure = Some((step, fail));
                 }
                 Ok((_, Err(fail))) => {
                     self.append_log(&task_id, format!("本地并发步骤执行失败: {}", fail.error));
@@ -2408,6 +2591,8 @@ impl AppController {
                 rec.status = TaskStatus::Interrupted;
                 rec.current_step = "用户中断".to_string();
             });
+        } else if let Some((step, fail)) = quota_failure {
+            self.pause_local_quota(&session_id, &task, &step, &trigger_msg_id, fail);
         } else if errors.is_empty() {
             self.update_task(&task_id, |rec| {
                 rec.status = TaskStatus::Completed;
@@ -2982,6 +3167,13 @@ impl AppController {
                         cfg.gmail_account.clone(),
                         cfg.gmail_app_password.clone(),
                         skip_ids,
+                        {
+                            let progress_controller = controller.clone();
+                            Arc::new(move |stage| {
+                                append_poller_log_lines(&[format!("[IMAP] {stage}")]);
+                                progress_controller.set_poller_status(format!("正在检查邮箱 · {stage}"), false);
+                            })
+                        },
                     )
                     .await
                     {
@@ -3188,10 +3380,13 @@ impl AppController {
     ) -> Result<(), String> {
         let existing_session = {
             let guard = self.inner.lock().unwrap();
-            guard.persisted.tasks.iter().find(|t| t.task_id == task.task_id)
+            let existing = guard.persisted.tasks.iter().find(|t| t.task_id == task.task_id)
                 .and_then(|t| t.session_id.as_ref())
                 .and_then(|sid| guard.persisted.sessions.iter().find(|s| &s.id == sid))
-                .map(|s| (s.id.clone(), s.title.clone(), s.allowed_agents.clone(), true, None))
+                .or_else(|| task.session_name.as_deref().and_then(|name|
+                    guard.persisted.sessions.iter().find(|s| s.title.trim() == name.trim())));
+            let allowed = validate_dispatch_admission(&task, existing)?;
+            existing.map(|s| (s.id.clone(), s.title.clone(), allowed, true, None))
         };
         if task.takeover.is_some() && existing_session.is_none() {
             return Err("邮件接手失败：任务不存在；未新建任务".into());
@@ -3207,6 +3402,8 @@ impl AppController {
             if !allowed_agents.contains(&agent) { return Err(format!("{} 未准入当前会话", agent.display_name())); }
             resolve_takeover_configuration(original, agent, request.model.clone(), request.effort.clone(), &guard.capabilities)?;
         }
+
+        if was_existing { self.disable_queued_recovery(&session_id, &task.task_id)?; }
 
         // Save any incoming DISPATCH MIME attachments to project dir (or session task input dir)
         if !task.raw_attachments.is_empty() {
@@ -3649,7 +3846,7 @@ impl AppController {
             agent: takeover_agent,
             instruction: takeover_instruction,
             model: chosen_model,
-            effort: orig_step.effort,
+            effort: chosen_effort.as_deref().map(EffortLevel::from_protocol).unwrap_or(orig_step.effort),
             effective_effort: chosen_effort,
             auto_routed: false,
             explicit_model: None,
@@ -3684,6 +3881,10 @@ impl AppController {
             return;
         }
 
+        if resume_task.email_id.starts_with("local:") && resume_task.reply_to.is_empty() {
+            self.resume_local_checkpoint(session_id, resume_task, paused.muse_msg_id).await;
+            return;
+        }
         self.execute_pipeline_from_step(
             session_id,
             paused.session_title,
@@ -4098,6 +4299,7 @@ impl AppController {
                 };
                 self.save_suspended_email_task(&session_id, suspended);
                 self.update_task(&task_id, |rec| {
+                    rec.paused_state = None;
                     rec.status = TaskStatus::Pending;
                     rec.current_step = format!(
                         "等待后续消息完成后从步骤 {} 自动恢复（已完成步骤保留）",
@@ -4121,6 +4323,7 @@ impl AppController {
                     muse_msg_id,
                     failed_step_pos,
                     failed_agent: fail.agent,
+                    quota_wait: fail.quota_wait,
                     failure_reason: fail.error.clone(),
                     completed_outputs,
                     notes,
@@ -4129,6 +4332,10 @@ impl AppController {
                     partial_progress_summary,
                 };
 
+                if paused_state.quota_wait.is_some() {
+                    self.persist_quota_pause(paused_state, fail.process_events, fail.duration_secs);
+                    return;
+                }
                 let failed_step_num = task
                     .steps
                     .get(failed_step_pos)
@@ -4244,6 +4451,9 @@ impl AppController {
 
             match step_res {
                 Ok((actual_agent, run_res)) => {
+                    if self.running_quota_retry(&task.task_id, step).is_some() {
+                        self.update_task(&task.task_id, |rec| rec.paused_state = None);
+                    }
                     all_notes.extend(run_res.notes);
                     all_events.extend(run_res.process_events);
                     if is_review {
@@ -4340,6 +4550,7 @@ impl AppController {
 
         let history_snapshot = self.get_session_messages_snapshot(session_id);
         let mut set = JoinSet::new();
+        let mut positions = HashMap::new();
         for pos in pending_positions {
             let step = task.steps[pos].clone();
             let sid = session_id.to_string();
@@ -4355,7 +4566,7 @@ impl AppController {
             let workdir_clone = workdir.clone();
             let controller = self.clone();
 
-            set.spawn(async move {
+            let handle = set.spawn(async move {
                 let res = controller
                     .execute_step_with_progress_and_fallback(
                         &sid,
@@ -4377,12 +4588,13 @@ impl AppController {
                     .await;
                 (pos, step, res)
             });
+            positions.insert(handle.id(), pos);
         }
 
         let mut completed_count = collected.len();
         let mut first_preempted_pos: Option<usize> = None;
         let mut first_interrupted: Option<(usize, AgentKind)> = None;
-        let mut first_failure: Option<(usize, StepFailure)> = None;
+        let mut failures = Vec::new();
 
         while let Some(joined) = set.join_next().await {
             match joined {
@@ -4421,25 +4633,18 @@ impl AppController {
                         first_interrupted = Some((step.index, fail.agent));
                     }
                 }
-                Ok((pos, _step, Err(fail))) => {
-                    if first_failure.is_none() {
-                        first_failure = Some((pos, fail));
-                    }
-                }
+                Ok((pos, _step, Err(fail))) => failures.push((pos, fail)),
                 Err(e) => {
-                    if first_failure.is_none() {
-                        first_failure = Some((
-                            start_pos,
-                            StepFailure {
-                                agent: AgentKind::Gemini,
-                                error: format!("并发任务线程异常: {e}"),
-                                process_events: Vec::new(),
-                                duration_secs: None,
-                                interrupted: false,
-                                preempted: false,
-                            },
-                        ));
-                    }
+                    let pos = positions[&e.id()];
+                    failures.push((pos, StepFailure {
+                        quota_wait: None,
+                        agent: task.steps[pos].agent,
+                        error: format!("并发任务线程异常: {e}"),
+                        process_events: Vec::new(),
+                        duration_secs: None,
+                        interrupted: false,
+                        preempted: false,
+                    }));
                 }
             }
         }
@@ -4462,7 +4667,7 @@ impl AppController {
                 notes: all_notes,
             };
         }
-        if let Some((failed_pos, fail)) = first_failure {
+        if let Some((failed_pos, fail)) = quota_recovery::parallel_failure(failures, &task.steps) {
             return PipelineOutcome::Paused {
                 failed_step_pos: failed_pos,
                 fail,
@@ -4566,7 +4771,8 @@ impl AppController {
             Ok(res) => Ok((step.agent, res)),
             Err(primary_fail) => {
                 // Manual interrupt, local preemption, or step timeout/watchdog kill must NEVER trigger agent fallback.
-                if primary_fail.interrupted
+                if primary_fail.quota_wait.is_some()
+                    || primary_fail.interrupted
                     || primary_fail.preempted
                     || agent::is_step_timeout_error(&primary_fail.error)
                 {
@@ -4601,7 +4807,7 @@ impl AppController {
                             fb_agent, fb_model.as_deref(), requested, &caps,
                         ));
                     }
-                    self.append_log(&task.task_id, format!("[Fallback] 步骤 {} 实际生效推理强度：{}", step.index, fb_eff.as_deref().unwrap_or("默认")));
+                    self.append_log(&task.task_id, format!("[Fallback] 步骤 {} 传入推理强度 {}", step.index, fb_eff.as_deref().unwrap_or("默认")));
                     let fb_step = TaskStep {
                         index: step.index,
                         agent: fb_agent,
@@ -4648,6 +4854,7 @@ impl AppController {
                             );
                             self.append_log(&task.task_id, both_err.clone());
                             Err(StepFailure {
+                                quota_wait: None,
                                 agent: fb_agent,
                                 error: both_err,
                                 process_events: fb_fail.process_events,
@@ -4850,9 +5057,16 @@ impl AppController {
             );
         }
 
-        let existing_native_ref = lease_info
-            .as_ref()
-            .and_then(|(_, existing)| existing.as_ref());
+        let (quota_retry, previous_actions) = self.running_quota_retry(&task.task_id, step)
+            .map_or((None, Vec::new()), |(wait, actions)| (Some(wait), actions));
+        let saved_native = quota_retry.as_ref().and_then(|w| w.native_session_id.clone())
+            .map(|session_id| AgentNativeSession { session_id, last_synced_message_id: None });
+        let existing_native_ref = if quota_retry.is_some() {
+            // Another turn may have changed the session's current native thread while waiting.
+            saved_native.as_ref()
+        } else {
+            lease_info.as_ref().and_then(|(_, existing)| existing.as_ref())
+        };
         let (resume_session_id, raw_delta_history_block, delta_missing) =
             resolve_resume_context_with_budget(
                 existing_native_ref,
@@ -4887,10 +5101,16 @@ impl AppController {
                 format!("{verdict_handoff_block}\n\n{hist}")
             }
         };
-        let full_history_block = prepend_verdict(full_ctx.history_block);
-        let delta_history_block = prepend_verdict(raw_delta_history_block);
+        let mut full_history_block = prepend_verdict(full_ctx.history_block);
+        let mut delta_history_block = prepend_verdict(raw_delta_history_block);
+        if quota_retry.is_some() {
+            let mut checkpoint = "\n\n本步骤因额度限制中断，请核对已完成的工作，接续原步骤，避免重复操作。".to_owned();
+            for action in previous_actions { checkpoint.push_str(&format!("\n- {action}")); }
+            full_history_block.push_str(&checkpoint);
+            delta_history_block.push_str(&checkpoint);
+        }
 
-        if force_fresh_session {
+        if force_fresh_session && quota_retry.is_none() {
             self.append_log(
                 &task.task_id,
                 format!(
@@ -5093,6 +5313,8 @@ impl AppController {
         });
 
         let hooks = StepHooks {
+            quota_wait: Default::default(),
+            quota_retry,
             on_event: Some(on_event),
             on_approval: Some(on_approval),
             on_native_session_id: Some(on_native_session_id),
@@ -5275,7 +5497,9 @@ impl AppController {
                 let interrupted = agent::is_user_interrupted_error(&err);
                 let preempted = agent::is_preempted_by_message_error(&err);
                 drop(lease_info);
+                let quota_wait = hooks.quota_wait.lock().unwrap().take();
                 Err(StepFailure {
+                    quota_wait,
                     agent: step.agent,
                     error: err,
                     process_events: live_events_fallback,
@@ -5462,7 +5686,7 @@ pub fn build_dispatch_initial_logs_and_muse_text(
     }
     for step in &task.steps {
         if let Some(requested) = &step.explicit_effort {
-            initial_logs.push(format!("[{now}] [推理强度] 步骤 {}（{}，模型：{}）请求：{}；实际生效：{}", step.index, step.agent.display_name(), step.model.as_deref().unwrap_or("默认"), requested, step.effective_effort.as_deref().unwrap_or(requested)));
+            initial_logs.push(format!("[{now}] [推理强度] 步骤 {}（{}，模型 {}）请求 {}，映射为 {}", step.index, step.agent.display_name(), step.model.as_deref().unwrap_or("默认"), requested, step.effective_effort.as_deref().unwrap_or(requested)));
         }
     }
     if let Some(att_note) = format_dispatch_attachments_done_note(task) {
@@ -6271,6 +6495,19 @@ pub fn validate_attachment_path(raw_path: &str) -> Result<PathBuf, String> {
     Ok(canonical_target)
 }
 
+// Validate before session creation, attachment writes or queue changes.
+fn validate_dispatch_admission(task: &DispatchTask, session: Option<&Session>) -> Result<Vec<AgentKind>, String> {
+    let allowed = normalize_allowed_agents(session.map(|s| s.allowed_agents.clone())
+        .or_else(|| task.allowed_agents.clone()));
+    for step in &task.steps {
+        if !step.auto_routed && !allowed.contains(&step.agent) {
+            return Err(format!("步骤 {} 的 {} 未准入本会话（准入：{}）",
+                step.index, step.agent.display_name(), format_allowed_agents_zh(&allowed)));
+        }
+    }
+    Ok(allowed)
+}
+
 fn normalize_allowed_agents(raw: Option<Vec<AgentKind>>) -> Vec<AgentKind> {
     let Some(list) = raw else {
         return AgentKind::all();
@@ -6358,6 +6595,11 @@ pub fn is_review_step(step: &TaskStep) -> bool {
     // Strip conditional/gating/post-review reference phrases so mentioning a prior review does not turn
     // an execution/cleanup/upload step into a review step.
     const NON_REVIEW_REF_PHRASES: &[&str] = &[
+        "不设审查",
+        "无需审查",
+        "不做审查",
+        "跳过审查",
+        "不需要审查",
         "若审查通过",
         "如果审查通过",
         "当审查通过",
@@ -6414,23 +6656,7 @@ pub fn is_review_step(step: &TaskStep) -> bool {
 /// Identify all 1-based `step.index` values in a DISPATCH task that are dedicated review steps.
 /// Execution steps (even if taken over by GPT) are NEVER treated as review steps.
 pub fn identify_review_step_indices(task: &DispatchTask) -> Vec<usize> {
-    let mut indices: Vec<usize> = task
-        .steps
-        .iter()
-        .filter(|s| is_review_step(s))
-        .map(|s| s.index)
-        .collect();
-
-    // Fallback for multi-step DISPATCH tasks where a later step is explicitly assigned to GPT
-    // without using standard review keywords.
-    if indices.is_empty() && task.steps.len() >= 2 {
-        for (pos, step) in task.steps.iter().enumerate() {
-            if pos > 0 && step.agent == AgentKind::Gpt {
-                indices.push(step.index);
-            }
-        }
-    }
-    indices
+    task.steps.iter().filter(|s| is_review_step(s)).map(|s| s.index).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6579,6 +6805,54 @@ fn evaluate_standalone_verdict_line(cleaned_line: &str) -> Option<&'static str> 
 /// Returns verdict = "未明确" whenever no explicit conclusion line is found.
 pub fn extract_review_verdict_details(output: &str) -> ReviewVerdictDetails {
     let normalized = output.replace("\r\n", "\n");
+    #[derive(serde::Deserialize)]
+    struct Verdict {
+        verdict: String,
+        reason: Option<String>,
+    }
+    // Parse complete JSON objects only. A quoted example or a nested key cannot approve a task.
+    let mut result: Option<ReviewVerdictDetails> = None;
+    let mut block = String::new();
+    for line in normalized.lines().map(str::trim) {
+        if block.is_empty() && !line.starts_with('{') && line != "[" { continue; }
+        if block.len() > 32768 { block.clear(); continue; }
+        block.push_str(line);
+        block.push('\n');
+        if !line.ends_with(['}', ']']) { continue; }
+        let value = match serde_json::from_str::<serde_json::Value>(&block) {
+            Ok(v) => v,
+            Err(e) if e.is_eof() => continue,
+            Err(_) => { block.clear(); continue; }
+        };
+        let raw = std::mem::take(&mut block);
+        if value.get("verdict").is_none() { continue; }
+        // The typed decoder rejects duplicate keys instead of accepting the last verdict.
+        let Ok(fields) = serde_json::from_str::<Verdict>(&raw) else {
+            return ReviewVerdictDetails {
+                verdict: "未明确",
+                raw_conclusion_line: value.to_string(),
+                reason: "结构化审查字段重复或类型错误".into(),
+            };
+        };
+        let verdict = match fields.verdict.trim().to_ascii_lowercase().as_str() {
+            "通过" | "pass" => "通过",
+            "不通过" | "fail" => "不通过",
+            _ => "未明确",
+        };
+        let mut details = ReviewVerdictDetails {
+            verdict,
+            raw_conclusion_line: value.to_string(),
+            reason: fields.reason.as_deref().map(str::trim)
+                .filter(|s| !s.is_empty()).unwrap_or("未提供结构化理由").to_owned(),
+        };
+        if result.as_ref().is_some_and(|prior| prior.verdict != verdict) {
+            details.verdict = "未明确";
+            details.reason = "多个结构化审查结论冲突".into();
+            return details;
+        }
+        result = Some(details);
+    }
+    if let Some(details) = result { return details; }
     const CONCLUSION_LABELS: &[&str] = &[
         "独立审查结论",
         "审查结论",
@@ -6869,7 +7143,7 @@ fn resolve_shorthand_model(
 
     // Ensure common built-in names are also searchable even before live capability probe finishes
     let defaults: &[&str] = match target_agent {
-        AgentKind::Gpt => &["gpt-6.1-sol", "gpt-6.2-sol"],
+        AgentKind::Gpt => &[crate::models::DEFAULT_GPT_MODEL],
         AgentKind::Gemini => &["gemini-4-neon", "gemini-3.8-flash"],
         AgentKind::DeepSeek => &["deepseek-v4-pro", "deepseek-flash"],
     };
@@ -6883,7 +7157,7 @@ fn resolve_shorthand_model(
     if let Some(exact) = candidates.iter().find(|m| m.eq_ignore_ascii_case(token)) {
         return exact.clone();
     }
-    // 2. Normalized suffix or substring match (e.g. "6.1sol" -> "gpt-6.1-sol")
+    // 2. Normalized suffix or substring match (e.g. "6.3astra" -> "gpt-6.3-astra")
     if let Some(matched) = candidates
         .iter()
         .find(|m| normalize_model_match_key(m).ends_with(&needle))
@@ -6900,7 +7174,7 @@ fn resolve_shorthand_model(
 }
 
 /// Parse optional model and reasoning effort overrides from a natural-language local takeover message,
-/// e.g. "模型采用6.1sol，推理强度为极高".
+/// e.g. "模型采用6.3astra，推理强度为极高".
 pub fn parse_takeover_model_and_effort(
     content: &str,
     target_agent: AgentKind,
@@ -7976,7 +8250,7 @@ mod tests {
             index: 1,
             agent: AgentKind::Gpt,
             instruction: "刚才 Gemini 写的函数叫什么名字，有什么明显 bug？顺便说出上面提到的暗号。一句话简答。".to_string(),
-            model: Some("gpt-6.1-sol".to_string()),
+            model: Some("gpt-6.3-astra".to_string()),
             effort: EffortLevel::Low,
             effective_effort: Some("low".to_string()),
             auto_routed: false,
@@ -8658,7 +8932,7 @@ mod tests {
 执行方式：串行
 步骤：
 步骤 1：agent Gemini；做什么：盘点项目现有代码并继续开发联机组件，推进到下一个可验证的状态；模型：gemini-4-neon；推理强度：高
-步骤 2：agent GPT；做什么：审查步骤 1 的改动，给出审查结论（通过/不通过 + 理由）；模型：gpt-6.2-sol；推理强度：中
+步骤 2：agent GPT；做什么：审查步骤 1 的改动，给出审查结论（通过/不通过 + 理由）；模型：gpt-6.3-astra；推理强度：中
 要求：只做任务要求的事，不额外加功能；改动要能编译/运行，不要留半截代码。
 返回：现状小结 + 本轮改了什么 + 联机链路现在通到哪一步 + 还差什么。
 返回文件：审查所需
@@ -8705,6 +8979,27 @@ mod tests {
     }
 
     #[test]
+    fn structured_verdict_and_session_admission_are_authoritative() {
+        let json = "结论：通过\n{\n\"verdict\":\"FAIL\",\n\"reason\":\"漏测\"\n}";
+        let result = extract_review_verdict_details(json);
+        assert_eq!((result.verdict, result.reason.as_str()), ("不通过", "漏测"));
+        assert_eq!(extract_review_conclusion("{\"verdict\":\"pass\"}"), "通过");
+        assert_eq!(extract_review_conclusion(&format!("{json}\n{{\"verdict\":\"pass\"}}")), "未明确");
+        assert_eq!(extract_review_conclusion("{\"verdict\":true}\n结论：通过"), "未明确");
+        assert_eq!(extract_review_conclusion(r#"{"verdict":"不通过","verdict":"通过"}"#), "未明确");
+        assert_eq!(extract_review_conclusion("[\n{\"verdict\":\"通过\"}\n]"), "未明确");
+        let mut task = crate::parser::parse_dispatch_body("任务：检查\n准入：Gemini\n步骤：1. GPT：检查", Some("T196"), None, "m").unwrap();
+        assert!(validate_dispatch_admission(&task, None).is_err());
+        let mut sessions = Vec::new();
+        task.allowed_agents = Some(vec![AgentKind::Gpt]);
+        resolve_or_create_session_in_list(&mut sessions, &task);
+        task.allowed_agents = Some(vec![AgentKind::Gemini]);
+        assert_eq!(validate_dispatch_admission(&task, sessions.first()).unwrap(), [AgentKind::Gpt]);
+        task.steps[0].agent = AgentKind::Gemini;
+        assert!(validate_dispatch_admission(&task, sessions.first()).is_err());
+    }
+
+    #[test]
     fn review_conclusion_extraction_matches_t014_t015_t016_and_pass_cases() {
         // Real T014/T015/T016 failure mode: GPT text says "不通过（B，需定向修订）"
         assert_eq!(
@@ -8740,7 +9035,7 @@ mod tests {
         let exec_only_claiming_pass = vec![CompletedStepOutput {
             step_index: 1,
             agent: AgentKind::Gpt,
-            output: "已接上 T017，并交给独立 gpt-6.1-sol / xhigh 审查，结论为 A，通过".into(),
+            output: "已接上 T017，并交给独立 gpt-6.3-astra / xhigh 审查，结论为 A，通过".into(),
             is_review_step: false,
         }];
         let (concl_no_rev, has_rev) = resolve_done_review_conclusion(&exec_only_claiming_pass);
@@ -9174,7 +9469,7 @@ mod tests {
 执行方式：串行
 步骤：
 步骤 1：agent Gemini；做什么：完成主从房间状态同步；模型：gemini-4-neon；推理强度：高
-步骤 2：agent GPT；做什么：审查步骤 1 的改动并给出审查结论；模型：gpt-6.2-sol；推理强度：中
+步骤 2：agent GPT；做什么：审查步骤 1 的改动并给出审查结论；模型：gpt-6.3-astra；推理强度：中
 要求：不破坏现有功能
 返回：改动摘要
 "#;
@@ -9197,6 +9492,7 @@ mod tests {
             muse_msg_id: "m-muse-1".into(),
             failed_step_pos: 0,
             failed_agent: AgentKind::Gemini,
+            quota_wait: None,
             failure_reason: "quota exceeded (429)".into(),
             completed_outputs: Vec::new(),
             notes: Vec::new(),
@@ -9210,21 +9506,21 @@ mod tests {
         assert!(notice.contains("quota exceeded (429)"));
         assert!(notice.contains("Gemini"));
         assert!(notice.contains("gemini-4-neon"));
-        assert!(notice.contains("gpt-6.2-sol"));
+        assert!(notice.contains("gpt-6.3-astra"));
         assert!(notice.contains("独立审查"));
         assert!(notice.contains("Edited file src/net.lua"));
 
         let caps = capabilities::default_capabilities();
         let allowed = vec![AgentKind::Gemini, AgentKind::Gpt];
 
-        // 1. Exact T017 real user message: picks GPT (excluding failed Gemini) + model gpt-6.1-sol + effort xhigh
-        let t017_msg = "Gemini没额度了，gpt有上下文嘛，能看到Gemini执行到哪一步可以接上的话就继续执行，模型采用6.1sol，推理强度为极高，执行完继续交给指定的gpt模型去审查。";
+        // 1. T017-style takeover: picks GPT (excluding failed Gemini) + model gpt-6.3-astra + effort xhigh
+        let t017_msg = "Gemini没额度了，gpt有上下文嘛，能看到Gemini执行到哪一步可以接上的话就继续执行，模型采用6.3astra，推理强度为极高，执行完继续交给指定的gpt模型去审查。";
         let det = detect_local_takeover_intent(t017_msg, Some("Auto"), &allowed, &paused, &caps);
         assert_eq!(
             det,
             TakeoverDetection::Matched(TakeoverIntent {
                 agent: AgentKind::Gpt,
-                model_override: Some("gpt-6.1-sol".into()),
+                model_override: Some("gpt-6.3-astra".into()),
                 effort_override: Some("xhigh".into()),
             })
         );
@@ -9367,7 +9663,7 @@ mod tests {
 执行方式：串行
 步骤：
 步骤 1：agent Gemini；做什么：实现客户端断线重连逻辑；模型：gemini-4-neon；推理强度：高
-步骤 2：agent GPT；做什么：审查步骤 1 的改动并给出审查结论；模型：gpt-6.2-sol；推理强度：中
+步骤 2：agent GPT；做什么：审查步骤 1 的改动并给出审查结论；模型：gpt-6.3-astra；推理强度：中
 要求：不破坏现有功能
 返回：改动摘要
 "#;
@@ -9479,6 +9775,7 @@ mod tests {
             muse_msg_id: suspended.muse_msg_id,
             failed_step_pos: suspended.resume_step_pos,
             failed_agent: AgentKind::Gemini,
+            quota_wait: None,
             failure_reason: "quota exceeded during auto-resume".into(),
             completed_outputs: suspended.completed_outputs,
             notes: suspended.notes,
@@ -9489,7 +9786,7 @@ mod tests {
         let notice = format_paused_task_notice(&paused_fallback);
         assert!(notice.contains("任务 T018 已暂停"));
         assert!(notice.contains("quota exceeded during auto-resume"));
-        assert!(notice.contains("gpt-6.2-sol"));
+        assert!(notice.contains("gpt-6.3-astra"));
         assert_eq!(SESSION_BUSY_PREEMPT_HINT, "发送将打断当前步骤并立即执行");
     }
 

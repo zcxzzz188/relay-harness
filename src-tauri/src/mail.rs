@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lettre::message::{
@@ -68,40 +70,115 @@ pub struct PollOutcome {
 }
 
 /// Poll Gmail inbox via IMAPS (imap.gmail.com:993) for unprocessed `[HARNESS] <id> DISPATCH` emails.
+pub type PollProgress = Arc<dyn Fn(&str) + Send + Sync>;
+const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const IMAP_POLL_TIMEOUT: Duration = Duration::from_secs(90);
+
+struct PollControl {
+    state: Mutex<(bool, &'static str, Option<TcpStream>)>,
+    progress: PollProgress,
+}
+
+impl PollControl {
+    fn stage(&self, stage: &'static str) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.0 { return Err("IMAP 检查已取消".into()); }
+        if state.1 != stage {
+            state.1 = stage;
+            (self.progress)(stage);
+        }
+        Ok(())
+    }
+    fn register(&self, socket: &TcpStream) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.0 { return Err("IMAP 检查已取消".into()); }
+        state.2 = Some(socket.try_clone().map_err(|e| format!("保存 IMAP 连接失败: {e}"))?);
+        Ok(())
+    }
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        if let Some(socket) = state.2.take() { let _ = socket.shutdown(Shutdown::Both); }
+    }
+}
+
+// Dropping an async timeout cannot cancel spawn_blocking; close its socket as well.
+struct PollGuard(Arc<PollControl>);
+impl Drop for PollGuard { fn drop(&mut self) { self.0.cancel(); } }
+
 pub async fn poll_dispatch_emails(
     gmail_account: String,
     gmail_app_password: String,
     processed_ids: HashSet<String>,
+    progress: PollProgress,
 ) -> Result<PollOutcome, String> {
-    tokio::task::spawn_blocking(move || {
-        poll_dispatch_emails_sync(&gmail_account, &gmail_app_password, &processed_ids)
-    })
-    .await
-    .map_err(|e| format!("IMAP 后台线程异常: {e}"))?
+    let control = Arc::new(PollControl { state: Mutex::new((false, "尚未开始", None)), progress });
+    let guard = PollGuard(control.clone());
+    let result = tokio::time::timeout(IMAP_POLL_TIMEOUT, async {
+        control.stage("DNS 解析")?;
+        let addresses: Vec<_> = tokio::time::timeout(IMAP_IO_TIMEOUT, tokio::net::lookup_host((GMAIL_IMAP_HOST, GMAIL_IMAP_PORT)))
+            .await.map_err(|_| "IMAP DNS 解析超时（10 秒）".to_string())?
+            .map_err(|e| format!("IMAP DNS 解析失败: {e}"))?.collect();
+        tokio::task::spawn_blocking(move || {
+            poll_dispatch_emails_sync(&gmail_account, &gmail_app_password, &processed_ids, &addresses, &control)
+        }).await.map_err(|e| format!("IMAP 后台线程异常: {e}"))?
+    }).await;
+    match result {
+        Ok(result) => result,
+        Err(_) => {
+            let stage = guard.0.state.lock().unwrap().1;
+            guard.0.cancel();
+            Err(format!("IMAP 检查超时（{} 秒，阶段：{stage}），已关闭连接，下轮自动重试", IMAP_POLL_TIMEOUT.as_secs()))
+        }
+    }
+}
+
+fn connect_imap(addresses: &[SocketAddr], control: &PollControl, timeout: Duration) -> Result<imap::Client<native_tls::TlsStream<TcpStream>>, String> {
+    control.stage("TCP 连接")?;
+    let mut connected = None;
+    let mut error = "DNS 未返回地址".to_string();
+    for address in addresses {
+        control.stage("TCP 连接")?;
+        match TcpStream::connect_timeout(address, timeout) {
+            Ok(socket) => { connected = Some(socket); break; }
+            Err(e) => error = e.to_string(),
+        }
+    }
+    let socket = connected.ok_or_else(|| format!("IMAP TCP 连接失败: {error}"))?;
+    socket.set_read_timeout(Some(timeout)).map_err(|e| format!("设置 IMAP 读取超时失败: {e}"))?;
+    socket.set_write_timeout(Some(timeout)).map_err(|e| format!("设置 IMAP 写入超时失败: {e}"))?;
+    control.register(&socket)?;
+    control.stage("TLS 握手")?;
+    let tls = native_tls::TlsConnector::builder().build().map_err(|e| format!("初始化 TLS 失败: {e}"))?;
+    let stream = tls.connect(GMAIL_IMAP_HOST, socket).map_err(|e| format!("IMAP TLS 握手失败或超时: {e}"))?;
+    let mut client = imap::Client::new(stream);
+    control.stage("服务器欢迎消息")?;
+    client.read_greeting().map_err(|e| format!("读取 IMAP 欢迎消息失败或超时: {e}"))?;
+    Ok(client)
 }
 
 fn poll_dispatch_emails_sync(
     gmail_account: &str,
     gmail_app_password: &str,
     processed_ids: &HashSet<String>,
+    addresses: &[SocketAddr],
+    control: &PollControl,
 ) -> Result<PollOutcome, String> {
-    let tls = native_tls::TlsConnector::builder()
-        .build()
-        .map_err(|e| format!("初始化 TLS 失败: {e}"))?;
+    let client = connect_imap(addresses, control, IMAP_IO_TIMEOUT)?;
 
-    let client = imap::connect((GMAIL_IMAP_HOST, GMAIL_IMAP_PORT), GMAIL_IMAP_HOST, &tls)
-        .map_err(|e| format!("连接 Gmail IMAP ({GMAIL_IMAP_HOST}:{GMAIL_IMAP_PORT}) 失败: {e}"))?;
-
+    control.stage("登录")?;
     let mut session = client
         .login(gmail_account.trim(), gmail_app_password.trim())
-        .map_err(|(e, _)| format!("登录 Gmail IMAP 失败（请检查账号与应用专用密码）: {e}"))?;
+        .map_err(|(e, _)| format!("登录 Gmail IMAP 失败或超时: {e}"))?;
 
+    control.stage("打开 INBOX")?;
     let mailbox = session
         .select("INBOX")
         .map_err(|e| format!("选择 INBOX 失败: {e}"))?;
     let uid_validity = mailbox.uid_validity.unwrap_or(0);
 
     // Search only messages whose subject contains [HARNESS] to keep polling lightweight
+    control.stage("搜索派发邮件")?;
     let uids = session
         .uid_search("SUBJECT \"[HARNESS]\"")
         .map_err(|e| format!("IMAP 搜索 [HARNESS] 邮件失败: {e}"))?;
@@ -122,6 +199,7 @@ fn poll_dispatch_emails_sync(
             continue;
         }
 
+        control.stage("拉取邮件")?;
         let fetches = match session.uid_fetch(uid.to_string(), "BODY.PEEK[]") {
             Ok(f) => f,
             Err(e) => {
@@ -186,6 +264,7 @@ fn poll_dispatch_emails_sync(
         }
     }
 
+    control.stage("结束本轮检查")?;
     let _ = session.logout();
     Ok(outcome)
 }
@@ -804,6 +883,46 @@ fn parse_target_mailbox(raw: &str) -> Option<Mailbox> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imap_stalled_tls_has_timeout_and_cancel_closes_socket() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut bytes = [0; 4096];
+            // Drain the ClientHello but never reply, until cancellation closes the connection.
+            loop { match stream.read(&mut bytes) { Ok(0) | Err(_) => break, Ok(_) => {} } }
+        });
+        let control = Arc::new(PollControl { state: Mutex::new((false, "", None)), progress: Arc::new(|_| {}) });
+        let start = std::time::Instant::now();
+        let error = connect_imap(&[address], &control, Duration::from_millis(100)).err().expect("silent TLS peer must fail");
+        assert!(error.contains("TLS 握手"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        control.cancel();
+        assert!(control.stage("登录").is_err());
+        assert!(control.state.lock().unwrap().2.is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_poll_guard_unblocks_an_active_socket_read() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let control = Arc::new(PollControl { state: Mutex::new((false, "拉取邮件", None)), progress: Arc::new(|_| {}) });
+        control.register(&client).unwrap();
+        let worker = std::thread::spawn(move || client.read(&mut [0; 1]));
+        let start = std::time::Instant::now();
+        drop(PollGuard(control.clone()));
+        assert!(worker.join().unwrap().map_or(true, |n| n == 0));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(control.stage("拉取邮件").is_err());
+    }
 
     #[test]
     fn html_stripping_preserves_lines() {

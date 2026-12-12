@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
+pub const DEFAULT_GPT_MODEL: &str = "gpt-6.3-astra";
+pub const PROTOCOL_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 pub const GMAIL_IMAP_HOST: &str = "imap.gmail.com";
 pub const GMAIL_IMAP_PORT: u16 = 993;
 pub const GMAIL_SMTP_HOST: &str = "smtp.gmail.com";
@@ -62,23 +64,31 @@ impl AgentKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EffortLevel {
+    Ultra,
+    Max,
+    XHigh,
     High,
     Medium,
     Low,
 }
 
 impl EffortLevel {
-    /// Legacy three-level summary; execution uses the preserved protocol string.
     pub fn from_protocol(raw: &str) -> Self {
         match raw {
             "low" => Self::Low,
-            "high" | "xhigh" | "max" | "ultra" => Self::High,
+            "high" => Self::High,
+            "xhigh" => Self::XHigh,
+            "max" => Self::Max,
+            "ultra" => Self::Ultra,
             _ => Self::Medium,
         }
     }
 
     pub fn as_cli_str(&self) -> &'static str {
         match self {
+            EffortLevel::XHigh => "xhigh",
+            EffortLevel::Max => "max",
+            EffortLevel::Ultra => "ultra",
             EffortLevel::High => "high",
             EffortLevel::Medium => "medium",
             EffortLevel::Low => "low",
@@ -87,6 +97,9 @@ impl EffortLevel {
 
     pub fn as_zh(&self) -> &'static str {
         match self {
+            EffortLevel::XHigh => "xhigh",
+            EffortLevel::Max => "max",
+            EffortLevel::Ultra => "ultra",
             EffortLevel::High => "高",
             EffortLevel::Medium => "中",
             EffortLevel::Low => "低",
@@ -113,7 +126,7 @@ pub struct TaskStep {
     /// Preserves explicit model string from DISPATCH (if any) so session-aware re-routing can honor it.
     #[serde(default)]
     pub explicit_model: Option<String>,
-    /// Preserves the exact named effort from DISPATCH, independent of the legacy summary.
+    /// Preserves the exact named effort from DISPATCH, independent of capability mapping.
     #[serde(default)]
     pub explicit_effort: Option<String>,
 }
@@ -267,6 +280,8 @@ pub struct PausedTaskState {
     /// 0-based index into `task.steps` of the step that failed and awaits takeover.
     pub failed_step_pos: usize,
     pub failed_agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_wait: Option<crate::quota::QuotaWait>,
     pub failure_reason: String,
     #[serde(default)]
     pub completed_outputs: Vec<CompletedStepOutput>,

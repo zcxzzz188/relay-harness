@@ -102,13 +102,7 @@ pub fn lookup_model_context_window(
     {
         return Some(1_000_000);
     }
-    if lower.starts_with("gpt-6.2-sol")
-        || lower.starts_with("gpt-6.1-terra")
-        || lower.starts_with("gpt-6.1-sol")
-    {
-        return Some(500_000);
-    }
-    if lower.starts_with("gpt-6.2-astra")
+    if lower == crate::models::DEFAULT_GPT_MODEL
         || lower.starts_with("gpt-6-astra")
         || lower.starts_with("gpt-6-sol")
         || lower.starts_with("gpt-6-luna")
@@ -2035,10 +2029,10 @@ mod tests {
         assert_eq!(gemini_b.max_tokens, 500_000);
         assert_eq!(gemini_b.max_bytes, MAX_CONTEXT_HARD_CAP_BYTES);
 
-        let gpt_b = ContextBudget::resolve(&default_cfg, Some("gpt-6.1-sol"), None);
+        let gpt_b = ContextBudget::resolve(&default_cfg, Some("gpt-6.3-astra"), None);
         assert!(gpt_b.used_model_quota);
-        assert_eq!(gpt_b.model_context_window, Some(500_000));
-        assert_eq!(gpt_b.max_tokens, 250_000);
+        assert_eq!(gpt_b.model_context_window, Some(272_000));
+        assert_eq!(gpt_b.max_tokens, 136_000);
 
         let ds_b = ContextBudget::resolve(&default_cfg, Some("deepseek-flash"), None);
         assert!(ds_b.used_model_quota);

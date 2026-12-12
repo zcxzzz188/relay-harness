@@ -14,7 +14,7 @@ export type TaskStatus =
   | "SendFailed"
   | "Completed";
 
-export type EffortLevel = "High" | "Medium" | "Low";
+export type EffortLevel = "Ultra" | "Max" | "XHigh" | "High" | "Medium" | "Low";
 
 export interface TaskStep {
   index: number;
@@ -45,7 +45,16 @@ export interface CompletedStepOutput {
   is_review_step?: boolean;
 }
 
+export interface QuotaWait {
+  account: string;
+  reset_at?: number | null;
+  next_check_at: number;
+  checks: number;
+  checking: boolean;
+}
+
 export interface PausedTaskState {
+  quota_wait?: QuotaWait | null;
   task: DispatchTask;
   session_id: string;
   session_title: string;

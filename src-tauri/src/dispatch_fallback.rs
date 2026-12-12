@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::models::{
-    AgentKind, DispatchTask, EffortLevel, ExecutionMode, ReturnFilesSpec, SemanticRouterConfig,
+    DispatchTask, EffortLevel, ExecutionMode, ReturnFilesSpec, SemanticRouterConfig,
     TaskStep,
 };
 use crate::parser::{self, ParsedStepAgent};
@@ -14,6 +14,7 @@ use crate::watchdog;
 
 pub const DISPATCH_FALLBACK_TIMEOUT_SECS: u64 = 15;
 pub const DISPATCH_FALLBACK_MAX_TOKENS: u32 = 8192;
+const DISPATCH_FALLBACK_MAX_CHARS: usize = 12_000;
 pub const FALLBACK_SESSION_NOTICE: &str = "（规则解析失败，已由模型兜底解析）";
 
 #[derive(Debug, Clone)]
@@ -96,11 +97,10 @@ pub fn build_fallback_prompts(body: &str, subject_task_id: &str) -> (String, Str
 4. task_id 必须与邮件标题中的任务编号一致（如正文未写任务编号，则使用标题中的任务编号；不要编造其他编号）。
 5. 如果原文没有明确可执行步骤，steps 返回空数组 []，不要凭空编造步骤。"#;
 
-    let trimmed_body: String = body.trim().chars().take(12_000).collect();
     let user_prompt = format!(
         "邮件标题中的任务编号：{}\n\n邮件正文原文：\n{}\n\n请仅输出严格 JSON 对象：",
         subject_task_id.trim(),
-        trimmed_body
+        body.trim()
     );
 
     (system_prompt.to_string(), user_prompt)
@@ -187,22 +187,31 @@ pub fn parse_and_validate_fallback_json(
 
     let session_name = opt_string_field(obj, "session");
     let project_name = opt_string_field(obj, "project");
+    let invalid = |msg: &str| (format!("模型解析结果验证不通过：{msg}"), Some(json_summary.clone()));
+    let valid_text = |v: &Value| v.as_str().is_some_and(|s| {
+        !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("null")
+    });
+    for field in ["admission", "return_files", "execution_mode"] {
+        match obj.get(field) {
+            None | Some(Value::Null) => {}
+            Some(text) if valid_text(text) => {}
+            Some(Value::Array(items)) if field != "execution_mode" && !items.is_empty()
+                && items.iter().all(valid_text) => {}
+            _ => return Err(invalid(field)),
+        }
+    }
     let admission_raw = opt_string_or_list_field(obj, "admission", "、");
-    let allowed_agents: Option<Vec<AgentKind>> = admission_raw
-        .as_deref()
-        .and_then(parser::parse_allowed_agents);
-
+    let allowed_agents = admission_raw.as_deref().map(|raw| parser::parse_allowed_agents(raw)
+        .ok_or_else(|| invalid("准入列表包含未知 Agent"))).transpose()?;
     let mode = opt_string_field(obj, "execution_mode")
-        .map(|s| parser::parse_execution_mode(&s))
-        .unwrap_or(ExecutionMode::Serial);
-
+        .map(|s| parser::parse_execution_mode(&s)).transpose()
+        .map_err(|e| invalid(&e))?.unwrap_or(ExecutionMode::Serial);
     let requirements = opt_string_field(obj, "requirements").unwrap_or_default();
     let expected_return = opt_string_field(obj, "return").unwrap_or_default();
     let checkpoints = opt_string_or_list_field(obj, "checkpoints", " / ").unwrap_or_default();
-    let return_files: Option<ReturnFilesSpec> =
-        opt_string_or_list_field(obj, "return_files", "\n")
-            .as_deref()
-            .and_then(parser::parse_return_files_spec);
+    let return_files: Option<ReturnFilesSpec> = parser::checked_return_files(
+        &opt_string_or_list_field(obj, "return_files", "\n").unwrap_or_default()
+    ).map_err(|e| invalid(&e))?;
 
     let is_single_step = steps_arr.len() == 1;
     let desc_ctx = if is_single_step {
@@ -228,17 +237,23 @@ pub fn parse_and_validate_fallback_json(
             ));
         }
 
-        // Hard rule 4: agent that is null/empty/unrecognized falls back to Auto (rule routing), NOT validation failure.
-        let explicit_agent = opt_string_field(step_obj, "agent").and_then(|raw_agent| {
-            match parser::parse_agent_spec(&raw_agent) {
-                Some(ParsedStepAgent::Explicit(kind)) => Some(kind),
-                Some(ParsedStepAgent::Auto) | None => None,
+        for field in ["agent", "model", "effort"] {
+            if step_obj.get(field).is_some_and(|v| !v.is_null() && !valid_text(v)) {
+                return Err(invalid(field));
             }
-        });
-
+        }
+        let explicit_agent = match opt_string_field(step_obj, "agent") {
+            None => None,
+            Some(name) => match parser::parse_agent_spec(&name) {
+                Some(ParsedStepAgent::Explicit(kind)) => Some(kind),
+                Some(ParsedStepAgent::Auto) => None,
+                None => return Err(invalid("步骤包含未知 Agent")),
+            }
+        };
         let explicit_model = opt_string_field(step_obj, "model");
         let explicit_effort = opt_string_field(step_obj, "effort")
-            .and_then(|raw_eff| parse_optional_effort(&raw_eff));
+            .map(|raw| parser::parse_effort(&raw).ok_or_else(|| invalid("步骤推理强度无效")))
+            .transpose()?;
 
         let decision = router::route_dispatch_with_allowed(
             explicit_agent,
@@ -330,17 +345,25 @@ where
 {
     // Control messages must never be reinterpreted by the LLM as ordinary work.
     let has_control_fields = body.lines().any(|line| {
-        ["操作", "接手步骤", "接手Agent", "发送方式"].iter().any(|key| {
+        ["操作", "接手步骤", "接手Agent", "发送方式", "模型", "推理强度"].iter().any(|key| {
             line.trim().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with([':', '：']))
         })
     });
-    if !fallback_enabled || has_control_fields || rule_error == "主题与正文任务编号不一致" {
+    if !fallback_enabled || has_control_fields || rule_error.starts_with("DISPATCH 校验失败") || rule_error == "主题与正文任务编号不一致" {
         return Err(TwoTierParseFailure {
             error: rule_error.to_string(),
             fallback_audit: None,
         });
     }
 
+    if body.trim().chars().count() > DISPATCH_FALLBACK_MAX_CHARS {
+        return Err(TwoTierParseFailure {
+            error: format!("自由格式邮件超过 {DISPATCH_FALLBACK_MAX_CHARS} 字，无法完整解析，请使用编号步骤派发"),
+            fallback_audit: None,
+        });
+    }
+    let constraints = parser::fallback_constraints(body)
+        .map_err(|error| TwoTierParseFailure { error, fallback_audit: None })?;
     let (sys_prompt, user_prompt) = build_fallback_prompts(body, subject_task_id);
     let raw_output = match invoke_model(sys_prompt, user_prompt).await {
         Ok(raw) => raw,
@@ -359,8 +382,18 @@ where
         }
     };
 
-    match parse_and_validate_fallback_json(&raw_output.content, subject_task_id, reply_to, email_id) {
-        Ok((task, json_summary)) => {
+    let validated = if raw_output.finish_reason.as_deref() == Some("length") {
+        Err(("模型解析结果被截断，不能确认步骤完整性".into(), None))
+    } else {
+        parse_and_validate_fallback_json(&raw_output.content, subject_task_id, reply_to, email_id)
+    };
+    match validated {
+        Ok((mut task, json_summary)) => {
+            if constraints.session.is_some() { task.session_name = constraints.session; }
+            if constraints.project.is_some() { task.project_name = constraints.project; }
+            if let Some(mode) = constraints.mode { task.mode = mode; }
+            if constraints.allowed.is_some() { task.allowed_agents = constraints.allowed; }
+            if let Some(explicit) = constraints.files { task.return_files = explicit; }
             let audit = FallbackAudit {
                 rule_error: rule_error.to_string(),
                 model_name: model_name.to_string(),
@@ -477,14 +510,6 @@ fn opt_string_or_list_field(
     }
 }
 
-fn parse_optional_effort(raw: &str) -> Option<String> {
-    let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() || s == "null" {
-        return None;
-    }
-    Some(parser::parse_effort(raw))
-}
-
 fn truncate_single_line(s: &str, max_chars: usize) -> String {
     let single = s
         .lines()
@@ -502,6 +527,7 @@ fn truncate_single_line(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::models::AgentKind;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -511,9 +537,9 @@ mod tests {
         let (prompt, _) = build_fallback_prompts("检查", "T107");
         assert!(prompt.contains("low/medium/high/xhigh/max/ultra"));
         for raw in ["low", "medium", "high", "XHIGH", "max", "ultra", "低", "中", "高"] {
-            let json = serde_json::json!({"task_id":"T107", "task":"检查", "steps":[{"agent":"GPT", "instruction":"检查", "model":"gpt-6.1-sol", "effort":raw}]}).to_string();
+            let json = serde_json::json!({"task_id":"T107", "task":"检查", "steps":[{"agent":"GPT", "instruction":"检查", "model":"gpt-6.3-astra", "effort":raw}]}).to_string();
             let (fallback, _) = parse_and_validate_fallback_json(&json, "T107", None, "test").unwrap();
-            let body = format!("任务编号：T107\n任务：检查\n步骤：\n1. GPT：检查，模型：gpt-6.1-sol，推理强度：{raw}");
+            let body = format!("任务编号：T107\n任务：检查\n步骤：\n1. GPT：检查，模型：gpt-6.3-astra，推理强度：{raw}");
             let rule = parser::parse_dispatch_body(&body, Some("T107"), None, "test").unwrap();
             assert_eq!(fallback.steps, rule.steps, "{raw}");
         }
@@ -551,7 +577,7 @@ mod tests {
 执行方式：串行
 步骤：
 步骤 1：agent Gemini；做什么：继续开发联机组件；模型：gemini-4-neon；推理强度：高
-步骤 2：agent GPT；做什么：审查步骤 1 的改动；模型：gpt-6.2-sol；推理强度：中
+步骤 2：agent GPT；做什么：审查步骤 1 的改动；模型：gpt-6.3-astra；推理强度：中
 返回文件：审查所需
 "#;
 
@@ -723,8 +749,8 @@ mod tests {
         assert!(err_empty_desc.error.contains("验证不通过"));
         assert!(err_empty_desc.error.contains("任务描述"));
 
-        // 4. Unrecognized agent is NOT a validation error -> routes automatically
-        let ok_unknown_agent = parse_dispatch_two_tier(
+        // An explicitly unknown agent must not be routed as Auto.
+        let unknown_agent = parse_dispatch_two_tier(
             freeform,
             "T202",
             None,
@@ -736,9 +762,58 @@ mod tests {
             },
         )
         .await
-        .expect("unrecognized agent must fall back to Auto, not fail validation");
-        assert!(ok_unknown_agent.task.steps[0].auto_routed);
-        assert_eq!(ok_unknown_agent.task.steps[0].agent, AgentKind::Gemini);
+        .unwrap_err();
+        assert!(unknown_agent.error.contains("未知 Agent"));
+    }
+
+    #[tokio::test]
+    async fn freeform_fallback_keeps_explicit_admission_and_paths() {
+        let body = "帮忙检查\n会话：原会话\n项目：原项目\n执行方式：并发\n准入：GPT\n返回文件：D:\\my reports\\one.md";
+        let result = parse_dispatch_two_tier(body, "T196", None, "m", "test", true,
+            |_, _| async { Ok(model_output(r#"{"task_id":"T196","task":"检查","session":"其他","project":"其他","execution_mode":"串行","steps":[{"agent":"GPT","instruction":"检查"}]}"#.into())) })
+            .await.unwrap();
+        assert_eq!(result.task.session_name.as_deref(), Some("原会话"));
+        assert_eq!(result.task.project_name.as_deref(), Some("原项目"));
+        assert_eq!(result.task.mode, ExecutionMode::Parallel);
+        assert_eq!(result.task.allowed_agents, Some(vec![AgentKind::Gpt]));
+        assert_eq!(result.task.return_files, Some(ReturnFilesSpec::Explicit(vec![r"D:\my reports\one.md".into()])));
+    }
+
+    #[tokio::test]
+    async fn protocol_errors_cannot_be_reinterpreted_by_fallback() {
+        for field in ["准入：GPT、unknown", "模型：wrong", "返回文件：*.md", "步骤：1. GPT：写，推理强度：maybe"] {
+            let body = format!("任务：检查\n{field}");
+            let error = parse_dispatch_two_tier(&body, "T196", None, "m", "test", true,
+                |_, _| async { panic!("不得调用模型") }).await.unwrap_err();
+            assert!(error.fallback_audit.is_none());
+        }
+        for field in [r#""admission":"GPT、unknown""#, r#""return_files":["relative.md"]"#,
+                      r#""admission":[1]"#, r#""admission":[]"#, r#""admission":["GPT",""]"#,
+                      r#""execution_mode":1"#, r#""execution_mode":"invalid""#] {
+            let raw = format!(r#"{{"task_id":"T196","task":"检查","steps":[{{"instruction":"检查"}}],{field}}}"#);
+            assert!(parse_and_validate_fallback_json(&raw, "T196", None, "m").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_freeform_input_never_dispatches_partial_instructions() {
+        let body = "检查".repeat(DISPATCH_FALLBACK_MAX_CHARS / 2) + "\n最后一步禁止发布";
+        let err = parse_dispatch_two_tier(&body, "T196", None, "m", "test", true,
+            |_, _| async { panic!("不得把截断后的正文传给模型") }).await.unwrap_err();
+        assert!(err.error.contains("完整解析"));
+        assert!(err.fallback_audit.is_none());
+    }
+
+    #[tokio::test]
+    async fn truncated_fallback_must_not_dispatch_a_valid_prefix() {
+        let error = parse_dispatch_two_tier("请检查", "T196", None, "m", "test", true, |_, _| async {
+            Ok(semantic_router::DeepSeekChatOutput {
+                content: r#"{"task_id":"T196","task":"检查","steps":[{"instruction":"检查"}]}"#.into(),
+                finish_reason: Some("length".into()),
+            })
+        }).await.unwrap_err();
+        assert!(error.error.contains("截断"));
+        assert_eq!(error.fallback_audit.unwrap().finish_reason.as_deref(), Some("length"));
     }
 
     #[tokio::test]

@@ -119,26 +119,14 @@ fn default_deepseek_capability(note: Option<String>) -> AgentCapability {
 }
 
 fn default_gpt_capability(note: Option<String>) -> AgentCapability {
-    let efforts = vec![
-        "low".to_string(),
-        "medium".to_string(),
-        "high".to_string(),
-        "xhigh".to_string(),
-        "max".to_string(),
-        "ultra".to_string(),
-    ];
-    let models = vec![
-        "gpt-6.2-sol".to_string(),
-        "gpt-6.2-astra".to_string(),
-        "gpt-6.1-terra".to_string(),
-        "gpt-6.1-sol".to_string(),
-    ];
+    let model = crate::models::DEFAULT_GPT_MODEL.to_owned();
+    let efforts: Vec<_> = crate::models::PROTOCOL_EFFORTS.iter().map(|s| s.to_string()).collect();
     AgentCapability {
         agent: AgentKind::Gpt,
         name: "GPT".to_string(),
-        models,
+        models: vec![model.clone()],
+        model_efforts: HashMap::from([(model, efforts.clone())]),
         efforts,
-        model_efforts: HashMap::new(),
         model_default_efforts: HashMap::new(),
         model_context_windows: HashMap::new(),
         queried_live: false,
@@ -464,7 +452,7 @@ pub fn parse_codex_models_cache_with_context(
         let mut m_effs = Vec::new();
         for lvl in m.supported_reasoning_levels {
             let e = lvl.effort.trim().to_ascii_lowercase();
-            if !e.is_empty() {
+            if crate::models::PROTOCOL_EFFORTS.contains(&e.as_str()) {
                 m_effs.push(e.clone());
                 all_efforts.push(e);
             }
@@ -480,7 +468,7 @@ pub fn parse_codex_models_cache_with_context(
         return None;
     }
     if all_efforts.is_empty() {
-        all_efforts = vec!["low".into(), "medium".into(), "high".into()];
+        all_efforts = crate::models::PROTOCOL_EFFORTS.iter().map(|s| s.to_string()).collect();
     }
     Some((models, all_efforts, per_model, context_windows))
 }
@@ -659,10 +647,10 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n";
         let sample = r#"{
           "models": [
             {
-              "slug": "gpt-6.2-sol",
+              "slug": "gpt-6.3-astra",
               "visibility": "list",
               "context_window": 500000,
-              "supported_reasoning_levels": [{"effort": "ultra"}, {"effort": "low"}, {"effort": "high"}]
+              "supported_reasoning_levels": [{"effort": "ultra"}, {"effort": "low"}, {"effort": "high"}, {"effort": "unknown"}]
             },
             {
               "slug": "gpt-reserve",
@@ -674,13 +662,13 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n";
         }"#;
         let (models, efforts, per_model, ctx_windows) =
             parse_codex_models_cache_with_context(sample).unwrap();
-        assert_eq!(models, vec!["gpt-6.2-sol"]);
+        assert_eq!(models, vec!["gpt-6.3-astra"]);
         assert_eq!(efforts, vec!["low", "high", "ultra"]);
         assert_eq!(
-            per_model.get("gpt-6.2-sol").unwrap(),
+            per_model.get("gpt-6.3-astra").unwrap(),
             &vec!["low".to_string(), "high".to_string(), "ultra".to_string()]
         );
-        assert_eq!(ctx_windows.get("gpt-6.2-sol"), Some(&500_000));
+        assert_eq!(ctx_windows.get("gpt-6.3-astra"), Some(&500_000));
         assert!(!ctx_windows.contains_key("gpt-reserve"));
     }
 

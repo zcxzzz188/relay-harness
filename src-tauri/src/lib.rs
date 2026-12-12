@@ -10,11 +10,20 @@ pub mod mail;
 pub mod models;
 pub mod parser;
 pub mod router;
+pub mod quota;
 pub mod runner;
 pub mod semantic_router;
 pub mod stream_parser;
 pub mod watchdog;
 pub mod usage;
+
+#[test]
+fn production_context_embeds_frontend_assets() {
+    assert!(!tauri::is_dev(), "默认构建必须启用生产协议");
+    let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    assert!(context.assets().get(&"index.html".into()).is_some());
+    assert!(context.assets().iter().any(|(key, _)| key.ends_with(".js")));
+}
 
 use std::collections::HashMap;
 use std::fs;
@@ -154,6 +163,16 @@ fn interrupt_session(
 }
 
 #[tauri::command]
+fn stop_quota_recovery(
+    controller: State<'_, AppController>,
+    session_id: String,
+    task_id: String,
+    cancel: bool,
+) -> Result<AppSnapshot, String> {
+    controller.stop_quota_recovery(&session_id, &task_id, cancel)
+}
+
+#[tauri::command]
 fn takeover_paused_task(
     controller: State<'_, AppController>,
     session_id: String,
@@ -261,6 +280,7 @@ pub fn run() {
         .setup(|app| {
             let controller = AppController::new(app.handle().clone());
             controller.start_poller();
+            controller.start_quota_recovery();
             controller.resume_pending_done_emails();
             controller.start_initial_capability_probe();
             app.manage(controller);
@@ -285,6 +305,7 @@ pub fn run() {
             set_session_project,
             respond_approval,
             interrupt_session,
+            stop_quota_recovery,
             takeover_paused_task,
             read_attachment_data_url,
             open_attachment,

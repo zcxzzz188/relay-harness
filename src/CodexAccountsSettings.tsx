@@ -30,25 +30,26 @@ interface Usage {
   error: string | null;
 }
 
-const time = (value: number | null) => value === null ? "未提供" : new Date(value * 1000).toLocaleString();
-
-function UsageDetails({ usage, gemini = false }: { usage: Usage | null; gemini?: boolean }) {
-  const windows = [...(usage?.windows ?? [])];
-  for (const group of gemini ? ["Gemini Models", "Claude and GPT models"] : ["Codex"]) {
-    for (const window of ["5h", "weekly"]) {
-      if (!windows.some((w) => w.group === group && w.window === window)) {
-        windows.push({ group, window, used_percent: null, remaining_amount: null, resets_at: null, disabled: false });
-      }
-    }
+function UsageDetails({ usage, group = "Codex" }: { usage: Usage | null; group?: string }) {
+  const windows = usage?.windows.filter((w) => w.group === group) ?? [];
+  if (!usage || usage.error || !windows.some((w) => w.used_percent !== null || w.disabled)) {
+    return <p className="quota-unavailable" role="status">用量暂不可用</p>;
   }
-  return <div aria-label={gemini ? "Antigravity 官方用量" : "Codex 官方用量"}>
-    {usage?.error && <p role="status">本次查不到：{usage.error}。{usage.updated_at ? "以下保留上次成功数据。" : ""}</p>}
-    {windows.map((w) => <p key={`${w.group}-${w.window}`}>
-      {w.group} · {w.window === "5h" ? "5 小时" : w.window === "weekly" ? "周额度" : w.window}：
-      {w.disabled ? "官方标记暂不适用" : w.used_percent !== null ? `已用 ${Number(w.used_percent.toFixed(1))}%` : w.remaining_amount !== null ? `剩余 ${w.remaining_amount}` : "查不到"}
-      {`；重置 ${time(w.resets_at)}；来源 ${usage?.source ?? (gemini ? "Antigravity 官方 agy usage --json" : "Codex 官方 account/rateLimits/read")}；数据更新 ${time(usage?.updated_at ?? null)}`}
-    </p>)}
-    <p>最近查询：{time(usage?.checked_at ?? null)}</p>
+  return <div className="quota-windows">
+    {["5h", "weekly"].map((window) => {
+      const w = windows.find((w) => w.window === window);
+      const remaining = w?.used_percent == null ? null : Math.max(0, Math.min(100, 100 - w.used_percent));
+      const tone = remaining === 0 ? "empty" : remaining !== null && remaining <= 25 ? "low" : "good";
+      return <div className={`quota-window quota-${tone}`} key={window}>
+        <div className="quota-window-heading"><span>{window === "5h" ? "5 小时" : "周额度"}</span>
+          <strong>{w?.disabled ? "暂不适用" : remaining === null ? "用量暂不可用" : `${Number(remaining.toFixed(1))}% 剩余`}</strong>
+        </div>
+        {remaining !== null && !w?.disabled && <div className="quota-track" role="progressbar" aria-label={`${window === "5h" ? "5 小时" : "周额度"}剩余额度`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining}>
+          <span style={{ width: `${remaining}%` }} />
+        </div>}
+        <div className="quota-reset">重置 {w?.resets_at ? new Date(w.resets_at * 1000).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "—"}</div>
+      </div>;
+    })}
   </div>;
 }
 
@@ -72,6 +73,14 @@ export function CodexAccountsSettings() {
   const busyRef = useRef(false);
   const mounted = useRef(true);
   const revision = useRef(0);
+  const quotaDialog = useRef<HTMLDialogElement>(null);
+  const addDialog = useRef<HTMLDialogElement>(null);
+  const [quotaTarget, setQuotaTarget] = useState<{ name: string; group: string } | null>(null);
+
+  function showQuota(name: string, group: string) {
+    setQuotaTarget({ name, group });
+    quotaDialog.current?.showModal();
+  }
 
   const refresh = useCallback(async (official = false) => {
     if (busyRef.current) return;
@@ -116,7 +125,7 @@ export function CodexAccountsSettings() {
       const view = await invoke<PoolView>("codex_account_pool", { action });
       if (mounted.current) {
         setPool(view);
-        if (action.type === "add") setName("");
+        if (action.type === "add") { setName(""); addDialog.current?.close(); }
         setMessage(action.type === "sync" ? "已单向同步主配置和 skills" : "已保存");
       }
     } catch (err) {
@@ -153,28 +162,47 @@ export function CodexAccountsSettings() {
 
   return (
     <section className="ag-card" aria-label="Codex 账号池" aria-busy={busy}>
-      <div className="section-title">Codex 账号池</div>
-      <p className="codex-account-summary" role="status">可用 {pool?.available_count ?? "…"} 个 / 共 {pool?.total_count ?? "…"} 个</p>
-      <p>按列表顺序选择可用账号，额度耗尽后自动切号续跑。未配置账号时使用原有默认登录。</p>
-      <p>官方用量优先，本地冷却标记仅作查询失败时的兜底。打开页面、窗口重新获得焦点及任务开始和结束时刷新；“验证可用”会消耗极少量额度，成功后清除耗尽标记。</p>
-      <button type="button" disabled={busy} onClick={() => void refresh(true)}>{busy ? "查询中…" : "刷新官方用量"}</button>
-      {pool === null ? <p>正在读取账号池…</p> : pool.accounts.length === 0 ? <p>尚未配置账号，请在下方添加。</p> : null}
+      <div className="account-pool-header">
+        <div><div className="section-title">Codex 账号池</div><p className="codex-account-summary" role="status">可用 {pool?.available_count ?? "…"} 个 / 共 {pool?.total_count ?? "…"} 个</p></div>
+        <div className="account-pool-toolbar"><button type="button" disabled={busy} onClick={() => void refresh(true)}>{busy ? "查询中…" : "刷新用量"}</button><button type="button" className="ag-btn-primary" disabled={busy} onClick={() => { setMessage(""); addDialog.current?.showModal(); }}>＋ 添加账号</button></div>
+      </div>
+      <p className="settings-hint">按列表顺序使用可用账号。验证可用会发起一次简短模型请求。</p>
+      {pool === null ? <p>正在读取账号池…</p> : pool.accounts.length === 0 ? <p>尚未配置账号，请点击“添加账号”。</p> : null}
       <ul className="codex-account-list">
         {pool?.accounts.map((account, index) => (
           <li key={account.name} className="codex-account">
-            <div className="codex-account-heading">
+            <button type="button" className="codex-account-heading" aria-label={`查看 ${account.name} 额度`} onClick={() => showQuota(account.name, "Codex")}>
               <strong>{index + 1}. {account.name}</strong>
               <span className={`codex-account-status codex-account-status-${account.status}`}>
                 {STATUS[account.status]}
-                {account.status === "exhausted" && account.exhausted_until
-                  ? ` · 预计恢复 ${new Date(account.exhausted_until * 1000).toLocaleString()}` : ""}
               </span>
-            </div>
-            <p>状态依据：{!account.enabled ? "本地禁用设置" : !account.logged_in ? "本地登录文件" : account.official_usage?.available !== null && account.official_usage?.available !== undefined && !account.official_usage.error && Date.now() / 1000 - account.official_usage.checked_at < 60 ? "官方用量" : "本地登录文件 / 冷却缓存（官方可用性未确认）"}</p>
+            </button>
             <UsageDetails usage={account.official_usage} />
             <div className="form-actions">
               <button type="button" className="ag-btn-primary" disabled={busy} onClick={() => void accountAction(account, "login")}>{account.logged_in ? "重新登录" : "登录"}</button>
               <button type="button" disabled={busy || !account.logged_in} onClick={() => void accountAction(account, "probe")}>{probing === account.name ? "验证中…" : "验证可用"}</button>
+            </div>
+            {results[account.name] && <p role="status" className={results[account.name].success === false ? "codex-account-error" : "settings-hint"}>{results[account.name].detail}</p>}
+            <button type="button" className="account-manage-trigger" aria-label={`管理 ${account.name}`} onClick={() => showQuota(account.name, "Codex")}>管理账号 ↗</button>
+          </li>
+        ))}
+      </ul>
+      <div className="section-title">Gemini / Antigravity 官方用量</div>
+      <div className="quota-groups">
+        {["Gemini Models", "Claude and GPT models"].map((group) => <div className="quota-group" key={group}>
+          <button type="button" className="codex-account-heading" onClick={() => showQuota(group === "Gemini Models" ? "Gemini 模型池" : "伙伴模型池", group)}>
+            <strong>{group === "Gemini Models" ? "Gemini 模型池" : "伙伴模型池"}</strong><span aria-hidden="true">↗</span>
+          </button>
+          <UsageDetails usage={pool?.gemini_usage ?? null} group={group} />
+        </div>)}
+      </div>
+      <dialog ref={quotaDialog} className="quota-popover" aria-labelledby="quota-dialog-title" onClose={() => setQuotaTarget(null)} onClick={(e) => { if (e.target === e.currentTarget) quotaDialog.current?.close(); }}>
+        <div className="quota-popover-header"><h2 id="quota-dialog-title">{quotaTarget?.name}</h2><button type="button" autoFocus aria-label="关闭额度详情" onClick={() => quotaDialog.current?.close()}>×</button></div>
+        <UsageDetails usage={quotaTarget?.group === "Codex" ? pool?.accounts.find((a) => a.name === quotaTarget.name)?.official_usage ?? null : pool?.gemini_usage ?? null} group={quotaTarget?.group} />
+        {quotaTarget?.group === "Codex" && pool?.accounts.map((account, index) => account.name === quotaTarget.name ? (
+            <div key={account.name} className="account-management">
+              <h3>账号操作</h3>
+              <div className="account-actions">
               <label><input type="checkbox" checked={account.enabled} disabled={busy}
                 onChange={(e) => void change({ type: "enable", name: account.name, enabled: e.target.checked })} /> 启用</label>
               <button type="button" disabled={busy || index === 0} onClick={() => void change({ type: "move", name: account.name, delta: -1 })} aria-label={`上移 ${account.name}`}>上移</button>
@@ -187,19 +215,18 @@ export function CodexAccountsSettings() {
                   .then(() => setMessage(`${account.name} 的 PowerShell 7 登录命令已复制`))
                   .catch((err) => setMessage(`复制失败，可展开“登录命令与目录”手动选择：${String(err)}`));
               }}>复制登录命令</button>
-            </div>
-            {results[account.name] && <p role="status" className={results[account.name].success === false ? "codex-account-error" : ""}>{results[account.name].detail}</p>}
+              </div>
             <details>
               <summary>登录命令与目录</summary>
               <p className="codex-account-path">{account.directory}</p>
               <label htmlFor={`codex-login-${index}`}>PowerShell 7 登录命令</label>
               <textarea id={`codex-login-${index}`} readOnly rows={3} value={account.login_command} />
             </details>
-          </li>
-        ))}
-      </ul>
-      <div className="section-title">Gemini / Antigravity 官方用量</div>
-      <UsageDetails usage={pool?.gemini_usage ?? null} gemini />
+            </div>
+        ) : null)}
+      </dialog>
+      <dialog ref={addDialog} className="quota-popover add-account-dialog" aria-labelledby="add-account-title" onClick={(e) => { if (e.target === e.currentTarget) addDialog.current?.close(); }}>
+        <div className="quota-popover-header"><h2 id="add-account-title">添加 Codex 账号</h2><button type="button" aria-label="关闭添加账号" onClick={() => addDialog.current?.close()}>×</button></div>
       <form onSubmit={(e) => { e.preventDefault(); void change({ type: "add", name }); }}>
         <div className="form-row">
           <label htmlFor="codex-account-name">账号名称</label>
@@ -210,7 +237,9 @@ export function CodexAccountsSettings() {
           <button type="submit" className="ag-btn-primary" disabled={busy || !name.trim()}>添加账号</button>
         </div>
       </form>
-      <p>新增时单向复制主 config.toml 和 skills；主环境更新后点击“同步配置与 skills”。更改立即保存，移除保留登录目录。</p>
+        <p className="settings-hint">新增后完成登录即可使用。移除账号会保留本地登录目录。</p>
+        <p role="status">{message}</p>
+      </dialog>
       <p role="status" aria-live="polite">{message}</p>
     </section>
   );

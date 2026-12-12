@@ -44,7 +44,7 @@
         "审查",
         "验收"
       ],
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.3-astra",
       "effort": "high",
       "available_efforts": [
         "low",

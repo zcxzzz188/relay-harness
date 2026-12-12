@@ -62,7 +62,7 @@ Relay Harness 桌面端（Tauri 2 + Rust 后端 + React 群聊前端）
 | --- | --- | --- | --- | --- |
 | **Gemini** | Antigravity CLI (`agy`) | 写代码、修 bug、写测试、重构 | `gemini-4-neon`（`high`） | 安装 `agy` 并完成 Google AI Pro 账号登录 |
 | **DeepSeek** | Claude Code CLI (`claude`) + `https://api.deepseek.com/anthropic` | 算法、复杂逻辑、数学推理 | `deepseek-flash`（`high`） | 安装 `claude`，在配置中填写自行充值的 DeepSeek API Key |
-| **GPT** | Codex CLI (`codex`) | 审查、验收 | `gpt-6.1-sol`（`high`） | 安装 `codex` 并完成 ChatGPT 订阅账号登录 |
+| **GPT** | Codex CLI (`codex`) | 审查、验收 | `gpt-6.3-astra`（`high`） | 安装 `codex` 并完成 ChatGPT 订阅账号登录 |
 
 > **角色是默认路由偏好，不是固定分工**：
 > - 在群聊中可以 `@Agent` 或在选择器中指定任意 Agent 执行任意任务；
@@ -88,11 +88,11 @@ Relay Harness 桌面端（Tauri 2 + Rust 后端 + React 群聊前端）
   - 内置空闲与死循环检测 Watchdog（可在设置中开关），结合最近轨迹判断是否正常推进，避免误杀长耗时任务。
 - **审查分离与 `verdict.json`**：
   - 自动识别独立审查步骤（如 GPT 审查），提取结构化结论（`通过` / `不通过` / `未明确`、理由与原始结论行），持久化到 `<data_dir>/attachments/<session_id>/<task_id>/verdict.json`。
-  - 后续步骤启动前与 DONE 邮件生成时优先读取 `verdict.json`，避免审查结论被后续执行步骤覆盖或误判。
+  - 后续步骤启动前读取 `verdict.json`，避免审查结论被后续执行步骤覆盖或误判。
 - **队列 / 打断 / 接管**：
   - **邮件任务 FIFO 队列**：同一会话内多个 DISPATCH 任务按先入先出顺序串行执行。
   - **本地消息打断**：在运行中的会话发送本地消息时，立即抢占并终止当前步骤进程树；被抢占的邮件任务暂存为挂起状态，待本地消息处理完后自动续跑。
-  - **失败暂停与接管**：步骤因额度耗尽或异常失败时暂停并保留已完成步骤与进度摘要；用户可在会话中指定其他 Agent（并可覆盖模型/强度）无缝接管。
+  - **失败暂停与接管**。Codex 账号池额度耗尽时等待自动恢复。其他异常保留邮件任务的已完成步骤和进度，允许在会话中手动接手。
 - **邮件可靠投递与附件打包**：
   - DONE 邮件使用固定 RFC 5322 `Message-ID`、15s / 30s / 60s 退避重试（最多 3 次），重试前及 SMTP 超时后通过 Gmail IMAP 核查已发送/收件箱，配合磁盘原子标记（`done_sent/<task_id>.json`）降低重复发信风险。
   - DONE 附件超过 5 个或总大小超过 5 MB 时自动打 `review.zip`（总上限 20 MB）；为避免 Gmail SMTP `552 BlockedMessage` 拦截，`.ps1` 等脚本/可执行扩展名自动追加 `.txt`（例如 `run.ps1` → `run.ps1.txt`）。
@@ -146,13 +146,21 @@ src-tauri\target\release\harness.exe
 签名私钥位于 `%USERPROFILE%\.tauri\harness.key`（Git 之外），请自行安全备份；丢失后不能为已安装客户端签发后续更新。不要重新生成或覆盖私钥，不要将私钥内容写入命令行、Git 或报告。
 
 ```powershell
-# 每次发版先统一 Cargo.toml 与 tauri.conf.json 的版本号，再签名构建。
+# 先统一前后端版本号，生成前端资源后再运行 Rust 测试。
+npm test
+if ($LASTEXITCODE -ne 0) { throw '前端测试失败' }
+npm run build
+if ($LASTEXITCODE -ne 0) { throw '前端构建失败' }
+cargo test --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=1
+if ($LASTEXITCODE -ne 0) { throw 'Rust 测试失败' }
 $env:TAURI_SIGNING_PRIVATE_KEY = Join-Path $env:USERPROFILE '.tauri/harness.key'
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ''
 cargo tauri build
 if ($LASTEXITCODE -ne 0) { throw '构建失败，禁止清理或发布' }
 pwsh -NoProfile -File .\scripts\post-build.ps1
 if ($LASTEXITCODE -ne 0) { throw '归档失败，禁止发布' }
+cargo test --manifest-path src-tauri/Cargo.toml --locked --test updater updater_local_signed_archive_download_without_install -- --ignored --exact
+if ($LASTEXITCODE -ne 0) { throw '更新包验签失败，禁止发布' }
 ```
 
 **每次构建成功后都必须运行 `scripts/post-build.ps1`**：归档产物、校验哈希后清理重复文件，并生成该版本 `latest.json`。脚本只处理根目录和 `target/release/bundle/nsis/` 的 Harness 产物，不清空其他 target 缓存，不删除历史版本。
@@ -213,25 +221,53 @@ Copy-Item .\harness.config.example.json "$env:APPDATA\Harness\harness.config.jso
 
 ---
 
+## Codex 额度重置与自动恢复
+
+邮件任务和本地对话按账号池列表顺序使用首个可用账号。遇到明确的额度错误，当前账号进入冷却。还有可用账号时，使用新账号另开原生线程，带上共享历史和原步骤。额度错误和线程错误同时出现时优先处理额度。单纯的未登录、禁用、会话失效、超时和普通执行错误不会创建额度定时任务。
+
+当账号池额度耗尽，Harness 把原会话、原步骤、账号、可用的原生线程 ID、进度和时间写入任务暂停记录。会话卡片显示预计重置和下次检测时间。多账号使用最早已知的重置时间，额外留出 30 秒。存在未知时间时，从 1 分钟开始按 2 倍退避，最长 60 分钟，已知重置的检测时间更早时优先检测。检测只读取 Codex 官方 `account/rateLimits/read`，不调用“验证可用”或发送试探消息。
+
+- 官方用量明确可用后，Harness 取得会话执行锁、复核任务和准入并保存执行状态。同账号且归属匹配才续接原线程。并发任务跳过已完成步骤，本地任务不会发 DONE。恢复或再次失败都会写入任务日志并在会话里通知。
+- 并发邮件任务中，多个步骤同时耗尽额度时各自保留线程，按最早的检测时间共用一次查询。再次耗尽时按步骤编号保留此前的操作摘要。若另有步骤因普通错误失败，任务保留最早未完成的步骤，等待手动接手。
+- 等待或检测期间可以按“暂停自动恢复”保留手动接手机会，也可以按“取消任务”终止等待。手动接手优先。已开始执行的步骤使用“打断”。
+- Harness 退出期间不检测。重新启动时读取等待记录，过期的立即检测。如果程序在已发起的执行中异常退出，无法确认外部操作是否完成时保留手动接手机会，避免重复执行。
+- 此功能只覆盖新版创建的 Codex 账号池等待记录。旧版普通暂停记录保持原状。
+
 ## 邮件协议
 
 ### 1. DISPATCH（派发）
 
 - **邮件主题**：`[HARNESS] <任务编号> DISPATCH`（支持邮件客户端添加的 `Re:` / `回复：` 等回复前缀；主题主体仍须以 `DISPATCH` 结尾，`DONE` 不作为派发指令）
 - **支持的正文字段**（中文冒号 `：` 或英文冒号 `:` 均可）：
-  - `任务编号`：唯一任务 ID（如 `T001`，通常与主题一致）
+  - `任务编号`：使用不含空白的编号（如 `T001`），填写时必须与主题一致
   - `任务`：任务目标与说明
   - `项目`（可选）：已在左侧边栏添加的项目名，或本地文件夹绝对路径
   - `会话`（可选）：复用已有同名会话标题，或以此标题新建会话
   - `准入`（可选）：仅新建会话时生效，限制允许参与的 Agent（如 `Gemini、GPT`）
   - `执行方式`（可选）：`串行`（默认）或 `并发`
   - `发送方式`（后续邮件可选）：`立即执行` 打断当前步骤并优先执行消息，已完成步骤和磁盘产出保留；`排队` 等当前步骤完成后执行，再继续原任务剩余步骤。并发任务会等待当前已启动的步骤结束。不填写时沿用自动恢复/会话 FIFO 排队行为。
-  - `步骤`（必填）：编号步骤列表，支持 `1. Gemini：做什么，模型：xxx，推理强度：高` 或 `步骤 1：agent Gemini；做什么：...；模型：...；推理强度：...`；写 `自动` 时按规则/语义路由分配
+  - `步骤`（必填）：编号步骤列表，支持 `1. Gemini：做什么，模型：xxx，推理强度：high` 或 `步骤 1：agent Gemini；做什么：...；模型：...；推理强度：...`；写 `自动` 时按规则/语义路由分配
   - `要求`（可选）：约束条件
   - `返回`（可选）：期望返回的摘要要点
-  - `返回文件`（可选）：显式路径列表，或写 `审查所需`（由审查步骤挑选）
+  - `返回文件`（可选）：每行填写一个 Windows 绝对文件路径，可以包含空格，不加说明、列表符或通配符。也可以写 `审查所需`（由审查步骤挑选）
   - `检查点`（可选）：外部调度端（Muse）的定时检查时间表（例如 5 个检查点：`+10m / +25m / +45m / +75m / +120m` 或具体时刻 `15:50 / 16:20 / 16:50`）
 - **输入附件**：DISPATCH 邮件可附带文件，桌面端自动保存到对应项目根目录（未指定项目时存入 `<data_dir>/attachments/<session_id>/<task_id>/input`），重名自动编号不覆盖，脚本/可执行扩展名自动追加 `.txt`。
+
+### 派发前校验
+
+步骤编号从正整数开始，按递增顺序排列。模型和推理强度跟在步骤同一行，独占一行仅用于接手字段。普通派发支持 `low`、`medium`、`high`、`xhigh`、`max`、`ultra` 六档，兼容旧中文写法。GPT 内置默认值为 `gpt-6.3-astra` 和 `high`，已有的用户模型设置及显式模型优先。模型有能力限制时选择最接近的可用档位，同距离优先较低档。DeepSeek 按其支持范围映射。日志分别记录请求档位和传给 CLI 的映射值，执行端是否采用以其实际回报为准。
+
+无效步骤、未知准入成员、非法档位和错误路径会在执行前报错。已有会话沿用原准入，显式步骤不能越过准入。自由格式邮件可用 DeepSeek 提取字段，原文明确指定的会话、项目、执行方式、准入和返回文件优先。解析结果仍需校验，截断的结果不会派发。需要模型解析的正文超过 12,000 字时会提示改用编号步骤，规则解析成功的邮件不受此限制。接手控制和已识别的协议错误不会交给模型改写。
+
+```text
+步骤：
+1. GPT：检查构建结果，模型：gpt-6.3-astra，推理强度：high
+返回文件：
+D:\reports\build result.md
+D:\reports\checks.txt
+```
+
+审查步骤可单独输出一行 `{"verdict":"通过","reason":"测试及验收项均满足"}`。`verdict` 支持 `通过`、`不通过`、`未明确` 或 `PASS`、`FAIL`。结构化结论优先，值非法或多个结构化结论冲突记为“未明确”。未提供 JSON 时兼容旧的明确结论行。仅将明确要求审查或验收的步骤作为审查来源，执行步骤的自述不能作为批准。
 
 同任务跟进请复用原任务编号；正文编号须与主题一致。Harness 按任务编号定位原会话并复用任务记录，不创建重复任务；会话消息中显示发送方式。暂停时普通跟进会继续原失败步骤并保留已完成步骤。正常跟进仍按上面的 `步骤` 格式填写，例如：
 
@@ -250,8 +286,8 @@ Copy-Item .\harness.config.example.json "$env:APPDATA\Harness\harness.config.jso
 操作：接手
 接手步骤：1
 接手Agent：GPT
-模型：gpt-6.1-sol
-推理强度：ultra
+模型：gpt-6.3-astra
+推理强度：max
 任务：继续原任务，不放弃已有成果，不降低验收门槛
 ```
 

@@ -168,7 +168,7 @@ fn normalize_semantic_router_config(raw: &SemanticRouterConfig) -> SemanticRoute
     let model = if raw.model.trim().is_empty() {
         match agent.as_str() {
             "Gemini" => "gemini-3.8-flash".to_string(),
-            "GPT" => "gpt-6.1-sol".to_string(),
+            "GPT" => crate::models::DEFAULT_GPT_MODEL.to_string(),
             _ => "deepseek-flash".to_string(),
         }
     } else {
@@ -317,7 +317,7 @@ pub fn map_deepseek_effort(raw: &str) -> String {
     }
 }
 
-/// Map an optional protocol effort (`High`/`Medium`/`Low`) to the agent's closest available effort level.
+/// Map the named protocol effort to the agent's closest available effort level.
 /// When `protocol_effort` is `None`, uses the agent's configured default `effort` from `agent-roles.json`.
 pub fn resolve_effort_and_model(
     agent: AgentKind,
@@ -360,42 +360,8 @@ fn resolve_effort_and_model_from_cfg(
                 Some(default_builtin_effort(agent).to_string())
             }
         }
-        Some(proto) => {
-            if agent == AgentKind::DeepSeek {
-                // DeepSeek official mapping:
-                // Low -> low (not none), Medium -> high (official medium->high), High -> highest available (max)
-                let target = match proto {
-                    EffortLevel::Low => "low",
-                    EffortLevel::Medium => "high",
-                    EffortLevel::High => "max",
-                };
-                if available.is_empty() || available.iter().any(|e| e == target) {
-                    Some(target.to_string())
-                } else {
-                    Some(map_deepseek_effort(target))
-                }
-            } else {
-                // Non-DeepSeek (Gemini / GPT): map protocol Low/Medium/High to lowest/middle/highest non-none level
-                let non_none: Vec<String> = available
-                    .into_iter()
-                    .filter(|e| e != "none")
-                    .collect();
-                if non_none.is_empty() {
-                    Some(proto.as_cli_str().to_string())
-                } else {
-                    let chosen = match proto {
-                        EffortLevel::Low => non_none.first().cloned().unwrap(),
-                        EffortLevel::High => non_none.last().cloned().unwrap(),
-                        EffortLevel::Medium => non_none
-                            .iter()
-                            .find(|e| e.eq_ignore_ascii_case("medium"))
-                            .cloned()
-                            .unwrap_or_else(|| non_none[non_none.len() / 2].clone()),
-                    };
-                    Some(chosen)
-                }
-            }
-        }
+        Some(proto) if agent == AgentKind::DeepSeek => Some(map_deepseek_effort(proto.as_cli_str())),
+        Some(proto) => Some(nearest_effort(proto.as_cli_str(), &available)),
     };
 
     (effective_effort, configured_model)
@@ -405,7 +371,7 @@ fn fallback_builtin_model(agent: AgentKind) -> Option<String> {
     match agent {
         AgentKind::Gemini => Some("gemini-4-hydrogen".to_string()),
         AgentKind::DeepSeek => Some("deepseek-v4-pro".to_string()),
-        AgentKind::Gpt => Some("gpt-6.1-terra".to_string()),
+        AgentKind::Gpt => Some(crate::models::DEFAULT_GPT_MODEL.to_string()),
     }
 }
 
@@ -499,7 +465,7 @@ pub fn route_auto(step_text: &str, effort: Option<EffortLevel>) -> (AgentKind, O
     (decision.agent, decision.model)
 }
 
-/// DISPATCH carries named efforts rather than the legacy three-level summary.
+/// DISPATCH preserves the requested effort independently of per-model mapping.
 pub fn route_dispatch_with_allowed(
     explicit_agent: Option<AgentKind>,
     step_text: &str,
@@ -538,15 +504,19 @@ pub fn resolve_dispatch_effort(
             .find(|e| parse_agent_name(&e.name) == Some(agent))
             .map(|e| e.available_efforts.as_slice()))
         .unwrap_or(&[]);
-    let rank = capabilities::effort_rank(&requested);
+    nearest_effort(&requested, available)
+}
+
+fn nearest_effort(requested: &str, available: &[String]) -> String {
+    let rank = capabilities::effort_rank(requested);
     available.iter()
-        .filter(|level| capabilities::effort_rank(level) < 100)
+        .filter(|level| crate::models::PROTOCOL_EFFORTS.iter().any(|e| level.trim().eq_ignore_ascii_case(e)))
         .min_by_key(|level| {
             let supported_rank = capabilities::effort_rank(level);
             (supported_rank.abs_diff(rank), supported_rank)
         })
         .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or(requested)
+        .unwrap_or_else(|| requested.to_owned())
 }
 
 /// Return fallback agent from `agent-roles.json`.
@@ -589,6 +559,7 @@ mod tests {
             assert_eq!(resolve_dispatch_effort(AgentKind::Gpt, Some("restricted-model"), requested, &caps), expected);
         }
         assert_eq!(resolve_dispatch_effort(AgentKind::Gpt, Some("other-model"), "low", &caps), "ultra");
+        assert_eq!(nearest_effort("low", &["none".into(), "minimal".into(), "medium".into()]), "medium");
         let legacy: crate::models::TaskStep = serde_json::from_value(serde_json::json!({
             "index": 1, "agent": "Gpt", "instruction": "check", "model": "restricted-model",
             "effort": "High", "explicit_effort": "High"
@@ -631,7 +602,7 @@ mod tests {
 
         let d2 = route(None, "Please REVIEW this algorithm", "算法实现", None, Some(EffortLevel::High));
         assert_eq!(d2.agent, AgentKind::Gpt);
-        assert_eq!(d2.effective_effort.as_deref(), Some("ultra"));
+        assert_eq!(d2.effective_effort.as_deref(), Some("high"));
 
         let d3 = route(None, "验收结果", "", None, Some(EffortLevel::Low));
         assert_eq!(d3.agent, AgentKind::Gpt);
@@ -655,7 +626,7 @@ mod tests {
         let d_med = route(None, "数学推理", "", None, Some(EffortLevel::Medium));
         assert_eq!(d_med.effective_effort.as_deref(), Some("high"));
         let d_high = route(None, "复杂逻辑证明", "", None, Some(EffortLevel::High));
-        assert_eq!(d_high.effective_effort.as_deref(), Some("max"));
+        assert_eq!(d_high.effective_effort.as_deref(), Some("high"));
 
         // Official string mapping helper
         assert_eq!(map_deepseek_effort("minimal"), "low");
@@ -743,7 +714,7 @@ mod tests {
         good.insert(
             "GPT".to_string(),
             AgentModelSelection {
-                model: "gpt-6.2-sol".to_string(),
+                model: "gpt-6.3-astra".to_string(),
                 effort: "xhigh".to_string(),
                 available_efforts: vec![
                     "low".into(),
@@ -776,7 +747,7 @@ mod tests {
 
         let (gpt_eff, gpt_model) =
             resolve_effort_and_model_from_cfg(&saved, AgentKind::Gpt, None);
-        assert_eq!(gpt_model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(gpt_model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(gpt_eff.as_deref(), Some("xhigh"));
         let _ = fs::remove_file(&path);
     }
