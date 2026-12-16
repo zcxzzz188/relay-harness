@@ -268,8 +268,21 @@ pub struct CompletedStepOutput {
     pub is_review_step: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub enum PauseReason {
+    StepFailed,
+    ManualStop,
+    StepBoundary,
+    RecoveryInterrupted,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PausedTaskState {
+    #[serde(default)]
+    pub pause_reason: PauseReason,
     pub task: DispatchTask,
     pub session_id: String,
     pub session_title: String,
@@ -529,6 +542,9 @@ pub struct AgentNativeSession {
 pub struct Session {
     pub id: String,
     pub title: String,
+    /// Generated from the unabridged source before the desktop title is shortened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_title: Option<String>,
     pub allowed_agents: Vec<AgentKind>,
     pub created_at: String,
     pub updated_at: String,
@@ -552,6 +568,11 @@ pub struct Session {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) batches: Vec<crate::mobile_access::tasks::Batch>,
+    // Older records have no batch control to invalidate a prior takeover dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_generation: Option<u64>,
     pub task_id: String,
     pub description: String,
     pub mode: ExecutionMode,
@@ -680,6 +701,7 @@ impl Default for SemanticRouterConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelSettingsPayload {
+    pub revision: String,
     pub capabilities: Vec<AgentCapability>,
     /// agent name ("Gemini" | "DeepSeek" | "GPT") -> { model, effort, available_efforts }
     pub selections: HashMap<String, AgentModelSelection>,
@@ -743,8 +765,16 @@ impl SessionSummary {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PauseTarget {
+    pub batch: String,
+    pub step: usize,
+    pub revision: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PausedTaskSummary {
+    pub target: PauseTarget,
     pub task_id: String,
     pub status: TaskStatus,
     pub session_id: Option<String>,
@@ -752,11 +782,9 @@ pub struct PausedTaskSummary {
 }
 
 impl PausedTaskSummary {
-    pub fn from_record(record: &TaskRecord) -> Option<Self> {
-        if record.status != TaskStatus::Paused {
-            return None;
-        }
+    pub fn from_record(record: &TaskRecord, session: &Session) -> Option<Self> {
         Some(Self {
+            target: crate::runner::mobile::pause_target(record, session)?,
             task_id: record.task_id.clone(),
             status: record.status,
             session_id: record.session_id.clone(),

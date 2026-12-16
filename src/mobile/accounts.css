@@ -1,0 +1,14 @@
+.accounts .task-line h2 { margin: 0; }
+.accounts main .task-line button { width: auto; flex-shrink: 0; padding: 0 8px; }
+.accounts .buttons { display: flex; gap: 8px; }
+.accounts .usage { margin: 12px 0 16px; }
+.accounts .usage .task-line { margin: 10px 0 0; font-size: 14px; }
+.accounts .usage strong { display: block; margin-top: 16px; }
+.accounts progress { display: block; width: 100%; accent-color: #23559f; height: 12px; }
+.accounts article small { margin-top: 5px; font-size: 13px; }
+.accounts label { display: block; font-size: 14px; margin: 12px 0; }
+.accounts select { display: block; margin-top: 4px; }
+.accounts article button { width: 100%; }
+.accounts article [role=alert] { color: #9d2944; }
+.accounts article .buttons button:not(:disabled) { background: #e6effe; color: #194f9b; }
+.accounts article [role=alert] + .buttons button:first-child:not(:disabled) { background: #9d2944; color: white; }

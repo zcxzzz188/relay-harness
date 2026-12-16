@@ -1,0 +1,13 @@
+.phone-access fieldset { padding: 0; margin: 0; min-width: 0; border: none; }
+.phone-access p { line-height: 1.65; margin: 8px 0; font-size: 13px; }
+.phone-access [role=alert] { color: #b54529; }
+.phone-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+.phone-row label { display: inline-flex; gap: 5px; align-items: center; }
+.phone-row button:not(.ag-btn-primary), .phone-row select, .phone-row input:not([type=checkbox]) {
+  font: inherit; color: inherit; background: transparent; padding: 7px 12px;
+  border: 1px solid #97a6bb88; border-radius: 7px; max-width: 100%;
+}
+.phone-row button { cursor: pointer; }
+.phone-row button:disabled { cursor: default; opacity: .6; }
+.phone-qr { text-align: center; margin-top: 12px; }
+.phone-qr canvas { max-width: 100%; height: auto; image-rendering: pixelated; }

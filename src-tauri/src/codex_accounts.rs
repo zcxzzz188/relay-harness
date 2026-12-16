@@ -35,16 +35,17 @@ struct Pool {
 #[derive(Serialize)]
 pub struct AccountView {
     #[serde(flatten)]
-    account: Account,
+    pub(crate) account: Account,
     directory: String,
-    status: &'static str,
+    pub(crate) status: &'static str,
     login_command: String,
     logged_in: bool,
-    official_usage: Option<crate::usage::Usage>,
+    pub(crate) official_usage: Option<crate::usage::Usage>,
 }
 
 #[derive(Serialize)]
 pub struct PoolView {
+    pub revision: String,
     pub accounts: Vec<AccountView>,
     pub available_count: usize,
     pub total_count: usize,
@@ -52,29 +53,68 @@ pub struct PoolView {
     pub gemini_usage: Option<crate::usage::Usage>,
 }
 
-fn full_quota(usage: &crate::usage::Usage) -> bool {
-    usage.fresh() && usage.error.is_none() && usage.available == Some(true)
-        && ["5h", "weekly"].iter().all(|window| {
-            usage.windows.iter().any(|w| {
-                w.group == "Codex" && w.window == *window && !w.disabled && w.used_percent == Some(0.0)
-            })
-        })
+#[derive(Clone, Copy)]
+struct QuotaUsed {
+    weekly: f64,
+    five_hours: f64,
 }
 
-// The input is already in manual priority order. Keep the first tie.
+fn quota_used(usage: &crate::usage::Usage) -> Option<QuotaUsed> {
+    if !usage.fresh() || usage.error.is_some() || usage.available != Some(true) {
+        return None;
+    }
+    let used = |window: &str| {
+        usage.windows.iter()
+            .find(|w| w.group == "Codex" && w.window == window && !w.disabled)
+            .and_then(|w| w.used_percent)
+    };
+    Some(QuotaUsed { weekly: used("weekly")?, five_hours: used("5h")? })
+}
+
+// Scan in manual order. Incomplete data keeps its place outside the two full tiers.
 fn new_session_choice<'a>(
-    available: impl Iterator<Item = (&'a Account, bool)>,
-) -> Option<(&'a Account, bool)> {
-    available.min_by_key(|(_, full)| !full)
+    available: impl Iterator<Item = (&'a Account, Option<QuotaUsed>)>,
+) -> Option<(&'a Account, &'static str)> {
+    let (account, quota) = available.reduce(|best, next| {
+        let better = match (best.1, next.1) {
+            (Some(a), Some(b)) => {
+                // Less used means more remaining. A full week wins among full 5h windows.
+                (b.five_hours != 0.0, b.weekly, b.five_hours)
+                    < (a.five_hours != 0.0, a.weekly, a.five_hours)
+            }
+            (None, Some(b)) => b.five_hours == 0.0,
+            (_, None) => false,
+        };
+        if better { next } else { best }
+    })?;
+    let reason = match quota {
+        Some(q) if q.five_hours == 0.0 && q.weekly == 0.0 => "双满额优先",
+        Some(q) if q.five_hours == 0.0 => "5 小时满额优先",
+        Some(_) => "先比周额度，再比 5 小时额度",
+        None => "手动优先级",
+    };
+    Some((account, reason))
 }
 
+pub(crate) fn preview(accounts: &[AccountView]) -> Option<(&Account, &'static str)> {
+    new_session_choice(accounts.iter()
+            .filter(|a| a.status == "available")
+            .map(|a| (&a.account, a.official_usage.as_ref().and_then(quota_used))))
+}
+
+pub(crate) fn revision(accounts: &[AccountView]) -> String {
+    use sha2::{Digest, Sha256};
+    let values: Vec<_> = accounts.iter().map(|a| (&a.account.name, a.account.enabled, a.status)).collect();
+    format!("{:x}", Sha256::digest(serde_json::to_vec(&values).unwrap()))
+}
+
+pub(crate) const CONFLICT: &str = "账号顺序或可用状态已变化，请刷新后重新确认";
 impl From<Vec<AccountView>> for PoolView {
     fn from(accounts: Vec<AccountView>) -> Self {
-        let next_session = new_session_choice(accounts.iter()
-            .filter(|a| a.status == "available")
-            .map(|a| (&a.account, a.official_usage.as_ref().is_some_and(full_quota))))
-            .map(|(a, full)| format!("{}（{}）", a.name, if full { "满额优先" } else { "手动优先级" }));
+        let next_session = preview(&accounts)
+            .map(|(a, reason)| format!("{}（{}）", a.name, reason));
         Self {
+            revision: revision(&accounts),
             next_session,
             available_count: accounts.iter().filter(|a| a.status == "available").count(),
             total_count: accounts.len(),
@@ -598,9 +638,23 @@ impl AccountStore {
     }
 
     pub fn configure(&self, action: Option<PoolAction>) -> Result<Vec<AccountView>, String> {
+        self.configure_inner(move |_| Ok(action))
+    }
+
+    pub(crate) fn configure_checked(&self, expected: &str,
+        action: impl FnOnce(&[AccountView]) -> Result<PoolAction, String>,
+    ) -> Result<Vec<AccountView>, String> {
+        self.configure_inner(|pool| {
+            let rows = self.views(pool)?;
+            if revision(&rows) != expected { return Err(CONFLICT.into()); }
+            action(&rows).map(Some)
+        })
+    }
+
+    fn configure_inner(&self, choose: impl FnOnce(&Pool) -> Result<Option<PoolAction>, String>) -> Result<Vec<AccountView>, String> {
         let _lock = POOL_LOCK.lock().map_err(io_error)?;
         let mut pool = self.load()?;
-        if let Some(action) = action {
+        if let Some(action) = choose(&pool)? {
             match action {
                 PoolAction::Add { name } => {
                     let name = name.trim().to_string();
@@ -660,6 +714,10 @@ impl AccountStore {
             }
             self.save(&pool)?;
         }
+        self.views(&pool)
+    }
+
+    fn views(&self, pool: &Pool) -> Result<Vec<AccountView>, String> {
         let now = Utc::now().timestamp();
         pool.accounts
             .iter()
@@ -715,7 +773,7 @@ impl AccountStore {
                 return Ok(Some(a.clone()));
             }
             // If the owner is already unavailable, this is also a switch.
-            candidates.push((a, owner.is_none() && usage.as_ref().is_some_and(full_quota)));
+            candidates.push((a, if owner.is_none() { usage.as_ref().and_then(quota_used) } else { None }));
         }
         Ok(new_session_choice(candidates.into_iter()).map(|(account, _)| {
             tried.insert(account.name.clone());
@@ -1060,13 +1118,13 @@ pub(crate) mod tests {
         f.accounts(&["a", "b", "c"]);
         f.0.mark_exhausted("c", Utc::now().timestamp() + 3600).unwrap();
         f.usage("a", 13.0, 13.0);
-        f.usage("b", 43.0, 43.0);
+        f.usage("b", 0.0, 43.0);
         f.usage("c", 0.0, 0.0);
         let mut tried = HashSet::new();
         assert_eq!(f.0.next_account(&mut tried).unwrap().unwrap().name, "c");
         assert_eq!(tried, HashSet::from(["c".to_owned()]));
         let view = PoolView::from(f.0.configure(None).unwrap());
-        assert_eq!(view.next_session.as_deref(), Some("c（满额优先）"));
+        assert_eq!(view.next_session.as_deref(), Some("c（双满额优先）"));
     }
 
     #[test]
@@ -1081,22 +1139,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn no_full_quota_keeps_first_available_even_with_less_remaining() {
+    fn five_hour_full_prefers_more_weekly_then_manual_order() {
         let f = Fixture::new();
-        f.accounts(&["a", "b", "c"]);
-        f.usage("a", 100.0, 0.0);
-        f.usage("b", 70.0, 80.0);
-        f.usage("c", 1.0, 1.0);
-        assert_eq!(f.0.next_account(&mut HashSet::new()).unwrap().unwrap().name, "b");
+        f.accounts(&["a", "b", "c", "d"]);
+        f.usage("a", 0.01, 0.0);
+        f.usage("b", 0.0, 80.0);
+        f.usage("c", 0.0, 20.0);
+        f.usage("d", 0.0, 20.0);
+        assert_eq!(f.0.next_account(&mut HashSet::new()).unwrap().unwrap().name, "c");
         let view = PoolView::from(f.0.configure(None).unwrap());
-        assert_eq!(view.next_session.as_deref(), Some("b（手动优先级）"));
+        assert_eq!(view.next_session.as_deref(), Some("c（5 小时满额优先）"));
     }
 
     #[test]
-    fn one_full_window_or_stale_or_failed_usage_cannot_promote_account() {
+    fn ordinary_quota_prefers_weekly_then_five_hours_then_manual_order() {
+        let f = Fixture::new();
+        f.accounts(&["a", "b", "c", "d", "e"]);
+        f.usage("a", 100.0, 0.0);
+        f.usage("b", 1.0, 20.01);
+        f.usage("c", 80.0, 20.0);
+        f.usage("d", 70.0, 20.0);
+        f.usage("e", 70.0, 20.0);
+        assert_eq!(f.0.next_account(&mut HashSet::new()).unwrap().unwrap().name, "d");
+        let view = PoolView::from(f.0.configure(None).unwrap());
+        assert_eq!(view.next_session.as_deref(), Some("d（先比周额度，再比 5 小时额度）"));
+    }
+
+    #[test]
+    fn missing_stale_or_failed_usage_keeps_manual_fallback_without_full_priority() {
         let f = Fixture::new();
         f.accounts(&["a", "b", "c", "d", "e", "f"]);
-        f.usage("b", 0.0, 0.01);
+        f.usage("b", 5.0, 0.01);
         f.usage("c", 1.0, 0.0);
         for name in ["d", "e", "f"] {
             f.usage(name, 0.0, 0.0);
@@ -1107,9 +1180,14 @@ pub(crate) mod tests {
                 "e" => usage.checked_at -= 120,
                 _ => usage.error = Some("查询失败".into()),
             }
+            assert!(quota_used(&usage).is_none());
             crate::usage::put(home, usage);
         }
         assert_eq!(f.0.next_account(&mut HashSet::new()).unwrap().unwrap().name, "a");
+        let view = PoolView::from(f.0.configure(None).unwrap());
+        assert_eq!(view.next_session.as_deref(), Some("a（手动优先级）"));
+        f.usage("b", 0.0, 0.01);
+        assert_eq!(f.0.next_account(&mut HashSet::new()).unwrap().unwrap().name, "b");
     }
 
     #[test]
@@ -1119,6 +1197,8 @@ pub(crate) mod tests {
         f.usage("a", 13.0, 13.0);
         f.usage("b", 0.0, 0.0);
         f.usage("c", 0.0, 0.0);
+        f.0.remember_session("existing".into(), "a".into()).unwrap();
+        assert_eq!(f.0.select_account(&mut HashSet::new(), false, Some("existing")).unwrap().unwrap().name, "a");
         let mut tried = HashSet::new();
         assert_eq!(f.0.next_account(&mut tried).unwrap().unwrap().name, "b");
         f.0.mark_exhausted("b", Utc::now().timestamp() + 3600).unwrap();

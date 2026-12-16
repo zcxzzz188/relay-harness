@@ -655,6 +655,11 @@ pub struct StreamParseState {
     pub is_error_result: bool,
 }
 
+pub(crate) fn is_codex_final_message(item: &Value) -> bool {
+    item["phase"] == "final_answer"
+        && item.get("status").is_none_or(|status| status == "completed")
+}
+
 /// Parse one JSON line from `codex exec --json`.
 pub fn handle_codex_exec_json_line<F>(
     val: &Value,
@@ -737,6 +742,9 @@ pub fn handle_codex_exec_json_line<F>(
                 if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
                     let t = txt.trim();
                     if !t.is_empty() {
+                        if is_codex_final_message(item) && status == ProcessEventStatus::Done {
+                            state.final_response = Some(t.to_owned());
+                        }
                         state.last_assistant_text = Some(t.to_string());
                     }
                 }

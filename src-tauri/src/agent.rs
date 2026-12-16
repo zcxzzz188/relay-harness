@@ -198,6 +198,7 @@ pub type WatchdogJudgeCallback = Arc<
 
 #[derive(Clone, Default)]
 pub struct StepHooks {
+    pub reported_model: Arc<std::sync::Mutex<Option<String>>>,
     pub quota_wait: Arc<std::sync::Mutex<Option<crate::quota::QuotaWait>>>,
     pub quota_retry: Option<crate::quota::QuotaWait>,
     pub on_event: Option<EventCallback>,
@@ -994,6 +995,8 @@ fn cleanup_spec_temp_files(spec: &InvocationSpec) {
 
 #[derive(Debug, Clone)]
 pub struct AgentRunResult {
+    /// Only a parsed agent response may be projected to the mobile result API.
+    pub(crate) has_final_reply: bool,
     pub output: String,
     pub used_fallback_model: bool,
     pub notes: Vec<String>,
@@ -1336,6 +1339,14 @@ fn codex_response_model(response: &Value) -> Option<&str> {
     response.pointer("/result/model").and_then(Value::as_str).filter(|m| !m.trim().is_empty())
 }
 
+fn acp_reported_model(result: &Value) -> Option<String> {
+    result.pointer("/models/currentModelId")
+        .or_else(|| result.get("currentModelId"))
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+        .map(str::to_owned)
+}
+
 fn model_context(prompt: &str, actual: Option<&str>) -> String {
     format!("本次会话实际执行模型：{}\n{prompt}", actual.unwrap_or("未提供"))
 }
@@ -1673,6 +1684,7 @@ fn build_invocation(
 }
 
 struct SpawnOutput {
+    has_final_reply: bool,
     success: bool,
     text: String,
     stderr: String,
@@ -1740,6 +1752,7 @@ fn reconcile_step_artifacts(
         Ok(note) => {
             hooks.emit_log(format!("[产出验收] {note}"));
             let mut output = result.unwrap_or_else(|error| SpawnOutput {
+                has_final_reply: false,
                 success: false,
                 text: String::new(),
                 stderr: error,
@@ -1748,6 +1761,7 @@ fn reconcile_step_artifacts(
                 watchdog_notes: Vec::new(),
             });
             if recovery {
+                output.has_final_reply = false;
                 output.watchdog_notes.push(format!(
                     "{note}；进程/协议异常独立记录：{} {}",
                     output.stderr, output.text
@@ -1774,6 +1788,7 @@ fn verified_report_overrides_nonzero_exit_but_never_cancellation() {
     let fixture = crate::artifact_acceptance::tests::fixture();
     let failed = || {
         Ok(SpawnOutput {
+            has_final_reply: true,
             success: false,
             text: "失败字样：退出码 7，产出已生成".into(),
             stderr: "exit=7".into(),
@@ -1785,6 +1800,7 @@ fn verified_report_overrides_nonzero_exit_but_never_cancellation() {
     let recovered =
         reconcile_step_artifacts(Some(&fixture.gate), failed(), &StepHooks::default()).unwrap();
     assert!(recovered.success);
+    assert!(!recovered.has_final_reply);
     assert!(recovered
         .watchdog_notes
         .iter()
@@ -1897,6 +1913,7 @@ async fn spawn_and_capture(
         });
     }
     let wd_ctx = WatchdogRunContext::new(task_description.to_string());
+    *hooks.reported_model.lock().unwrap() = None;
     if let Some(callback) = &hooks.on_execution_config {
         callback(spec.effective_model.clone(), spec.effective_effort.clone());
     }
@@ -2113,18 +2130,9 @@ async fn spawn_stream_cli(
         None
     };
 
-    let text = match agent {
-        AgentKind::Gpt => codex_file_text
-            .or(state.final_response)
-            .or(state.last_assistant_text)
-            .unwrap_or_else(|| {
-                parse_cli_structured_output(agent, &raw_stdout, None).0
-            }),
-        AgentKind::DeepSeek | AgentKind::Gemini => state
-            .final_response
-            .or(state.last_assistant_text)
-            .unwrap_or_else(|| parse_cli_structured_output(agent, &raw_stdout, None).0),
-    };
+    let (text, has_final_reply) = response_or_diagnostics(
+        agent, state.final_response, state.last_assistant_text, codex_file_text, &raw_stdout,
+    );
 
     let sid = state
         .native_session_id
@@ -2143,6 +2151,7 @@ async fn spawn_stream_cli(
     process_events.extend(wd_ctx.take_watchdog_events());
 
     Ok(SpawnOutput {
+        has_final_reply,
         success: status.success() && !state.is_error_result && diagnostic_lines.is_empty(),
         text: text.trim().to_string(),
         stderr: if diagnostic_lines.is_empty() { stderr } else { format!("{stderr}\n{}", diagnostic_lines.join("\n")) },
@@ -2379,15 +2388,15 @@ async fn spawn_claude_interactive(
     };
 
     let raw_stdout = raw_stdout_lines.join("\n");
-    let text = state
-        .final_response
-        .or(state.last_assistant_text)
-        .unwrap_or_else(|| parse_cli_structured_output(AgentKind::DeepSeek, &raw_stdout, None).0);
+    let (text, has_final_reply) = response_or_diagnostics(
+        AgentKind::DeepSeek, state.final_response, state.last_assistant_text, None, &raw_stdout,
+    );
 
     let mut process_events = collector.into_events();
     process_events.extend(wd_ctx.take_watchdog_events());
 
     Ok(SpawnOutput {
+        has_final_reply,
         success: status.success() && !state.is_error_result,
         text: text.trim().to_string(),
         stderr,
@@ -2395,6 +2404,57 @@ async fn spawn_claude_interactive(
         process_events,
         watchdog_notes: wd_ctx.take_action_notes(),
     })
+}
+
+// Text emitted before a tool call or thinking event may include progress.
+// Preserve the complete buffer for the desktop only when that happens.
+#[derive(Default)]
+pub(crate) struct AcpReply {
+    pub(crate) text: String,
+    mixed: bool,
+}
+
+impl AcpReply {
+    pub(crate) fn update(&mut self, kind: &str, update: &Value) {
+        match kind {
+            "agent_message_chunk" => {
+                if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
+                    self.mixed |= !text.is_empty() && update["phase"] != "final_answer";
+                    self.text.push_str(text);
+                }
+            }
+            "agent_thought_chunk" | "tool_call" | "tool_call_update" => {
+                self.mixed |= !self.text.trim().is_empty();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn verified(&self, response: &Value) -> bool {
+        !self.mixed && !self.text.trim().is_empty() && response["result"]["stopReason"] == "end_turn"
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mobile_acp_excludes_unfinished_and_mixed_messages() {
+    let mut reply = AcpReply::default();
+    let end = json!({"result":{"stopReason":"end_turn"}});
+    let chunk = json!({"content":{"text":"消息"}});
+    reply.update("agent_message_chunk", &chunk);
+    assert!(!reply.verified(&json!({"result":{}})));
+    assert!(!reply.verified(&end));
+    let mut reply = AcpReply::default();
+    let chunk = json!({"phase":"final_answer","content":{"text":"消息"}});
+    reply.update("agent_message_chunk", &chunk);
+    assert!(reply.verified(&end));
+    reply.update("tool_call", &Value::Null);
+    reply.update("agent_message_chunk", &chunk);
+    assert_eq!(reply.text, "消息消息");
+    assert!(!reply.verified(&end));
+    let mut progress = AcpReply::default();
+    progress.update("agent_message_chunk", &json!({"phase":"commentary","content":{"text":"进度"}}));
+    assert!(!progress.verified(&end));
 }
 
 /// Interactive streaming runner for Gemini via `agy acp` (JSON-RPC 2.0 over stdio).
@@ -2453,12 +2513,11 @@ async fn spawn_agy_acp(
 
     let mut collector = ProcessEventCollector::new();
     let mut session_id: Option<String> = None;
-    let mut message_buf = String::new();
+    let mut reply = AcpReply::default();
     let mut current_thought_id: Option<String> = None;
     let mut prompt_succeeded = false;
+    let mut has_final_reply = false;
     let mut rpc_error: Option<String> = None;
-    let mut actual_model: Option<String> = None;
-    let mut pending_model: Option<String> = None;
     let prompt_text = spec.stdin_prompt.as_deref().unwrap_or("").to_string();
     let wd_str = workdir.display().to_string();
     let stdout_opt = child.stdout.take();
@@ -2565,6 +2624,7 @@ async fn spawn_agy_acp(
                             .get("sessionUpdate")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        reply.update(upd_type, upd);
                         match upd_type {
                             "agent_thought_chunk" => {
                                 if let Some(txt) = upd
@@ -2583,13 +2643,6 @@ async fn spawn_agy_acp(
                             }
                             "agent_message_chunk" => {
                                 current_thought_id = None;
-                                if let Some(txt) = upd
-                                    .get("content")
-                                    .and_then(|c| c.get("text"))
-                                    .and_then(|t| t.as_str())
-                                {
-                                    message_buf.push_str(txt);
-                                }
                             }
                             "tool_call" | "tool_call_update" => {
                                 current_thought_id = None;
@@ -2676,10 +2729,11 @@ async fn spawn_agy_acp(
                                 hooks.emit_native_session_id(&sid);
                             }
                             session_id = Some(sid.clone());
-                            actual_model = res.pointer("/models/currentModelId").and_then(Value::as_str).map(str::to_string);
+                            let actual_model = acp_reported_model(res);
+                            *hooks.reported_model.lock().unwrap()=actual_model.clone();
                             let chosen_model = acp_model_selection(res, spec, hooks, &wd_for_read);
                             if let Some(mid) = chosen_model {
-                                pending_model = Some(mid.clone());
+                                *hooks.reported_model.lock().unwrap() = None;
                                 write_json_line(
                                     &mut stdin,
                                     &json!({
@@ -2721,10 +2775,11 @@ async fn spawn_agy_acp(
                                 hooks.emit_native_session_id(&sid);
                             }
                             session_id = Some(sid.clone());
-                            actual_model = res.pointer("/models/currentModelId").and_then(Value::as_str).map(str::to_string);
+                            let actual_model = acp_reported_model(res);
+                            *hooks.reported_model.lock().unwrap()=actual_model.clone();
                             let chosen_model = acp_model_selection(res, spec, hooks, &wd_for_read);
                             if let Some(mid) = chosen_model {
-                                pending_model = Some(mid.clone());
+                                *hooks.reported_model.lock().unwrap() = None;
                                 write_json_line(
                                     &mut stdin,
                                     &json!({
@@ -2756,7 +2811,8 @@ async fn spawn_agy_acp(
                                 rpc_error = Some(format!("agy acp session/set_model 失败: {err}"));
                                 break;
                             }
-                            actual_model = pending_model.take();
+                            let actual_model = acp_reported_model(&val["result"]);
+                            *hooks.reported_model.lock().unwrap()=actual_model.clone();
                             record_model_audit(hooks, &wd_for_read,
                                 model_audit_note(spec, actual_model.as_deref(), None));
                             let sid = session_id.clone().unwrap_or_default();
@@ -2779,6 +2835,7 @@ async fn spawn_agy_acp(
                                 rpc_error = Some(format!("agy acp 执行失败: {err}"));
                             } else {
                                 prompt_succeeded = true;
+                                has_final_reply = reply.verified(&val);
                             }
                             break;
                         }
@@ -2836,6 +2893,7 @@ async fn spawn_agy_acp(
 
     if let Some(err) = rpc_error {
         return Ok(SpawnOutput {
+            has_final_reply: false,
             success: false,
             text: err,
             stderr,
@@ -2846,8 +2904,9 @@ async fn spawn_agy_acp(
     }
 
     Ok(SpawnOutput {
+        has_final_reply,
         success: prompt_succeeded,
-        text: message_buf.trim().to_string(),
+        text: reply.text.trim().to_string(),
         stderr,
         native_session_id: session_id,
         process_events,
@@ -2942,8 +3001,7 @@ async fn spawn_codex_app_server(
 
     let mut collector = ProcessEventCollector::new();
     let mut thread_id: Option<String> = None;
-    let mut final_answer_text: Option<String> = None;
-    let mut last_agent_text: Option<String> = None;
+    let mut reply = CodexReply::default();
     let mut turn_succeeded = false;
     let mut rpc_error: Option<String> = None;
     let wd_str = workdir.display().to_string();
@@ -3135,8 +3193,7 @@ async fn spawn_codex_app_server(
                                         is_completed,
                                         workdir,
                                         &mut collector,
-                                        &mut final_answer_text,
-                                        &mut last_agent_text,
+                                        &mut reply,
                                         hooks,
                                         &wd_for_read,
                                     );
@@ -3148,23 +3205,7 @@ async fn spawn_codex_app_server(
                                 hooks.emit_log(format!("[协议终态] codex turn/completed：status={st}；error={}", turn.get("error").unwrap_or(&Value::Null)));
                                 if st == "completed" {
                                     turn_succeeded = true;
-                                    if let Some(items) = turn.get("items").and_then(|v| v.as_array())
-                                    {
-                                        for item in items {
-                                            if item.get("type").and_then(|v| v.as_str())
-                                                == Some("agentMessage")
-                                            {
-                                                if let Some(txt) =
-                                                    item.get("text").and_then(|v| v.as_str())
-                                                {
-                                                    let t = txt.trim();
-                                                    if !t.is_empty() {
-                                                        last_agent_text = Some(t.to_string());
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                    reply.completed_turn(turn);
                                 } else {
                                     let err_msg = turn
                                         .get("error")
@@ -3248,6 +3289,7 @@ async fn spawn_codex_app_server(
                             thread_id = Some(tid.clone());
 
                             let actual_model = codex_response_model(&val);
+                            *hooks.reported_model.lock().unwrap()=actual_model.map(str::to_owned);
                             record_model_audit(hooks, &wd_for_read,
                                 model_audit_note(spec, actual_model, None));
                             let mut input_items =
@@ -3346,6 +3388,7 @@ async fn spawn_codex_app_server(
             format!("{stderr}\n{err}")
         } else { stderr };
         return Ok(SpawnOutput {
+            has_final_reply: false,
             success: false,
             text: err,
             stderr,
@@ -3355,10 +3398,11 @@ async fn spawn_codex_app_server(
         });
     }
 
-    let text = final_answer_text.or(last_agent_text).unwrap_or_default();
+    let (text, has_final_reply) = reply.finish(turn_succeeded);
     Ok(SpawnOutput {
+        has_final_reply,
         success: turn_succeeded,
-        text: text.trim().to_string(),
+        text,
         stderr,
         native_session_id: thread_id,
         process_events,
@@ -3366,14 +3410,46 @@ async fn spawn_codex_app_server(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+pub(crate) struct CodexReply {
+    final_text: Option<String>,
+    last_text: Option<String>,
+}
+
+impl CodexReply {
+    pub(crate) fn completed_item(&mut self, item: &Value) {
+        if item["type"] != "agentMessage" {
+            return;
+        }
+        let Some(text) = item["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
+            return;
+        };
+        if stream_parser::is_codex_final_message(item) {
+            self.final_text = Some(text.to_owned());
+        }
+        self.last_text = Some(text.to_owned());
+    }
+
+    pub(crate) fn completed_turn(&mut self, turn: &Value) {
+        if let Some(items) = turn["items"].as_array() {
+            for item in items {
+                self.completed_item(item);
+            }
+        }
+    }
+
+    pub(crate) fn finish(self, succeeded: bool) -> (String, bool) {
+        let verified = succeeded && self.final_text.is_some();
+        (self.final_text.or(self.last_text).unwrap_or_default(), verified)
+    }
+}
+
 fn handle_codex_app_item(
     item: &Value,
     is_completed: bool,
     workdir: &Path,
     collector: &mut ProcessEventCollector,
-    final_answer_text: &mut Option<String>,
-    last_agent_text: &mut Option<String>,
+    reply: &mut CodexReply,
     hooks: &StepHooks,
     wd_ctx: &WatchdogRunContext,
 ) {
@@ -3404,15 +3480,7 @@ fn handle_codex_app_item(
     match item_type {
         "agentMessage" => {
             if is_completed {
-                if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
-                    let t = txt.trim();
-                    if !t.is_empty() {
-                        if item.get("phase").and_then(|v| v.as_str()) == Some("final_answer") {
-                            *final_answer_text = Some(t.to_string());
-                        }
-                        *last_agent_text = Some(t.to_string());
-                    }
-                }
+                reply.completed_item(item);
             }
         }
         "reasoning" => {
@@ -3600,6 +3668,59 @@ fn handle_codex_app_item(
             hooks.emit_event(upserted);
         }
         _ => {}
+    }
+}
+
+// Preserve desktop fallbacks, but do not export unverified stdout or stderr as a reply.
+fn response_or_diagnostics(
+    agent: AgentKind,
+    final_response: Option<String>,
+    last: Option<String>,
+    output_file: Option<String>,
+    raw: &str,
+) -> (String, bool) {
+    if agent == AgentKind::Gpt {
+        // The last-message file alone carries no phase. Check the actual desktop text.
+        let text = output_file.or(last);
+        let verified = final_response.as_deref().is_some_and(|s| {
+            !s.trim().is_empty() && text.as_deref() == Some(s)
+        });
+        return (text.unwrap_or_else(|| parse_cli_structured_output(agent, raw, None).0), verified);
+    }
+    let verified = final_response.as_ref().is_some_and(|s| !s.trim().is_empty());
+    let text = final_response.or(last).unwrap_or_else(|| parse_cli_structured_output(agent, raw, None).0);
+    (text, verified)
+}
+
+#[cfg(test)]
+#[test]
+fn mobile_result_excludes_cli_fallbacks() {
+    for agent in AgentKind::all() {
+        let raw = r#"{"type":"tool_use","command":"DO_NOT_SEND"}"#;
+        assert_eq!(response_or_diagnostics(agent, None, None, None, raw), (raw.into(), false));
+        assert!(!response_or_diagnostics(agent, Some(" ".into()), None, None, raw).1);
+        assert_eq!(response_or_diagnostics(agent, None, Some("进度".into()), None, raw), ("进度".into(), false));
+        assert_eq!(response_or_diagnostics(agent, Some("完成".into()), Some("完成".into()), None, raw), ("完成".into(), true));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mobile_codex_exec_requires_verified_phase_and_matching_text() {
+    for (phase, file, expected) in [
+        (Value::Null, "消息", false),
+        (json!("commentary"), "消息", false),
+        (json!("final_answer"), "其他内容", false),
+        (json!("final_answer"), "消息", true),
+    ] {
+        let mut state = crate::stream_parser::StreamParseState::default();
+        let event = json!({"type":"item.completed","item":{"type":"agent_message","phase":phase,"text":"消息"}});
+        crate::stream_parser::handle_codex_exec_json_line(
+            &event, Path::new("."), &mut ProcessEventCollector::new(), &mut state, &mut |_| {},
+        );
+        assert_eq!(response_or_diagnostics(
+            AgentKind::Gpt, state.final_response, state.last_assistant_text, Some(file.into()), "",
+        ), (file.to_owned(), expected));
     }
 }
 
@@ -4183,6 +4304,7 @@ where
                     out.stderr
                 };
                 return Ok(AgentRunResult {
+                    has_final_reply: out.has_final_reply,
                     output: final_out,
                     used_fallback_model: false,
                     notes: out.watchdog_notes,
@@ -4255,6 +4377,7 @@ where
             primary_out.stderr
         };
         return Ok(AgentRunResult {
+            has_final_reply: primary_out.has_final_reply,
             output: final_out,
             used_fallback_model: false,
             notes: primary_out.watchdog_notes,
@@ -4314,6 +4437,7 @@ where
             )];
             notes.extend(ef_out.watchdog_notes);
             return Ok(AgentRunResult {
+                has_final_reply: ef_out.has_final_reply,
                 output: final_out,
                 used_fallback_model: false,
                 notes,
@@ -4387,6 +4511,7 @@ where
             let mut notes = vec![note];
             notes.extend(fb_out.watchdog_notes);
             return Ok(AgentRunResult {
+                has_final_reply: fb_out.has_final_reply,
                 output: final_out,
                 used_fallback_model: true,
                 notes,
@@ -4879,6 +5004,13 @@ while ($line = [Console]::ReadLine()) {
                 assert!(notes[0].contains("gemini-real"));
             }
         }
+    }
+
+    #[test]
+    fn mobile_acp_set_model_ack_is_not_a_model_report() {
+        assert_eq!(acp_reported_model(&json!({})), None);
+        assert_eq!(acp_reported_model(&json!({"modelId":"requested"})), None);
+        assert_eq!(acp_reported_model(&json!({"models":{"currentModelId":"actual"}})).as_deref(), Some("actual"));
     }
 
     #[test]

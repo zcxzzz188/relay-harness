@@ -1,0 +1,64 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #f6f8fb;
+  color: #15243d;
+  font: 16px/1.6 system-ui, sans-serif;
+}
+.mobile-shell {
+  min-height: 100vh;
+  min-height: 100dvh;
+  max-width: 32rem;
+  margin: auto;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  display: flex;
+  flex-direction: column;
+}
+header, nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+header { padding: 20px; font-size: 21px; }
+.status {
+  padding: 3px 12px;
+  border-radius: 20px;
+  background: #e8edf4;
+  color: #485972;
+  font-size: 14px;
+}
+main { margin: auto 0; text-align: center; padding: 24px 20px 48px; }
+.devices {
+  width: min(62%, 224px);
+  stroke: #315d9f;
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+h1 { font-size: 26px; margin: 20px 0 8px; }
+p { font-size: 15px; color: #54657e; margin: 0 0 28px; }
+button { border: 0; background: none; font: inherit; }
+main button {
+  border-radius: 12px;
+  width: min(100%, 300px);
+  min-height: 48px;
+  background: #dde6f3;
+  color: #536581;
+}
+main button:not(:disabled) { color: #fff; background: #23559f; }
+main button + button { margin-top: 10px; }
+.check-code { display: block; margin: 10px 0; font-size: 22px; letter-spacing: 2px; }
+small { display: block; margin-top: 14px; color: #62728b; }
+nav {
+  background: white;
+  border-top: 1px solid #dfe5ed;
+  padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+  font-size: 14px;
+}
+nav > * { flex: 1; text-align: center; line-height: 44px; color: #718096; }
+nav a {
+  background: #e6effe;
+  color: #194f9b;
+  font-weight: 600;
+  text-decoration: none;
+  border-radius: 12px;
+}

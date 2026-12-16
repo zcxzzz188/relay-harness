@@ -1,328 +1,59 @@
+#[cfg(desktop)]
 pub mod agent;
+#[cfg(desktop)]
 pub mod artifact_acceptance;
+#[cfg(desktop)]
 pub mod capabilities;
+#[cfg(desktop)]
 pub mod codex_accounts;
+#[cfg(desktop)]
 pub mod config;
+#[cfg(desktop)]
 pub mod context;
+#[cfg(desktop)]
 pub mod dispatch_fallback;
+#[cfg(desktop)]
 pub mod done_bundle;
+#[cfg(desktop)]
 pub mod mail;
+#[cfg(desktop)]
 pub mod models;
+#[cfg(desktop)]
 pub mod parser;
+#[cfg(desktop)]
 pub mod router;
+#[cfg(desktop)]
 pub mod quota;
+#[cfg(desktop)]
 pub mod runner;
+#[cfg(desktop)]
 pub mod semantic_router;
+#[cfg(desktop)]
 pub mod stream_parser;
+#[cfg(desktop)]
 pub mod watchdog;
+#[cfg(desktop)]
 pub mod usage;
 
-#[test]
-fn production_context_embeds_frontend_assets() {
-    assert!(!tauri::is_dev(), "默认构建必须启用生产协议");
-    let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
-    assert!(context.assets().get(&"index.html".into()).is_some());
-    assert!(context.assets().iter().any(|(key, _)| key.ends_with(".js")));
-}
+pub mod mobile_protocol;
+#[cfg(desktop)]
+mod mobile_access;
 
-use std::collections::HashMap;
-use std::fs;
-use tauri::{Manager, State};
+#[cfg(desktop)]
+mod desktop;
+#[cfg(desktop)]
+pub use desktop::run;
 
-use crate::models::{
-    AgentKind, AgentModelSelection, AppConfig, AppSnapshot, AttachmentUpload, ModelSettingsPayload,
-    SaveModelResult, SemanticRouterConfig, SendMessageResult,
-};
-use crate::runner::AppController;
+#[cfg(target_os = "android")]
+mod android_connection;
 
-#[tauri::command]
-fn get_snapshot(controller: State<'_, AppController>) -> AppSnapshot {
-    controller.initial_snapshot()
-}
-
-#[tauri::command]
-async fn get_session_messages(
-    controller: State<'_, AppController>,
-    session_id: String,
-) -> Result<Vec<models::ChatMessage>, String> {
-    let controller = controller.inner().clone();
-    tokio::task::spawn_blocking(move || controller.get_session_messages_snapshot(&session_id))
-        .await.map_err(|e| format!("读取会话失败：{e}"))
-}
-
-#[tauri::command]
-fn save_settings(
-    controller: State<'_, AppController>,
-    config: AppConfig,
-) -> Result<AppSnapshot, String> {
-    controller.update_config(config)
-}
-
-#[tauri::command]
-async fn codex_account_pool(action: Option<codex_accounts::PoolAction>, refresh: Option<bool>) -> Result<codex_accounts::PoolView, String> {
-    let store = codex_accounts::AccountStore::current();
-    let worker = store.clone();
-    tokio::task::spawn_blocking(move || worker.configure(action))
-        .await.map_err(|e| format!("账号池操作失败：{e}"))??;
-    if refresh.unwrap_or(false) {
-        let (accounts, _) = tokio::join!(store.refresh_usage(true), usage::refresh_gemini(true));
-        accounts?;
-    }
-    store.configure(None).map(Into::into)
-}
-
-#[tauri::command]
-async fn start_codex_account_login(name: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || codex_accounts::AccountStore::current().start_login(&name))
-        .await.map_err(|e| format!("登录终端操作失败：{e}"))?
-}
-
-#[tauri::command]
-async fn probe_codex_account(name: String) -> Result<codex_accounts::ProbeResult, String> {
-    codex_accounts::AccountStore::current().probe(&name).await
-}
-
-#[tauri::command]
-fn send_chat_message(
-    controller: State<'_, AppController>,
-    session_id: Option<String>,
-    new_session_title: Option<String>,
-    new_session_allowed_agents: Option<Vec<AgentKind>>,
-    new_session_project_id: Option<String>,
-    content: String,
-    selected_agent: Option<String>,
-    attachments: Option<Vec<AttachmentUpload>>,
-) -> Result<SendMessageResult, String> {
-    controller.send_user_chat(
-        session_id,
-        new_session_title,
-        new_session_allowed_agents,
-        new_session_project_id,
-        content,
-        selected_agent,
-        attachments.unwrap_or_default(),
-    )
-}
-
-#[tauri::command]
-fn delete_session(
-    controller: State<'_, AppController>,
-    session_id: String,
-) -> Result<AppSnapshot, String> {
-    controller.delete_session(&session_id)
-}
-
-#[tauri::command]
-async fn pick_folder() -> Result<Option<String>, String> {
-    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
-        .await
-        .map_err(|e| format!("打开文件夹选择框失败: {e}"))?;
-    Ok(picked.map(|p| p.display().to_string()))
-}
-
-#[tauri::command]
-fn add_project(
-    controller: State<'_, AppController>,
-    path: String,
-    name: Option<String>,
-) -> Result<AppSnapshot, String> {
-    controller.add_project(path, name)
-}
-
-#[tauri::command]
-fn rename_project(
-    controller: State<'_, AppController>,
-    project_id: String,
-    name: String,
-) -> Result<AppSnapshot, String> {
-    controller.rename_project(&project_id, name)
-}
-
-#[tauri::command]
-fn delete_project(
-    controller: State<'_, AppController>,
-    project_id: String,
-) -> Result<AppSnapshot, String> {
-    controller.delete_project(&project_id)
-}
-
-#[tauri::command]
-fn set_session_project(
-    controller: State<'_, AppController>,
-    session_id: String,
-    project_id: Option<String>,
-) -> Result<AppSnapshot, String> {
-    controller.set_session_project(&session_id, project_id)
-}
-
-#[tauri::command]
-fn respond_approval(
-    controller: State<'_, AppController>,
-    request_id: String,
-    approved: bool,
-) -> Result<(), String> {
-    controller.respond_approval(&request_id, approved)
-}
-
-#[tauri::command]
-fn interrupt_session(
-    controller: State<'_, AppController>,
-    session_id: String,
-) -> Result<AppSnapshot, String> {
-    controller.interrupt_session(&session_id)
-}
-
-#[tauri::command]
-fn stop_quota_recovery(
-    controller: State<'_, AppController>,
-    session_id: String,
-    task_id: String,
-    cancel: bool,
-) -> Result<AppSnapshot, String> {
-    controller.stop_quota_recovery(&session_id, &task_id, cancel)
-}
-
-#[tauri::command]
-fn takeover_paused_task(
-    controller: State<'_, AppController>,
-    session_id: String,
-    task_id: String,
-    agent: AgentKind,
-    model_override: Option<String>,
-    effort_override: Option<String>,
-    extra_instruction: Option<String>,
-) -> Result<AppSnapshot, String> {
-    controller.takeover_paused_task(
-        session_id,
-        task_id,
-        agent,
-        model_override,
-        effort_override,
-        extra_instruction,
-    )
-}
-
-#[tauri::command]
-fn read_attachment_data_url(file_path: String) -> Result<String, String> {
-    let valid_path = runner::validate_attachment_path(&file_path)?;
-    let bytes = fs::read(&valid_path).map_err(|e| format!("读取附件失败: {e}"))?;
-    let file_name = valid_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let mime = context::guess_mime_type(file_name, "");
-    let b64 = context::encode_base64(&bytes);
-    Ok(format!("data:{mime};base64,{b64}"))
-}
-
-#[tauri::command]
-fn open_attachment(file_path: String) -> Result<(), String> {
-    let valid_path = runner::validate_attachment_path(&file_path)?;
-    #[cfg(windows)]
-    {
-        // Use explorer.exe instead of cmd /C start to avoid RUNASADMIN os error 740 on cmd.exe
-        std::process::Command::new("explorer.exe")
-            .arg(&valid_path)
-            .spawn()
-            .map_err(|e| format!("打开文件失败: {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        std::process::Command::new(opener)
-            .arg(&valid_path)
-            .spawn()
-            .map_err(|e| format!("打开文件失败: {e}"))?;
-        Ok(())
-    }
-}
-
-#[tauri::command]
-async fn get_model_settings(
-    controller: State<'_, AppController>,
-    refresh: bool,
-) -> Result<ModelSettingsPayload, String> {
-    Ok(controller.get_model_settings(refresh).await)
-}
-
-#[tauri::command]
-fn save_model_settings(
-    controller: State<'_, AppController>,
-    selections: HashMap<String, AgentModelSelection>,
-    semantic_router: Option<SemanticRouterConfig>,
-    watchdog_enabled: Option<bool>,
-    llm_parser_fallback_enabled: Option<bool>,
-) -> Result<SaveModelResult, String> {
-    controller.save_model_settings(
-        selections,
-        semantic_router,
-        watchdog_enabled,
-        llm_parser_fallback_enabled,
-    )
-}
-
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg(mobile)]
+#[tauri::mobile_entry_point]
 pub fn run() {
-    std::panic::set_hook(Box::new(|info| {
-        let log_path = config::resolve_data_dir().join("harness_panic.log");
-        let msg = format!(
-            "[{}] PANIC: {}\n",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-            info
-        );
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
-    }));
-
-    // Load agent-roles.json once at startup
-    let _ = router::get_roles_config();
-
-    tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .setup(|app| {
-            let controller = AppController::new(app.handle().clone());
-            controller.start_poller();
-            controller.start_quota_recovery();
-            controller.resume_pending_done_emails();
-            controller.start_initial_capability_probe();
-            app.manage(controller);
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-            Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![
-            get_snapshot,
-            get_session_messages,
-            save_settings,
-            codex_account_pool,
-            start_codex_account_login,
-            probe_codex_account,
-            send_chat_message,
-            delete_session,
-            pick_folder,
-            add_project,
-            rename_project,
-            delete_project,
-            set_session_project,
-            respond_approval,
-            interrupt_session,
-            stop_quota_recovery,
-            takeover_paused_task,
-            read_attachment_data_url,
-            open_attachment,
-            get_model_settings,
-            save_model_settings
-        ])
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = android_connection::install(builder);
+    builder
         .run(tauri::generate_context!())
-        .expect("error while running Harness Tauri application");
+        .expect("error while running Harness mobile");
 }

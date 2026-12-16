@@ -118,17 +118,26 @@ pub fn get_roles_config() -> RolesConfig {
 }
 
 pub fn reload_roles_config() -> RolesConfig {
+    let mut guard = roles_lock().write().unwrap();
     let fresh = load_roles_config_from_disk();
-    {
-        let mut guard = roles_lock().write().unwrap();
-        *guard = fresh.clone();
-    }
+    *guard = fresh.clone();
     fresh
+}
+
+pub(crate) const SETTINGS_CONFLICT: &str = "模型设置已变化，请重新加载后确认";
+
+pub(crate) fn settings_revision(cfg: &RolesConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let fields = (&cfg.agents, &cfg.semantic_router, cfg.watchdog_enabled, cfg.llm_parser_fallback_enabled);
+    format!("{:x}", Sha256::digest(serde_json::to_vec(&fields).unwrap()))
 }
 
 /// Read current per-agent `{ model, effort, available_efforts }` directly from `agent-roles.json`.
 pub fn get_model_selections() -> HashMap<String, AgentModelSelection> {
-    let cfg = reload_roles_config();
+    selections(reload_roles_config())
+}
+
+pub(crate) fn selections(cfg: RolesConfig) -> HashMap<String, AgentModelSelection> {
     let mut out = HashMap::new();
     for entry in cfg.agents {
         out.insert(
@@ -159,7 +168,7 @@ pub fn get_llm_parser_fallback_enabled() -> bool {
     get_roles_config().llm_parser_fallback_enabled
 }
 
-fn normalize_semantic_router_config(raw: &SemanticRouterConfig) -> SemanticRouterConfig {
+pub(crate) fn normalize_semantic_router_config(raw: &SemanticRouterConfig) -> SemanticRouterConfig {
     let agent = match raw.agent.trim().to_ascii_lowercase().as_str() {
         "gemini" | "agy" => "Gemini".to_string(),
         "gpt" | "codex" => "GPT".to_string(),
@@ -185,7 +194,7 @@ fn normalize_semantic_router_config(raw: &SemanticRouterConfig) -> SemanticRoute
 pub fn save_model_selections(
     selections: &HashMap<String, AgentModelSelection>,
 ) -> Result<RolesConfig, String> {
-    save_model_and_router_settings(selections, None, None, None)
+    save_model_and_router_settings(selections, None, None, None, &settings_revision(&reload_roles_config()))
 }
 
 pub fn save_model_and_router_settings(
@@ -193,15 +202,28 @@ pub fn save_model_and_router_settings(
     semantic_router: Option<&SemanticRouterConfig>,
     watchdog_enabled: Option<bool>,
     llm_parser_fallback_enabled: Option<bool>,
+    expected: &str,
 ) -> Result<RolesConfig, String> {
-    save_model_selections_to(
-        &resolve_roles_json_path(),
-        selections,
-        semantic_router,
-        watchdog_enabled,
-        llm_parser_fallback_enabled,
-    )?;
-    Ok(reload_roles_config())
+    let mut guard = roles_lock().write().map_err(|_| "模型设置暂不可用")?;
+    let path = resolve_roles_json_path();
+    let updated = checked_save(&path, expected, selections, semantic_router, watchdog_enabled, llm_parser_fallback_enabled)?;
+    *guard = updated.clone();
+    Ok(updated)
+}
+
+fn checked_save(
+    path: &Path, expected: &str, selections: &HashMap<String, AgentModelSelection>,
+    semantic_router: Option<&SemanticRouterConfig>, watchdog: Option<bool>, fallback: Option<bool>,
+) -> Result<RolesConfig, String> {
+    let current: RolesConfig = serde_json::from_slice(&fs::read(path).map_err(|_| "模型配置读取失败")?)
+        .map_err(|_| "模型配置不可解析，请回桌面核实")?;
+    if expected != settings_revision(&current) {
+        return Err(SETTINGS_CONFLICT.into());
+    }
+    if selections.keys().any(|key| current.agents.iter().filter(|a| &a.name == key).count() != 1) {
+        return Err("模型配置缺失或重复".into());
+    }
+    write_selections(path, current, selections, semantic_router, watchdog, fallback)
 }
 
 pub fn save_model_selections_to(
@@ -211,6 +233,19 @@ pub fn save_model_selections_to(
     watchdog_enabled: Option<bool>,
     llm_parser_fallback_enabled: Option<bool>,
 ) -> Result<(), String> {
+    let current = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "模型配置不可解析")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::from_str(EMBEDDED_ROLES_JSON).unwrap(),
+        Err(_) => return Err("模型配置读取失败".into()),
+    };
+    write_selections(path, current, selections, semantic_router, watchdog_enabled, llm_parser_fallback_enabled).map(drop)
+}
+
+fn write_selections(
+    path: &Path, mut cfg: RolesConfig, selections: &HashMap<String, AgentModelSelection>,
+    semantic_router: Option<&SemanticRouterConfig>, watchdog_enabled: Option<bool>,
+    llm_parser_fallback_enabled: Option<bool>,
+) -> Result<RolesConfig, String> {
     for (agent_name, sel) in selections {
         if sel.model.trim().is_empty() {
             return Err(format!("{agent_name} 的模型名不能为空"));
@@ -224,13 +259,6 @@ pub fn save_model_selections_to(
             return Err("路由模型名不能为空".to_string());
         }
     }
-
-    let mut cfg = if let Ok(content) = fs::read_to_string(path) {
-        serde_json::from_str::<RolesConfig>(&content)
-            .unwrap_or_else(|_| serde_json::from_str(EMBEDDED_ROLES_JSON).unwrap())
-    } else {
-        serde_json::from_str::<RolesConfig>(EMBEDDED_ROLES_JSON).unwrap()
-    };
 
     for entry in &mut cfg.agents {
         if let Some(sel) = selections.get(&entry.name) {
@@ -264,7 +292,10 @@ pub fn save_model_selections_to(
     }
     let json = serde_json::to_string_pretty(&cfg)
         .map_err(|e| format!("序列化 agent-roles.json 失败: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("写入 agent-roles.json 失败: {e}"))
+    let pending = path.with_extension("json.tmp");
+    fs::write(&pending, json).and_then(|_| fs::rename(pending, path))
+        .map_err(|_| "模型配置保存失败")?;
+    Ok(cfg)
 }
 
 fn parse_agent_name(name: &str) -> Option<AgentKind> {
@@ -679,6 +710,59 @@ mod tests {
             Some(&[AgentKind::DeepSeek]),
         );
         assert_eq!(d2.agent, AgentKind::DeepSeek);
+    }
+
+    #[test]
+    fn desktop_gpt_and_router_edits_preserve_mobile_gemini_low() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("harness_roles_t278_{stamp}.json"));
+        fs::write(&path, EMBEDDED_ROLES_JSON).unwrap();
+        let original: RolesConfig = serde_json::from_str(EMBEDDED_ROLES_JSON).unwrap();
+        let mut mobile = selections(original.clone()).remove("Gemini").unwrap();
+        mobile.effort = "low".into();
+        let mobile = HashMap::from([("Gemini".into(), mobile)]);
+        let changed = checked_save(&path, &settings_revision(&original), &mobile, None, None, None).unwrap();
+        let mut gpt = selections(changed.clone()).remove("GPT").unwrap();
+        gpt.effort = "medium".into();
+        let desktop = HashMap::from([("GPT".into(), gpt)]);
+        let saved = checked_save(&path, &settings_revision(&changed), &desktop, None, None, None).unwrap();
+        let mut routing = saved.semantic_router.clone();
+        routing.enabled = !routing.enabled;
+        checked_save(&path, &settings_revision(&saved), &HashMap::new(), Some(&routing), None, None).unwrap();
+        let reloaded: RolesConfig = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(reloaded.semantic_router.enabled, routing.enabled);
+        for snapshot in [saved, reloaded] {
+            let agents = selections(snapshot);
+            assert_eq!(agents["GPT"].effort, "medium");
+            assert_eq!(agents["Gemini"].effort, "low");
+            assert_eq!(agents["Gemini"].available_efforts, mobile["Gemini"].available_efforts);
+        }
+    }
+
+    #[test]
+    fn mobile_model_merge_preserves_other_agents_and_rejects_stale_settings() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("harness_roles_t264_{stamp}.json"));
+        fs::write(&path, EMBEDDED_ROLES_JSON).unwrap();
+        let original: RolesConfig = serde_json::from_str(EMBEDDED_ROLES_JSON).unwrap();
+        let rev = settings_revision(&original);
+        let edit = HashMap::from([("GPT".into(), AgentModelSelection {
+            model: "gpt-test".into(), effort: "high".into(), available_efforts: vec!["low".into(),"high".into()],
+        })]);
+        let changed = checked_save(&path, &rev, &edit, None, None, None).unwrap();
+        assert_ne!(settings_revision(&changed),rev);
+        assert_eq!(changed.semantic_router, original.semantic_router);
+        assert_eq!(changed.watchdog_enabled, original.watchdog_enabled);
+        assert_eq!(changed.llm_parser_fallback_enabled, original.llm_parser_fallback_enabled);
+        for (before,after) in original.agents.iter().zip(changed.agents.iter()) {
+            if before.name == "GPT" {assert_eq!(after.model,"gpt-test");}
+            else {assert_eq!(serde_json::to_value(before).unwrap(),serde_json::to_value(after).unwrap());}
+        }
+        let saved=fs::read(&path).unwrap();
+        assert_eq!(checked_save(&path,&rev,&edit,None,Some(false),None).unwrap_err(), SETTINGS_CONFLICT);
+        assert_eq!(fs::read(&path).unwrap(),saved);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

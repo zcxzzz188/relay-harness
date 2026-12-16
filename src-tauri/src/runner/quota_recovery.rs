@@ -84,6 +84,51 @@ pub(super) fn retain_retry_progress(previous: &PausedTaskState, paused: &mut Pau
     }
 }
 
+pub(crate) fn claim_recovery(
+    check: &Check,
+    record: &mut TaskRecord,
+    session: Option<&Session>,
+) -> Option<Result<(PausedTaskState, Vec<AgentKind>, String), String>> {
+    if !check.matches(record) {
+        return None;
+    }
+    let allowed = session
+        .map(|s| normalize_allowed_agents(Some(s.allowed_agents.clone())))
+        .unwrap_or_default();
+    match check.claim(record, &allowed) {
+        Some(paused) => Some(Ok((paused, allowed, record.current_step.clone()))),
+        None => {
+            quota::stop(record, quota::Stop::System);
+            record.current_step = "会话不存在或准入已变更，停止自动恢复".into();
+            Some(Err(record.current_step.clone()))
+        }
+    }
+}
+
+fn save_change<R>(
+    state: &mut PersistedState,
+    pos: usize,
+    record: TaskRecord,
+    out: R,
+    save: impl FnOnce(&PersistedState) -> Result<(), String>,
+) -> Result<R, String> {
+    let old = std::mem::replace(&mut state.tasks[pos], record);
+    if let Err(e) = save(state) {
+        state.tasks[pos] = old;
+        return Err(e);
+    }
+    Ok(out)
+}
+
+fn stop_after_storage_error(record: &mut TaskRecord, notice: &str) -> Option<String> {
+    if !quota::stop(record, quota::Stop::System) {
+        return None;
+    }
+    record.current_step = notice.into();
+    record.logs.push(notice.into());
+    record.session_id.clone()
+}
+
 impl AppController {
     // Conditional state transitions use the same mutex as manual takeover. No network
     // I/O under this lock, and no automatic dispatch until the claim is on disk.
@@ -110,11 +155,7 @@ impl AppController {
             "[{}] [额度恢复] {}",
             record.updated_at, record.current_step
         ));
-        let old = std::mem::replace(&mut state.tasks[pos], record);
-        if let Err(e) = config::save_state(state) {
-            state.tasks[pos] = old;
-            return Err(e);
-        }
+        let out = save_change(state, pos, record, out, config::save_state)?;
         drop(guard);
         self.notify_quota.notify_one();
         self.emit_snapshot();
@@ -133,16 +174,22 @@ impl AppController {
         );
     }
 
-    pub(super) fn disable_queued_recovery(&self, sid: &str, tid: &str) -> Result<(), String> {
-        self.change_quota(tid, |record, _| {
-            if record.session_id.as_deref() == Some(sid) && quota::stop(record, false) {
-                record.current_step = "已收到手动接手，取消自动恢复".into();
-                Some(())
-            } else {
-                None
+    pub(super) fn disable_queued_recovery(&self, sid: &str, tid: &str, expected: String) -> Result<String, String> {
+        // Never replace the originally selected revision with a newer checkpoint
+        // that happened to appear between validation and enqueue.
+        let stopped = self.change_quota(tid, |record, session| {
+            let s = session.filter(|s| s.id == sid)?;
+            if mobile::revision(record, s) != expected || !quota::stop(record, quota::Stop::Takeover) {
+                return None;
             }
+            record.current_step = "已收到手动接手，取消自动恢复".into();
+            Some(mobile::revision(record, s))
         })?;
-        Ok(())
+        let revision = stopped.unwrap_or(expected);
+        if self.paused_revision(sid, tid).as_ref() != Some(&revision) {
+            return Err("暂停任务已变化，请刷新后重新确认".into());
+        }
+        Ok(revision)
     }
 
     pub fn stop_quota_recovery(
@@ -151,9 +198,10 @@ impl AppController {
         tid: &str,
         cancel: bool,
     ) -> Result<AppSnapshot, String> {
+        let cause = if cancel { quota::Stop::Cancel } else { quota::Stop::UserPause };
         let notice = self
             .change_quota(tid, |record, _| {
-                if record.session_id.as_deref() != Some(sid) || !quota::stop(record, cancel) {
+                if record.session_id.as_deref() != Some(sid) || !quota::stop(record, cause) {
                     return None;
                 }
                 Some(record.current_step.clone())
@@ -190,6 +238,7 @@ impl AppController {
             record.current_step = notice.clone();
             record.paused_state = Some(paused.clone());
             record.status = TaskStatus::Paused;
+            if super::mobile::hold_quota(record) {notice=record.current_step.clone();}
             Some(())
         });
         match result {
@@ -233,6 +282,7 @@ impl AppController {
         task.steps = vec![step.clone()];
         task.mode = ExecutionMode::Serial;
         let paused = PausedTaskState {
+            pause_reason: PauseReason::Unknown,
             task,
             session_id: sid.into(),
             session_title: self.get_session_title(sid),
@@ -363,12 +413,7 @@ impl AppController {
             let Some(r) = guard.persisted.tasks.iter_mut().find(|r| r.task_id == tid) else {
                 return;
             };
-            if !quota::stop(r, false) {
-                return;
-            }
-            r.current_step = notice.clone();
-            r.logs.push(notice.clone());
-            r.session_id.clone()
+            stop_after_storage_error(r, &notice)
         };
         if let Some(sid) = sid {
             self.quota_notice(&sid, tid, notice);
@@ -402,20 +447,7 @@ impl AppController {
         }
         let _slot = self.session_locks.acquire_queued(sid).await;
         let claim = self.change_quota(tid, |record, session| {
-            if !check.matches(record) {
-                return None;
-            }
-            let allowed = session
-                .map(|s| normalize_allowed_agents(Some(s.allowed_agents.clone())))
-                .unwrap_or_default();
-            match check.claim(record, &allowed) {
-                Some(paused) => Some(Ok((paused, allowed, record.current_step.clone()))),
-                None => {
-                    quota::stop(record, false);
-                    record.current_step = "会话不存在或准入已变更，停止自动恢复".into();
-                    Some(Err(record.current_step.clone()))
-                }
-            }
+            claim_recovery(check, record, session)
         })?;
         let (paused, allowed, notice) = match claim {
             Some(Ok(data)) => data,
@@ -451,4 +483,27 @@ impl AppController {
         self.resume_suspended_email_task(sid).await;
         Ok(())
     }
+}
+
+#[test]
+fn quota_save_failure_rolls_back_claim_and_stops_without_dispatch() {
+    let mut record = super::overhaul_tests::quota_record();
+    let check = Check::begin(&mut record, 230).unwrap();
+    let mut state = PersistedState { tasks: vec![record.clone()], ..Default::default() };
+    let claim = check.claim(&mut record, &AgentKind::all()).unwrap();
+    let result = save_change(&mut state, 0, record, claim, |state| {
+        assert!(matches!(state.tasks[0].status, TaskStatus::Running));
+        Err("simulated save failure".into())
+    });
+    assert!(result.is_err()); // no checkpoint returned to the dispatcher
+    let r = &mut state.tasks[0];
+    assert!(check.matches(r));
+    assert_eq!(stop_after_storage_error(r, "internal").as_deref(), Some("session"));
+    assert!(matches!(r.status, TaskStatus::Paused));
+    let paused = r.paused_state.as_ref().unwrap();
+    assert!(paused.quota_wait.is_none());
+    assert!(matches!(paused.pause_reason, PauseReason::Unknown));
+    assert_eq!(paused.completed_outputs.len(), 1);
+    assert!(check.claim(r, &AgentKind::all()).is_none());
+    assert!(Check::begin(r, 9999).is_none());
 }

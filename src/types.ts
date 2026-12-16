@@ -127,6 +127,7 @@ export interface AttachmentUpload {
 }
 
 export interface TaskRecord {
+  target: { batch: string; step: number; revision: string };
   task_id: string;
   status: "Paused";
   session_id?: string | null;
@@ -199,6 +200,7 @@ export interface SemanticRouterConfig {
 }
 
 export interface ModelSettingsPayload {
+  revision: string;
   capabilities: AgentCapability[];
   selections: Record<string, AgentModelSelection>;
   semantic_router: SemanticRouterConfig;

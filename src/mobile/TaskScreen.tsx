@@ -1,0 +1,207 @@
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { messages, permissions, type Connection } from "./main";
+import "./tasks.css";
+import { Control, type StepConfig } from "./Control";
+
+const labels: Record<string, string> = {
+  running:"运行中", queued:"排队", completed:"已完成", paused:"暂停", quota:"额度等待",
+  partial:"部分失败", failed:"执行失败", interrupted:"已中断", rejected:"准入拒绝", unknown:"状态待核实"
+};
+const mail: Record<string,string> = { sending:"发送中", retry:"等待重试", failed:"发信失败", sent:"已发送" };
+type Item = {
+  id:string; task:string; session:string; project:string; source:string; status:string; at:number;
+  summary?:string; note:string; delivery?:string; batch?:string;
+  quota?:{ checking:boolean; reset?:number; next:number };
+  runs:{ number:number; agent:string; seconds:number; approval:boolean }[];
+  actions?:string[]; revision?:string; expected?:number; allowed?:string[]; original?:StepConfig;
+  steps?:{model?:string;requested?:string;mapped?:string;reported?:string; number:number; agent:string; done:boolean; review:boolean }[];
+};
+type List = { items:Item[]; active:boolean; next?:string };
+type Results = {
+  batch:string; missing:boolean; next?:string;
+  result?:{ number:number; agent:string; text:string; verdict?:string };
+  files:{ name:string; size:number }[];
+};
+type Page = List | Item | Results;
+type Reply = Connection & {page?:{unchanged?:boolean; etag?:string; data?:Page}};
+const time = (seconds?:number) => seconds ? new Date(seconds*1000).toLocaleString("zh-CN",{hour12:false}) : "未知";
+const filters = {status:"",project:"",task:""};
+
+function Summary({row}:{row:Item}) {
+  return <>
+    <div className="task-line"><strong>{row.task || "等待分配任务号"}</strong>
+      <span className={'phase '+row.status}>{labels[row.status]}</span></div>
+    <div>{row.project} · {row.session}</div>
+    <div className="task-muted">{row.source} · {row.at ? time(row.at/1000) : "时间未知"}</div>
+    {row.runs.map((r,i) => <div key={i}>第 {r.number} 步 · {r.agent} · {r.seconds} 秒{r.approval && " · 待桌面审批"}</div>)}
+    {row.note && <div>{row.note}</div>}
+    {row.quota && <div>{row.quota.checking ? "检测中" : "等待额度重置"} · 预计重置 {time(row.quota.reset)}
+      <br/>下次检测 {time(row.quota.next)}</div>}
+    {row.delivery && <div>DONE 回信 · {mail[row.delivery]}</div>}
+    {row.summary && <div className="task-summary">{row.summary}</div>}
+  </>;
+}
+
+type Desktop = NonNullable<Connection["meta"]>;
+export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{startDispatch?:boolean;desktop:Desktop; lastSync:string; onExit:(next?:Connection)=>void;onAccounts:(meta:Desktop)=>void}) {
+  const [dispatch,setDispatch]=useState(!!startDispatch);
+  const [meta,setMeta]=useState(desktop);
+  const [filter,setFilter]=useState(filters);
+  const [draft,setDraft]=useState(filters);
+  const [id,setId]=useState("");
+  const [batch,setBatch]=useState("");
+  const [pages,setPages]=useState([""]);
+  const [listPages,setListPages]=useState([""]);
+  const [data,setData]=useState<Page>();
+  const [last,setLast]=useState(lastSync);
+  const [notice,setNotice]=useState("");
+  const [online,setOnline]=useState(true);
+  const [retry,setRetry]=useState(0);
+  const limited=useRef(0);
+  const exit=useRef(onExit);
+  exit.current=onExit;
+  const cursors=id ? pages : listPages;
+  const cursor=cursors[cursors.length-1];
+  const setCursors=id ? setPages : setListPages;
+  useEffect(()=>{
+    let ended=false, generation=0, timer:number|undefined, backoff=1, etag="", check=false;
+    setData(undefined);
+    const schedule=(delay:number)=>{
+      clearTimeout(timer);
+      if (!ended && !document.hidden) timer=window.setTimeout(refresh,delay);
+    };
+    const stale=(n:number)=>ended || document.hidden || generation!==n;
+    function failure(reply:Connection) {
+      if (reply.state==="busy") return schedule(300);
+      if (reply.state==="revoked" || reply.state==="unpaired" || reply.state==="incompatible" || !reply.paired)
+        return exit.current(reply);
+      setOnline(false);
+      setNotice(reply.state==="missing" ? "记录或分页已变化，请返回列表刷新。" : messages[reply.state] || "读取失败");
+      if (reply.state==="limited") {
+        limited.current=Date.now()+(reply.retry_after || 60)*1000;
+        schedule(limited.current-Date.now());
+      } else if (reply.state==="offline" || reply.state==="unavailable") {
+        check=true;
+        schedule(Math.min(30000,backoff*1000+Math.random()*400));
+        backoff=Math.min(30,backoff*2);
+      } else { setData(undefined); etag=""; }
+    }
+    async function refresh() {
+      const n=generation;
+      if(stale(n)) return;
+      if(limited.current>Date.now()) return schedule(limited.current-Date.now());
+      try {
+        if(check) {
+          const link=await invoke<Connection>("connection",{action:"refresh"});
+          if(stale(n)) return;
+          if(!link.meta) return failure(link);
+          if(link.meta.instance_id!==desktop.instance_id || !link.meta.features?.includes("tasks") ||
+              !link.meta.permissions.includes("view")) return exit.current(link);
+          setMeta(link.meta);
+          check=false;
+        }
+        const query={...(id?filters:filter),id,batch,cursor,etag};
+        const reply=await invoke<Reply>("connection",{action:"tasks",query});
+        if(stale(n)) return;
+        if(!reply.page) return failure(reply);
+        const page=reply.page.data;
+        if(page) {
+          const matches = batch ? "files" in page && page.batch===batch :
+            id ? "status" in page && page.id===id : "items" in page;
+          if(!matches) return failure({state:"invalid",paired:true});
+          setData(page);
+          etag=reply.page.etag || "";
+          active="items" in page ? page.active : "status" in page && ["running","queued","quota"].includes(page.status);
+        } else if(!reply.page.unchanged || !etag) return failure({state:"invalid",paired:true});
+        setLast(new Date().toLocaleString("zh-CN",{hour12:false}));
+        setNotice("");
+        setOnline(true);
+        backoff=1;
+        // Revalidate permission even when a single result page is left open.
+        check=true;
+        schedule(active?3000:15000);
+      } catch {
+        if(!stale(n)) failure({state:"unavailable",paired:true});
+      }
+    }
+    let active=false;
+    const visibility=()=>{
+      generation++;
+      clearTimeout(timer);
+      check=true;
+      if(document.hidden) {
+        setOnline(false);
+        if(batch) {setData(undefined);etag="";}
+      } else void refresh();
+    };
+    document.addEventListener("visibilitychange",visibility);
+    void refresh();
+    return ()=>{ ended=true;clearTimeout(timer);document.removeEventListener("visibilitychange",visibility); };
+  },[desktop.instance_id,id,batch,filter,cursor,retry]);
+
+  function navigate(next:string,result="") {
+    setDispatch(false);setData(undefined);setNotice("");setId(next);setBatch(result);setPages([""]);
+    window.scrollTo(0,0);
+  }
+  const canWrite=!!(online&&meta.permissions.includes("tasks")&&meta.features?.includes("task_control"));
+  const next=data && "next" in data ? data.next : null;
+  return <div className="mobile-shell tasks">
+    <header><strong>桌面 {meta.instance_id.slice(0,8)}</strong><span className="status">{online?"已连接":"离线"}</span>
+      <small>{meta.permissions.map(p=>permissions[p]).join(" · ")} · 最后同步 {last || "等待同步"}</small>
+    </header>
+    <main>
+      {id && <button className="back" onClick={()=>navigate(batch?id:"")}>‹ 返回{batch?"详情":"列表"}</button>}
+      <h1>{dispatch?"派发":batch?"步骤结果":id?"任务详情":"任务"}</h1>
+      {!canWrite&&!batch&&<p>{!online?"离线时不可提交操作。":"当前版本或权限仅支持查看，请在桌面核对任务控制权限。"}</p>}
+      <Control instance={desktop.instance_id} enabled={canWrite} dispatch={dispatch} target={!dispatch&&data&&"status" in data?data:undefined}
+        open={navigate} refresh={()=>setRetry(v=>v+1)} disconnect={onExit}/>
+      {!dispatch&&<>
+      {!id && <form onSubmit={e=>{e.preventDefault();setListPages([""]);setFilter({...draft});}}>
+        <input placeholder="项目名称" aria-label="项目名称" maxLength={96} value={draft.project} onChange={e=>setDraft({...draft,project:e.target.value})}/>
+        <input placeholder="任务号" aria-label="任务号" maxLength={96} value={draft.task} onChange={e=>setDraft({...draft,task:e.target.value})}/>
+        <select aria-label="任务状态" value={draft.status} onChange={e=>setDraft({...draft,status:e.target.value})}>
+          <option value="">全部状态</option>{Object.entries(labels).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select>
+        <button>筛选</button>
+      </form>}
+      {notice && <div role="status">{notice} <button onClick={()=>setRetry(retry+1)}>重试</button></div>}
+      {!data && !notice && <p>正在读取…</p>}
+      {data && "items" in data && <>
+        {!data.items.length && <p>暂无符合条件的任务</p>}
+        {data.items.map(row=><button className="task-card" key={row.id} onClick={()=>navigate(row.id)}><Summary row={row}/></button>)}
+      </>}
+      {data && "status" in data && <article>
+        <Summary row={data}/>
+        {data.batch ? <>
+          <h2>批次 {data.batch.slice(0,10)}</h2>
+          {data.steps?.map(s=><div key={s.number}><div className="task-line">
+            <span>第 {s.number} 步 · {s.agent}{s.review?" · 审查":""}</span><span>{s.done?"已完成":"未完成"}</span></div>
+            <div className="task-muted">请求模型 {s.model||"默认"} · 请求档位 {s.requested||"默认"} · 映射 {s.mapped||"未提供"}<br/>
+              实际模型 {s.reported||"执行端未提供"} · 实际档位 执行端未提供</div></div>)}
+          <button onClick={()=>navigate(id,data.batch)}>查看结果与文件清单</button>
+        </> : <p>{data.status==="queued" || data.status==="running"?"等待绑定执行批次":"旧记录缺少可靠关联，请回桌面查看。"}</p>}
+      </article>}
+      {data && "files" in data && <article>
+        <div className="task-muted">批次 {data.batch.slice(0,10)}</div>
+        {data.missing && <p>暂无可核对的完整结果，请回桌面查看。</p>}
+        {data.result && <>
+          <h2>第 {data.result.number} 步 · {data.result.agent}</h2>
+          {data.result.verdict && <strong>审查结论 · {data.result.verdict}</strong>}
+          <pre>{data.result.text}</pre>
+        </>}
+        {data.files.length>0 && <h2>交付文件</h2>}
+        {data.files.map((file,i)=><div key={i}>{file.name} · {file.size.toLocaleString()} 字节</div>)}
+      </article>}
+      {(next || cursors.length>1) && <div className="pager">
+        <button disabled={cursors.length===1} onClick={()=>{setData(undefined);setCursors(cursors.slice(0,-1));window.scrollTo(0,0)}}>上一页</button>
+        <span>{cursors.length}</span>
+        <button disabled={!next} onClick={()=>{if(next){setData(undefined);setCursors([...cursors,next]);window.scrollTo(0,0)}}}>下一页</button>
+      </div>}
+      </>}
+    </main>
+    <nav aria-label="手机导航"><button onClick={()=>onExit()}>连接</button>
+      <button aria-current={!dispatch?"page":undefined} onClick={()=>{setListPages([""]);navigate("");setRetry(retry+1)}}>任务</button>
+      <button disabled={!canWrite} aria-current={dispatch?"page":undefined} onClick={()=>{navigate("");setDispatch(true);setRetry(v=>v+1)}}>派发</button>
+      <button disabled={!online||!meta.permissions.includes("accounts")||!meta.features?.includes("accounts")} onClick={()=>onAccounts(meta)}>账号</button></nav>
+  </div>;
+}

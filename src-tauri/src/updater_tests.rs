@@ -1,3 +1,5 @@
+#![cfg(desktop)]
+
 use std::{
     io::{Read, Write},
     net::TcpListener,

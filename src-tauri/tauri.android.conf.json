@@ -1,0 +1,26 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "com.harness.mobile",
+  "build": {
+    "beforeDevCommand": "npm run build:mobile",
+    "devUrl": null,
+    "beforeBuildCommand": "npm run build:mobile",
+    "frontendDist": "../dist-mobile"
+  },
+  "app": {
+    "windows": [{ "label": "main", "title": "Harness", "url": "index.html", "useHttpsScheme": true }],
+    "security": {
+      "capabilities": [
+        { "identifier": "mobile-shell", "windows": ["main"], "permissions": [] }
+      ],
+      "csp": "default-src 'self'; connect-src ipc: https://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "targets": [],
+    "createUpdaterArtifacts": false,
+    "icon": ["icons/128x128.png"],
+    "android": { "minSdkVersion": 24 }
+  },
+  "plugins": { "updater": null }
+}

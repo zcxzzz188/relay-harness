@@ -1,6 +1,7 @@
 # Dependencies & Build outputs
 node_modules/
 dist/
+/dist-mobile/
 target/
 src-tauri/target/
 

@@ -54,6 +54,7 @@ function UsageDetails({ usage, group = "Codex" }: { usage: Usage | null; group?:
 }
 
 interface PoolView {
+  revision: string;
   accounts: Account[];
   available_count: number;
   total_count: number;
@@ -123,7 +124,7 @@ export function CodexAccountsSettings() {
     setBusy(true);
     setMessage("");
     try {
-      const view = await invoke<PoolView>("codex_account_pool", { action });
+      const view = await invoke<PoolView>("codex_account_pool", { action, revision: pool?.revision });
       if (mounted.current) {
         setPool(view);
         if (action.type === "add") { setName(""); addDialog.current?.close(); }
@@ -168,7 +169,7 @@ export function CodexAccountsSettings() {
         <div className="account-pool-toolbar"><button type="button" disabled={busy} onClick={() => void refresh(true)}>{busy ? "查询中…" : "刷新用量"}</button><button type="button" className="ag-btn-primary" disabled={busy} onClick={() => { setMessage(""); addDialog.current?.showModal(); }}>＋ 添加账号</button></div>
       </div>
       {pool?.next_session && <p className="settings-hint" role="status">新会话首选 {pool.next_session}</p>}
-      <p className="settings-hint">5 小时和周额度均剩余 100% 的账号优先，同为满额或均未满额时按列表顺序选择。验证可用会发起一次简短模型请求。</p>
+      <p className="settings-hint">新会话优先选择 5 小时和周额度均剩余 100% 的账号，其次选择 5 小时剩余 100% 且周额度剩余较多的账号。其余账号先比周额度，再比 5 小时额度，剩余多的优先。同级同额按列表顺序选择。验证可用会发起一次简短模型请求。</p>
       {pool === null ? <p>正在读取账号池…</p> : pool.accounts.length === 0 ? <p>尚未配置账号，请点击“添加账号”。</p> : null}
       <ul className="codex-account-list">
         {pool?.accounts.map((account, index) => (

@@ -1,0 +1,446 @@
+mod server;
+mod settings;
+mod storage;
+pub(crate) mod tasks;
+
+use crate::mobile_protocol::{DesktopMeta, PROTOCOL_MAJOR};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    net::{Ipv4Addr, ToSocketAddrs},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use storage::Identity;
+use tokio::sync::oneshot;
+
+const PORT: u16 = 38473;
+const PAIR_SECONDS: u64 = 120;
+const ACCESS_SECONDS: u64 = 900;
+const DEVICE_SECONDS: i64 = 90 * 86400;
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+fn digest(data: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+fn random_hex<const N: usize>() -> Result<String, String> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| "系统随机数不可用")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn tailscale(ip: Ipv4Addr) -> bool {
+    u32::from(ip) >> 22 == u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22
+}
+fn addresses() -> Vec<Ipv4Addr> {
+    let mut ips: Vec<_> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|nic| match nic.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() || tailscale(ip) => Some(ip),
+            _ => None,
+        })
+        .collect();
+    ips.sort_by_key(|ip| (!tailscale(*ip), *ip));
+    ips.dedup();
+    ips
+}
+
+fn endpoint(ip: Ipv4Addr, host: &str) -> Result<String, String> {
+    if !addresses().contains(&ip) {
+        return Err("所选私网地址不可用，请检查网卡".into());
+    }
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() || host == ip.to_string() {
+        return Ok(ip.to_string());
+    }
+    if !tailscale(ip)
+        || !host.ends_with(".ts.net")
+        || host.len() > 253
+        || !host.split('.').all(|s| {
+            !s.is_empty()
+                && s.len() <= 63
+                && !s.starts_with('-')
+                && !s.ends_with('-')
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || !(host.as_str(), PORT)
+            .to_socket_addrs()
+            .is_ok_and(|mut list| list.any(|a| a.ip() == ip))
+    {
+        return Err("MagicDNS 名称须为解析到所选 Tailscale 地址的完整 .ts.net 域名".into());
+    }
+    Ok(host)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Device {
+    id: String,
+    secret_hash: String,
+    expires: i64,
+    permissions: Vec<String>,
+}
+
+struct Ticket {
+    hash: String,
+    deadline: Instant,
+    expires: i64,
+}
+
+struct Pending {
+    request_id: String,
+    code: String,
+    name: String,
+    deadline: Instant,
+    expires: i64,
+    reply: oneshot::Sender<Value>,
+}
+
+struct Access {
+    device: String,
+    hash: String,
+    deadline: Instant,
+    expires: i64,
+}
+
+type QueueCommand =
+    Arc<dyn Fn(Option<crate::runner::mobile::Job>, MobileAccess, u64, String) + Send + Sync>;
+struct Hub {
+    accounts: crate::codex_accounts::AccountStore,
+    queue: Option<QueueCommand>,
+    save: fn(&crate::config::PersistedState) -> Result<(), String>,
+    task_source: std::sync::Weak<Mutex<crate::runner::SharedInner>>,
+    id: Option<Identity>,
+    storage: Result<storage::Store, String>,
+    warning: Option<String>,
+    stop: Option<oneshot::Sender<()>>,
+    epoch: u64,
+    ticket: Option<Ticket>,
+    pending: Option<Pending>,
+    access: Vec<Access>,
+}
+
+#[derive(Clone)]
+pub(crate) struct MobileAccess(Arc<Mutex<Hub>>);
+
+impl MobileAccess {
+    pub fn init(controller: &crate::runner::AppController) -> Self {
+        let mut hub = Hub::new(
+            controller
+                .require_task_writer()
+                .and_then(|_| storage::Store::open()),
+        );
+        let desktop = controller.clone();
+        hub.queue = Some(Arc::new(move |job, service, epoch, device| {
+            if let Some(job) = job {
+                desktop.queue_mobile(job, service, epoch, device);
+            }
+            desktop.emit_snapshot();
+        }));
+        hub.task_source = Arc::downgrade(&controller.inner);
+        let active = hub.id.as_ref().filter(|id| id.enabled).cloned();
+        let service = Self(Arc::new(Mutex::new(hub)));
+        if let Some(id) = active {
+            let restore = service.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let Ok(mut hub) = restore.0.lock() else {
+                    return;
+                };
+                if hub.epoch == 0 {
+                    if let Err(error) = hub.start(id.ip, &id.host, restore.clone()) {
+                        hub.warning = Some(error)
+                    }
+                }
+            });
+        }
+        service
+    }
+}
+
+impl Hub {
+    fn new(storage: Result<storage::Store, String>) -> Self {
+        let mut id = None;
+        let storage = storage.and_then(|store| {
+            id = store.load()?;
+            Ok(store)
+        });
+        Self {
+            accounts: crate::codex_accounts::AccountStore::current(),
+            queue: None,
+            save: crate::config::save_state,
+            task_source: std::sync::Weak::new(),
+            id,
+            storage,
+            warning: None,
+            stop: None,
+            epoch: 0,
+            ticket: None,
+            pending: None,
+            access: vec![],
+        }
+    }
+    fn store(&mut self, id: Identity) -> Result<(), String> {
+        self.storage.as_ref().map_err(Clone::clone)?.save(&id)?;
+        self.id = Some(id);
+        Ok(())
+    }
+    fn start(&mut self, ip: Ipv4Addr, host: &str, service: MobileAccess) -> Result<(), String> {
+        self.storage.as_ref().map_err(Clone::clone)?;
+        if self.stop.is_some() {
+            return Err("请先关闭手机访问".into());
+        }
+        let host = endpoint(ip, host)?;
+        let mut id = match &self.id {
+            Some(old) if old.ip == ip && old.host == host && old.cert_expires > now() => {
+                old.clone()
+            }
+            Some(old) if old.cert_expires <= now() && old.device.is_some() => {
+                return Err("证书已过期，请撤销旧设备后重新开启并配对".into())
+            }
+            Some(old) if old.device.is_some() => {
+                return Err("切换地址前请先撤销原设备并重新配对".into())
+            }
+            _ => Identity::new(ip, host)?,
+        };
+        id.enabled = true;
+        let tls = id.tls()?;
+        let listener =
+            std::net::TcpListener::bind((ip, PORT)).map_err(|_| "所选地址或端口无法监听")?;
+        listener.set_nonblocking(true).map_err(|_| "无法启动监听")?;
+        self.store(id)?;
+        self.warning = None;
+        storage::audit("enable", None, 200);
+        let (tx, rx) = oneshot::channel();
+        self.stop = Some(tx);
+        self.epoch += 1;
+        tauri::async_runtime::spawn(server::serve(listener, tls, service, self.epoch, rx));
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<(), String> {
+        self.stop.take();
+        self.epoch += 1;
+        self.ticket = None;
+        self.pending = None;
+        self.access.clear();
+        if let Some(mut id) = self.id.clone() {
+            id.enabled = false;
+            if let Err(e) = self.store(id) {
+                self.warning = Some("本次已关闭，未能保存关闭状态，重启前请重试".into());
+                return Err(e);
+            }
+            self.warning = None;
+            storage::audit("disable", None, 200);
+        }
+        Ok(())
+    }
+    fn expire(&mut self) {
+        let t = Instant::now();
+        let wall = now();
+        if self
+            .ticket
+            .as_ref()
+            .is_some_and(|x| x.deadline <= t || x.expires <= wall)
+        {
+            self.ticket = None;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|x| x.deadline <= t || x.expires <= wall || x.reply.is_closed())
+        {
+            self.pending = None;
+        }
+        self.access.retain(|a| a.deadline > t && a.expires > wall);
+    }
+    fn qr(&mut self) -> Result<Value, String> {
+        let id = self
+            .id
+            .as_ref()
+            .filter(|_| self.stop.is_some())
+            .ok_or("请先开启手机访问")?;
+        if id.cert_expires <= now() {
+            return Err("证书已过期，请关闭访问并重新配对".into());
+        }
+        let secret = random_hex::<16>()?;
+        let expires = now() + PAIR_SECONDS as i64;
+        let payload = json!({"v":PROTOCOL_MAJOR,"host":id.host,"ip":id.ip,"port":PORT,
+            "instance_id":id.id,"fingerprint":digest(&id.cert),"token":secret,"expires":expires});
+        let qr =
+            qrcode::QrCode::new(payload.to_string().as_bytes()).map_err(|_| "配对码生成失败")?;
+        let pixels: String = qr
+            .to_colors()
+            .iter()
+            .map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' })
+            .collect();
+        self.ticket = Some(Ticket {
+            hash: digest(secret),
+            deadline: Instant::now() + Duration::from_secs(PAIR_SECONDS),
+            expires,
+        });
+        self.pending = None;
+        Ok(json!({"pixels":pixels, "expires":expires}))
+    }
+
+    fn decide(
+        &mut self,
+        request: &str,
+        approve: bool,
+        tasks: bool,
+        accounts: bool,
+    ) -> Result<(), String> {
+        self.expire();
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.request_id == request)
+        {
+            return Err("配对已失效".into());
+        }
+        let p = self.pending.take().unwrap();
+        if !approve {
+            storage::audit("reject", None, 403);
+            return Ok(());
+        }
+        let mut id = self.id.clone().ok_or("手机访问未启用")?;
+        let credential = random_hex::<32>()?;
+        let mut permissions = vec!["view".to_string()];
+        if tasks {
+            permissions.push("tasks".into())
+        }
+        if accounts {
+            permissions.push("accounts".into())
+        }
+        let device = Device {
+            id: random_hex::<16>()?,
+            secret_hash: digest(&credential),
+            expires: now() + DEVICE_SECONDS,
+            permissions,
+        };
+        let reply = json!({"device_id":device.id,"credential":credential,"expires":device.expires});
+        id.device = Some(device);
+        self.store(id)?;
+        self.access.clear();
+        storage::audit(
+            "approve",
+            self.id.as_ref().and_then(|i| i.device.as_ref()),
+            200,
+        );
+        p.reply
+            .send(reply)
+            .map_err(|_| "手机已断开，请重新扫码".to_string())
+    }
+
+    fn change(&mut self, device_id: &str, scope: Option<&str>) -> Result<(), String> {
+        let mut id = self.id.clone().ok_or("没有已配对设备")?;
+        let device = id
+            .device
+            .as_mut()
+            .filter(|d| d.id == device_id)
+            .ok_or("设备已更换，请刷新")?;
+        let previous = device.clone();
+        match scope {
+            Some(s @ ("tasks" | "accounts")) => device.permissions.retain(|p| p != s),
+            Some(_) => return Err("无效权限".into()),
+            None => id.device = None,
+        }
+        self.store(id)?;
+        storage::audit(
+            if scope.is_none() {
+                "revoke"
+            } else {
+                "downgrade"
+            },
+            Some(&previous),
+            200,
+        );
+        if scope.is_none() {
+            self.ticket = None;
+            self.pending = None;
+            self.access.clear();
+        }
+        Ok(())
+    }
+
+    fn view(&mut self) -> Value {
+        self.expire();
+        json!({"can_manage":self.storage.is_ok(),"addresses":addresses(),"port":PORT,
+            "running":self.stop.is_some(),"error":self.storage.as_ref().err().or(self.warning.as_ref()),
+            "ip":self.id.as_ref().map(|id|id.ip),"host":self.id.as_ref().map(|id|&id.host),
+            "ticket":self.ticket.as_ref().map(|t|t.expires),
+            "pending":self.pending.as_ref().map(|p|json!({"id":p.request_id,"name":p.name,"code":p.code})),
+            "device":self.id.as_ref().and_then(|id|id.device.as_ref()).map(|d|json!({
+                "id":d.id,"permissions":d.permissions,"expires":d.expires}))})
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum Manage {
+    Status,
+    Enable {
+        ip: Ipv4Addr,
+        host: String,
+    },
+    Disable,
+    Pair,
+    Cancel,
+    Decide {
+        request: String,
+        approve: bool,
+        tasks: bool,
+        accounts: bool,
+    },
+    Revoke {
+        device: String,
+    },
+    Downgrade {
+        device: String,
+        scope: String,
+    },
+}
+
+#[tauri::command]
+pub(crate) async fn mobile_access(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, MobileAccess>,
+    command: Manage,
+) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err("仅限桌面主窗口".into());
+    }
+    let service = state.inner().clone();
+    tokio::task::spawn_blocking(move || service.manage(command))
+        .await
+        .map_err(|_| "手机访问操作失败".to_string())?
+}
+
+impl MobileAccess {
+    fn manage(&self, command: Manage) -> Result<Value, String> {
+        let mut hub = self.0.lock().map_err(|_| "手机访问不可用")?;
+        if !matches!(command, Manage::Status) {
+            hub.storage.as_ref().map_err(Clone::clone)?;
+        }
+        match command {
+            Manage::Status => (),
+            Manage::Enable { ip, host } => hub.start(ip, &host, self.clone())?,
+            Manage::Disable => hub.stop()?,
+            Manage::Pair => return hub.qr(),
+            Manage::Cancel => {
+                hub.ticket = None;
+                hub.pending = None;
+            }
+            Manage::Decide {
+                request,
+                approve,
+                tasks,
+                accounts,
+            } => hub.decide(&request, approve, tasks, accounts)?,
+            Manage::Revoke { device } => hub.change(&device, None)?,
+            Manage::Downgrade { device, scope } => hub.change(&device, Some(&scope))?,
+        }
+        Ok(hub.view())
+    }
+}

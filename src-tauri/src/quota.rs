@@ -1,5 +1,5 @@
 //! Quota scheduling is independent of agent-specific usage queries and the email poller.
-use crate::models::{AgentKind, PausedTaskState, TaskRecord, TaskStatus};
+use crate::models::{AgentKind, PauseReason, PausedTaskState, TaskRecord, TaskStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -184,6 +184,9 @@ impl Check {
             return None;
         }
         // Keep the checkpoint until the resumed step returns. Never replay an ambiguous in-flight run.
+        if record.batches.is_empty() {
+            *record.legacy_generation.get_or_insert(0) += 1;
+        }
         record.status = TaskStatus::Running;
         record.current_step = format!(
             "额度已恢复，自动继续步骤 {}",
@@ -193,17 +196,30 @@ impl Check {
     }
 }
 
-pub fn stop(record: &mut TaskRecord, cancel: bool) -> bool {
+pub enum Stop {
+    UserPause,
+    System,
+    Takeover,
+    Cancel,
+}
+
+pub fn stop(record: &mut TaskRecord, cause: Stop) -> bool {
     if waiting(record).is_none() {
         return false;
     }
-    if cancel {
+    if matches!(cause, Stop::Cancel) {
         record.status = TaskStatus::Interrupted;
         record.paused_state = None;
         record.current_step = "用户已取消等待中的任务".into();
     } else {
-        record.paused_state.as_mut().unwrap().quota_wait = None;
-        record.current_step = "已手动暂停自动恢复，可手动接手".into();
+        let paused = record.paused_state.as_mut().unwrap();
+        paused.quota_wait = None;
+        if matches!(cause, Stop::UserPause) {
+            paused.pause_reason = PauseReason::ManualStop;
+            record.current_step = "已手动暂停自动恢复，可手动接手".into();
+        } else {
+            paused.pause_reason = PauseReason::Unknown;
+        }
     }
     true
 }
@@ -223,7 +239,18 @@ pub fn on_restart(record: &mut TaskRecord) {
         }
         TaskStatus::Running if record.pending_done.is_none() => {
             record.status = TaskStatus::Paused;
-            record.paused_state.as_mut().unwrap().quota_wait = None;
+            let paused = record.paused_state.as_mut().unwrap();
+            paused.quota_wait = None;
+            paused.pause_reason = PauseReason::RecoveryInterrupted;
+            // The restart fulfilled this batch's pause. Later requests must still apply.
+            if let Some(b) = record
+                .batches
+                .last_mut()
+                .filter(|b| b.control.pause && b.matches(&paused.session_id, &paused.task))
+            {
+                b.control.pause = false;
+                b.control.generation += 1;
+            }
             record.current_step = "自动恢复执行期间退出，进度待确认，请手动接手".into();
             record.logs.push(record.current_step.clone());
         }

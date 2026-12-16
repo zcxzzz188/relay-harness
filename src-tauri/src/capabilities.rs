@@ -8,7 +8,7 @@ use serde::Deserialize;
 use tokio::process::Command;
 
 use crate::agent;
-use crate::models::{AgentCapability, AgentKind};
+use crate::models::{AgentCapability, AgentKind, AppConfig};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -135,11 +135,10 @@ fn default_gpt_capability(note: Option<String>) -> AgentCapability {
 }
 
 /// Query all three agents concurrently for their live models and supported reasoning effort levels.
-pub async fn query_all_capabilities(deepseek_api_key: &str) -> Vec<AgentCapability> {
-    let key = deepseek_api_key.trim().to_string();
+pub async fn query_all_capabilities(cfg: &AppConfig) -> Vec<AgentCapability> {
     let (gemini, deepseek, gpt) = tokio::join!(
-        query_gemini_capability(),
-        query_deepseek_capability(key),
+        query_gemini_capability(cfg),
+        query_deepseek_capability(cfg.deepseek_api_key.trim().to_string()),
         query_gpt_capability()
     );
     vec![gemini, deepseek, gpt]
@@ -155,7 +154,7 @@ async fn run_cli_capture(
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
 
     #[cfg(windows)]
     {
@@ -168,12 +167,10 @@ async fn run_cli_capture(
         .map_err(|_| "查询超时".to_string())?
         .map_err(|e| format!("启动命令失败: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     if out.status.success() {
-        Ok(format!("{stdout}\n{stderr}"))
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(format!("退出码 {:?}: {stdout}\n{stderr}", out.status.code()))
+        Err(format!("退出码 {:?}", out.status.code()))
     }
 }
 
@@ -214,7 +211,7 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     parts.join(": ")
 }
 
-async fn query_gemini_capability() -> AgentCapability {
+async fn query_gemini_capability(cfg: &AppConfig) -> AgentCapability {
     let Some(binary) = agent::resolve_cli_binary(AgentKind::Gemini) else {
         return default_gemini_capability(Some(
             "未能查询到（未找到 agy），显示默认值".to_string(),
@@ -228,7 +225,7 @@ async fn query_gemini_capability() -> AgentCapability {
 
     let (parsed_models, parsed_model_efforts) = models_res
         .as_deref()
-        .map(parse_agy_models_output)
+        .map(|raw| parse_agy_models_output(raw, cfg))
         .unwrap_or_default();
     let parsed_efforts = help_res
         .as_deref()
@@ -253,15 +250,19 @@ async fn query_gemini_capability() -> AgentCapability {
     } else {
         cap.queried_live = false;
         let mut failures = Vec::new();
-        if !models_ok { failures.push(format!("agy models: {}", match &models_res { Ok(raw) | Err(raw) => raw })); }
-        if !efforts_ok { failures.push(format!("agy --help: {}", match &help_res { Ok(raw) | Err(raw) => raw })); }
+        if !models_ok {
+            failures.push(format!("agy models: {}", models_res.err().as_deref().unwrap_or("未返回可识别的模型")));
+        }
+        if !efforts_ok {
+            failures.push(format!("agy --help: {}", help_res.err().as_deref().unwrap_or("未返回可识别的档位")));
+        }
         cap.note = Some(query_error_note("Gemini", &failures.join("; "), None, &[]));
     }
     cap
 }
 
 /// Parse `agy models` tab-separated output into deduplicated base model names and per-model effort levels.
-pub fn parse_agy_models_output(raw: &str) -> (Vec<String>, HashMap<String, Vec<String>>) {
+pub fn parse_agy_models_output(raw: &str, cfg: &AppConfig) -> (Vec<String>, HashMap<String, Vec<String>>) {
     const EFFORT_SUFFIXES: &[(&str, &str)] = &[
         ("-xhigh", "xhigh"),
         ("-high", "high"),
@@ -275,17 +276,14 @@ pub fn parse_agy_models_output(raw: &str) -> (Vec<String>, HashMap<String, Vec<S
     let mut per_model: HashMap<String, Vec<String>> = HashMap::new();
 
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("Fetching")
-            || trimmed.starts_with("Error")
-            || trimmed.starts_with("error:")
-            || !trimmed.contains('\t')
+        // A diagnostic can be tab-separated too. Reject it before dropping
+        // an effort suffix, which might itself be part of a configured secret.
+        let mut columns = line.split('\t');
+        let id = columns.next().unwrap_or_default().trim();
+        let Some(label) = columns.next().map(str::trim) else { continue };
+        if !agy_model_id(id)
+            || crate::mobile_access::tasks::clean(cfg, id) != id
         {
-            continue;
-        }
-        let id = trimmed.split('\t').next().unwrap_or("").trim();
-        if id.is_empty() {
             continue;
         }
         let mut base = id;
@@ -299,6 +297,7 @@ pub fn parse_agy_models_output(raw: &str) -> (Vec<String>, HashMap<String, Vec<S
                 }
             }
         }
+        if !agy_model_id(base) || !agy_model_label(id, base, label) { continue; }
         if seen.insert(base.to_string()) {
             models.push(base.to_string());
         }
@@ -315,6 +314,38 @@ pub fn parse_agy_models_output(raw: &str) -> (Vec<String>, HashMap<String, Vec<S
     }
 
     (models, per_model)
+}
+
+fn agy_model_label(id: &str, base: &str, label: &str) -> bool {
+    if label == "model" { return true; }
+    // "Gemini 4 Neon (High)" and "Orchestrator (Neon)" are human-readable IDs.
+    // A diagnostic beginning with just the provider and version is not a match.
+    let slug = label.split([' ', '-', '(', ')']).filter(|s| !s.is_empty())
+        .collect::<Vec<_>>().join("-").to_ascii_lowercase();
+    slug == id || slug == base || (base.starts_with("gemini-pro-orchestrator-")
+        && base.strip_prefix("gemini-pro-") == Some(slug.as_str()))
+}
+
+fn agy_model_id(id: &str) -> bool {
+    if id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return false;
+    }
+    let Some((family, name)) = id.split_once('-') else { return false };
+    let versioned = name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    match family {
+        "gemini" => versioned || name.starts_with("pro-orchestrator-"),
+        "claude" => versioned || ["opus-", "sonnet-", "haiku-"].iter().any(|s| name.starts_with(s)),
+        "gpt" => versioned || name.starts_with("oss-"),
+        _ => false,
+    }
+}
+
+// Configuration may have changed since the last successful capability query.
+pub(crate) fn safe_agy_option(cfg: &AppConfig, model: &str) -> bool {
+    agy_model_id(model) && crate::models::PROTOCOL_EFFORTS.iter().all(|level| {
+        let original = format!("{model}-{level}");
+        crate::mobile_access::tasks::clean(cfg, &original) == original
+    })
 }
 
 /// Parse `--effort ... (low|medium|high|xhigh|max)` from `agy --help`.
@@ -622,7 +653,7 @@ gemini-4-neon-high\tGemini 4 Neon (High)\n\
 gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
 gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n\
 gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n";
-        let (models, per_model) = parse_agy_models_output(sample);
+        let (models, per_model) = parse_agy_models_output(sample, &AppConfig::default());
         assert_eq!(
             models,
             vec![

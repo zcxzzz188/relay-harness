@@ -17,6 +17,8 @@ pub const STATE_FILE_NAME: &str = "harness.state.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedState {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) operations: HashMap<String, crate::runner::mobile::Receipt>,
     #[serde(default)]
     pub processed_email_ids: HashSet<String>,
     /// Persisted task-level DONE sent registry (task_id -> record) to guarantee at-most-once DONE delivery.
@@ -80,6 +82,29 @@ pub fn config_path() -> PathBuf {
 
 pub fn state_path() -> PathBuf {
     resolve_data_dir().join(STATE_FILE_NAME)
+}
+
+// Hold the sibling lock before loading the snapshot. Replacing the JSON file
+// must not let a second window start from stale checkpoints or receipts.
+#[cfg(windows)]
+pub(crate) fn task_writer(path: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let error = "无法锁定任务状态，请检查目录权限";
+    fs::create_dir_all(path.parent().ok_or(error)?).map_err(|_| error)?;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(path.with_extension("lock"))
+        .map_err(|e| {
+            if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) {
+                "另一个窗口正在管理任务，本窗口仅显示启动时的任务记录，请在原窗口操作".into()
+            } else {
+                error.into()
+            }
+        })
 }
 
 pub fn attachments_root_dir() -> PathBuf {
@@ -326,6 +351,7 @@ pub fn load_state_from(path: &Path) -> PersistedState {
         state.sessions.push(Session {
             id: "s-legacy".to_string(),
             title: "历史群聊".to_string(),
+            mobile_title: None,
             allowed_agents: AgentKind::all(),
             created_at,
             updated_at,
@@ -344,6 +370,7 @@ pub fn load_state_from(path: &Path) -> PersistedState {
     for record in &mut state.tasks {
         crate::quota::on_restart(record);
     }
+    crate::runner::mobile::on_restart(&mut state);
     state
 }
 
@@ -462,6 +489,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("harness_state_mig_{nanos}.json"));
 
         let legacy = PersistedState {
+            operations: HashMap::new(),
             processed_email_ids: HashSet::new(),
             sent_done_tasks: HashMap::new(),
             tasks: Vec::new(),

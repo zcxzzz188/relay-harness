@@ -1,4 +1,5 @@
 import { applyProgress, type LiveProgress } from "./progress";
+import { buildEditableSelections, changedModelSelections, settingsEfforts } from "./modelSettings";
 import { quotaWaitDetail, quotaWaitLabel, remainingPausedSteps } from "./quotaWait";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -6,6 +7,7 @@ import { listen } from "@tauri-apps/api/event";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { MarkdownView, normalizeLocalPathKey } from "./MarkdownView";
 import { CodexAccountsSettings } from "./CodexAccountsSettings";
+import { MobileAccessSettings } from "./MobileAccessSettings";
 import type {
   AgentCapability,
   AgentKind,
@@ -258,31 +260,6 @@ function formatEffortLabel(agentName: string, effort: string): string {
     return "none（关闭思考）";
   }
   return effort;
-}
-
-function buildEditableSelections(
-  caps: AgentCapability[],
-  stored: Record<string, AgentModelSelection>
-): Record<string, AgentModelSelection> {
-  const next: Record<string, AgentModelSelection> = {};
-  for (const cap of caps) {
-    const existing = stored[cap.name];
-    const model = existing?.model?.trim() || cap.models[0] || "";
-    const available = getAvailableEffortsForModel(cap, model);
-    let effort = existing?.effort?.trim().toLowerCase() || "";
-    if (!effort || !available.includes(effort)) {
-      effort =
-        available.find((e) => e === "medium" || e === "high") ||
-        available[0] ||
-        "high";
-    }
-    next[cap.name] = {
-      model,
-      effort,
-      available_efforts: available,
-    };
-  }
-  return next;
 }
 
 function ProjectSessions({ sessions, renderItem }: {
@@ -748,12 +725,16 @@ export default function App() {
     moveSessionModal,
   ]);
 
+  const [modelRevision, setModelRevision] = useState("");
+  const [loadedSelections, setLoadedSelections] = useState<Record<string, AgentModelSelection>>({});
   const applyLoadedPayload = (payload: ModelSettingsPayload) => {
+    setModelRevision(payload.revision);
     setCapabilities(payload.capabilities);
     const built = buildEditableSelections(
       payload.capabilities,
       payload.selections
     );
+    setLoadedSelections(built);
     setSelectionsDraft(built);
     const customFlags: Record<string, boolean> = {};
     for (const cap of payload.capabilities) {
@@ -1028,7 +1009,7 @@ export default function App() {
     newModel: string,
     isCustomMode: boolean
   ) => {
-    const available = getAvailableEffortsForModel(cap, newModel);
+    const available = settingsEfforts(cap, newModel);
     setCustomInputAgents((prev) => ({ ...prev, [cap.name]: isCustomMode }));
     setSelectionsDraft((prev) => {
       const current = prev[cap.name];
@@ -1062,7 +1043,7 @@ export default function App() {
     setSelectionsDraft((prev) => {
       const current = prev[cap.name];
       const model = current?.model ?? cap.models[0] ?? "";
-      const available = getAvailableEffortsForModel(cap, model);
+      const available = settingsEfforts(cap, model);
       return {
         ...prev,
         [cap.name]: {
@@ -1106,21 +1087,12 @@ export default function App() {
     setModelSaveError(null);
     setModelWarnings([]);
 
-    const payload: Record<string, AgentModelSelection> = {};
-    for (const cap of capabilities) {
-      const sel = selectionsDraft[cap.name];
-      const model = (sel?.model ?? "").trim();
-      if (!model) {
-        setModelSaveError(`${cap.name} 的模型名不能为空`);
+    const payload = changedModelSelections(capabilities, loadedSelections, selectionsDraft);
+    for (const [name, change] of Object.entries(payload)) {
+      if (!change.model) {
+        setModelSaveError(`${name} 的模型名不能为空`);
         return;
       }
-      const available = getAvailableEffortsForModel(cap, model);
-      const effort = (sel?.effort ?? available[0] ?? "high").trim();
-      payload[cap.name] = {
-        model,
-        effort,
-        available_efforts: available,
-      };
     }
 
     const srModel = semanticRouterDraft.model.trim();
@@ -1136,6 +1108,7 @@ export default function App() {
 
     try {
       const result = await invoke<SaveModelResult>("save_model_settings", {
+        revision: modelRevision,
         selections: payload,
         semanticRouter: routerPayload,
         watchdogEnabled: watchdogEnabledDraft,
@@ -1331,6 +1304,7 @@ export default function App() {
     if (!paused) return;
     const step = paused.task.steps[paused.failed_step_pos];
     const preferredAgent = step?.agent ?? paused.failed_agent;
+    setSendError(null);
     const cap = capabilities.find((c) => c.agent === preferredAgent);
     const model = step?.model || selectionsDraft[agentDisplayName(preferredAgent)]?.model || cap?.models[0] || "";
     setTakeoverModal({
@@ -1363,12 +1337,17 @@ export default function App() {
   const handleConfirmTakeover = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!takeoverModal || !activeSessionId || submittingTakeover) return;
+    if (takeoverModal.task.session_id !== activeSessionId) {
+      setSendError("当前会话已切换，请关闭弹窗后重新确认。");
+      return;
+    }
     setSubmittingTakeover(true);
     setSendError(null);
     try {
       const updated = await invoke<AppSnapshot>("takeover_paused_task", {
-        sessionId: activeSessionId,
+        sessionId: takeoverModal.task.session_id,
         taskId: takeoverModal.task.task_id,
+        target: takeoverModal.task.target,
         agent: takeoverModal.agent,
         modelOverride: takeoverModal.model.trim() || null,
         effortOverride: takeoverModal.effort.trim() || null,
@@ -2187,6 +2166,7 @@ export default function App() {
                 </div>
               </form>
 
+              <MobileAccessSettings />
               <CodexAccountsSettings />
 
               {/* Global Permission Settings Card */}
@@ -2284,7 +2264,7 @@ export default function App() {
                       Boolean(customInputAgents[cap.name]) ||
                       (Boolean(modelVal) && !isInList);
                     const selectVal = isCustom ? CUSTOM_MODEL_SENTINEL : modelVal;
-                    const availableEfforts = getAvailableEffortsForModel(
+                    const availableEfforts = settingsEfforts(
                       cap,
                       modelVal
                     );
@@ -3201,6 +3181,7 @@ export default function App() {
             <div className="ag-modal-title">
               接手任务 {takeoverModal.task.task_id}
             </div>
+            {sendError && <p role="alert">{sendError}</p>}
             <p className="ag-modal-desc" style={{ marginBottom: 12 }}>
               选择接手步骤{" "}
               {takeoverModal.paused.task.steps[
