@@ -1,6 +1,8 @@
 //! The relay provides ordered bytes only. Both peers enforce the same handshake
 //! and framing before admitting even a pairing or identity message.
-use crate::mobile_protocol::transport::{Control, Message, MAX_DATA, VERSION};
+use crate::mobile_protocol::transport::{
+    Control, Message, MAX_BUFFER, MAX_DATA, MAX_REMAINING, VERSION,
+};
 use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
     Connection,
@@ -161,7 +163,7 @@ pub(crate) struct Pipe {
 }
 impl Pipe {
     fn new(mut tls: Connection) -> Self {
-        tls.set_buffer_limit(Some(2 * MAX_DATA));
+        tls.set_buffer_limit(Some(MAX_BUFFER));
         Self {
             tls,
             plain: vec![],
@@ -212,7 +214,7 @@ impl Pipe {
             }
             let n = state.plaintext_bytes_to_read();
             if n > 0 {
-                if !self.verified() || self.plain.len() + n > MAX_CONTROL_FRAME {
+                if !self.verified() || self.plain.len() + n > MAX_REMAINING + 4 {
                     return Err(INVALID);
                 }
                 let at = self.plain.len();
@@ -239,13 +241,16 @@ impl Pipe {
             return Ok(None);
         }
         let len = u32::from_be_bytes(self.plain[..4].try_into().unwrap()) as usize;
-        if !(2..=MAX_CONTROL_FRAME - 4).contains(&len) {
+        if !(2..=MAX_REMAINING).contains(&len) {
             return Err(INVALID);
         }
         if self.plain.len() < len + 4 {
             return Ok(None);
         }
         let (m, b) = Message::decode(&self.plain[..len + 4]).map_err(|_| INVALID)?;
+        if len + 4 > MAX_CONTROL_FRAME && !matches!(m, Message::Req(_) | Message::Res(_)) {
+            return Err(INVALID);
+        }
         let seq = match &m {
             Message::Req(r) => r.seq,
             Message::Res(r) => r.seq,
@@ -271,6 +276,14 @@ impl Pipe {
         msg: impl FnOnce(Control) -> Message,
         data: &impl Serialize,
     ) -> Result<()> {
+        self.send_bytes(rid, msg, &serde_json::to_vec(data).map_err(|_| INVALID)?)
+    }
+    pub(crate) fn send_bytes(
+        &mut self,
+        rid: &str,
+        msg: impl FnOnce(Control) -> Message,
+        body: &[u8],
+    ) -> Result<()> {
         if !self.verified() {
             return Err(TLS);
         }
@@ -280,10 +293,8 @@ impl Pipe {
             seq: self.tx,
             rid: rid.to_owned(),
         });
-        let bytes = m
-            .encode(&serde_json::to_vec(data).map_err(|_| INVALID)?)
-            .map_err(|_| INVALID)?;
-        if bytes.len() > MAX_CONTROL_FRAME {
+        let bytes = m.encode(body).map_err(|_| INVALID)?;
+        if bytes.len() > MAX_CONTROL_FRAME && !matches!(m, Message::Req(_) | Message::Res(_)) {
             return Err(INVALID);
         }
         self.tls.writer().write_all(&bytes).map_err(|_| TLS)

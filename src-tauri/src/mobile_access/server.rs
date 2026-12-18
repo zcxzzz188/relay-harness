@@ -41,14 +41,29 @@ struct Context {
     service: MobileAccess,
     epoch: ServiceEpoch,
     connection: u64,
+    remote: Option<remote::Session>,
 }
 impl Context {
     fn current(&self, hub: &Hub) -> bool {
+        if let Some(session) = &self.remote {
+            return hub.epoch == self.epoch && session.device(hub).is_some();
+        }
         hub.epoch == self.epoch
             && hub
                 .active
                 .as_ref()
                 .is_some_and(|a| a.connection == self.connection)
+    }
+
+    fn authorize<'a>(&self, hub: &'a Hub, headers: &HeaderMap, scope: &str) -> Api<&'a Device> {
+        let Some(session) = &self.remote else {
+            return hub.authorize(headers, scope);
+        };
+        let device = session.device(hub).ok_or(Status::UNAUTHORIZED)?;
+        if !device.permissions.iter().any(|s| s == scope) {
+            return Err(Status::FORBIDDEN);
+        }
+        Ok(device)
     }
 
     fn lock(&self) -> Api<std::sync::MutexGuard<'_, Hub>> {
@@ -96,11 +111,26 @@ impl Hub {
                 service,
                 epoch: self.epoch,
                 connection: active.connection,
+                remote: None,
             },
         }
     }
 
     fn authorized_job(&self, epoch: ServiceEpoch, device: &str, permission: &str) -> bool {
+        if let Some(desk) = self.remote.as_ref().filter(|r| r.id.enabled) {
+            // A queued operation belongs to the service. A retired route
+            // invalidates even a job whose individual scope was retained.
+            return self.epoch == epoch
+                && self.active.is_none()
+                && desk.id.cert_expires > now()
+                && desk.id.active.as_ref().is_some_and(|b| {
+                    !b.route_id.is_empty()
+                        && b.device.id == device
+                        && b.device.expires > now()
+                        && b.device.permissions.iter().any(|s| s == "view")
+                        && b.device.permissions.iter().any(|s| s == permission)
+                });
+        }
         self.epoch == epoch
             && self.active.is_some()
             && self
@@ -224,6 +254,7 @@ async fn meta(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Jso
         desktop_version: env!("CARGO_PKG_VERSION").into(),
         protocol_major: PROTOCOL_MAJOR,
         instance_id: hub.id.as_ref().unwrap().id.clone(),
+        receipt_scope: None,
         permissions: device.permissions.clone(),
         features: vec!["tasks".into(), "task_control".into(), "accounts".into()],
     }))
@@ -237,7 +268,7 @@ async fn task_read(
 ) -> Api<Response> {
     let source = {
         let hub = ctx.lock()?;
-        hub.authorize(&headers, "view")?;
+        ctx.authorize(&hub, &headers, "view")?;
         hub.task_source
             .upgrade()
             .ok_or(Status::SERVICE_UNAVAILABLE)?
@@ -262,7 +293,7 @@ async fn task_read(
     .map_err(|_| Status::SERVICE_UNAVAILABLE)??;
     let bytes = serde_json::to_vec(&value).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
     let etag = format!("\"{}\"", digest(&bytes));
-    ctx.lock()?.authorize(&headers, "view")?;
+    ctx.authorize(&*ctx.lock()?, &headers, "view")?;
     let response = if headers
         .get(header::IF_NONE_MATCH)
         .is_some_and(|h| h == etag.as_str())
@@ -296,7 +327,7 @@ async fn control_read(
 ) -> Api<Json<Value>> {
     let hub = ctx.lock()?;
     let catalog = uri.path() == "/api/v1/catalog";
-    let device = hub.authorize(&headers, if catalog { "tasks" } else { "view" })?;
+    let device = ctx.authorize(&hub, &headers, if catalog { "tasks" } else { "view" })?;
     let source = hub
         .task_source
         .upgrade()
@@ -314,7 +345,8 @@ async fn control_read(
         .operations
         .get(&format!("{}:{key}", device.id))
         .ok_or(Status::NOT_FOUND)?;
-    hub.authorize(
+    ctx.authorize(
+        &hub,
         &headers,
         if r.settings_at.is_some() {
             "accounts"
@@ -338,7 +370,7 @@ async fn control_write(
     tokio::task::spawn_blocking(move || {
         // Keep authorization, admission, receipt and enqueue ordered against revocation.
         let hub = ctx.lock()?;
-        let device = hub.authorize(&headers, "tasks")?;
+        let device = ctx.authorize(&hub, &headers, "tasks")?;
         let key = headers
             .get("idempotency-key")
             .and_then(|h| h.to_str().ok())
@@ -410,7 +442,7 @@ async fn settings_read(
 ) -> Api<Json<Value>> {
     tokio::task::spawn_blocking(move || {
         let hub = ctx.lock()?;
-        let device = hub.authorize(&headers, "accounts")?;
+        let device = ctx.authorize(&hub, &headers, "accounts")?;
         let value = if uri.path() == "/api/v1/accounts" {
             let rows = hub
                 .accounts
@@ -423,13 +455,16 @@ async fn settings_read(
                 .upgrade()
                 .ok_or(Status::SERVICE_UNAVAILABLE)?;
             let g = source.lock().map_err(|_| Status::SERVICE_UNAVAILABLE)?;
-            settings::models(
-                &crate::router::reload_roles_config(),
-                &g.capabilities,
-                &g.config,
+            #[cfg(test)]
+            let roles = serde_json::from_slice(
+                &std::fs::read(hub.model_path.as_ref().expect("synthetic model settings")).unwrap(),
             )
+            .unwrap();
+            #[cfg(not(test))]
+            let roles = crate::router::reload_roles_config();
+            settings::models(&roles, &g.capabilities, &g.config)
         };
-        hub.authorize(&headers, "accounts")?;
+        ctx.authorize(&hub, &headers, "accounts")?;
         Ok(Json(value))
     })
     .await
@@ -476,7 +511,7 @@ async fn settings_write(
 ) -> Api<Response> {
     tokio::task::spawn_blocking(move || {
         let hub = ctx.lock()?;
-        let device = hub.authorize(&headers, "accounts")?;
+        let device = ctx.authorize(&hub, &headers, "accounts")?;
         let key = headers
             .get("idempotency-key")
             .and_then(|h| h.to_str().ok())
@@ -578,7 +613,15 @@ async fn settings_write(
                     },
                 )
             } else {
-                settings::change_model(id, revision, &body, &g.capabilities, &g.config)
+                settings::change_model(
+                    #[cfg(test)]
+                    hub.model_path.as_deref(),
+                    id,
+                    revision,
+                    &body,
+                    &g.capabilities,
+                    &g.config,
+                )
             };
             match result {
                 Ok(()) => receipt.finish("done", "已保存"),
@@ -617,13 +660,25 @@ async fn refresh_usage(ctx: Context, device: String, provider: String) {
         let authorized = h.authorized_job(ctx.epoch, &device, "accounts");
         (source, h.accounts.clone(), h.save, authorized)
     };
-    let success = if !authorized {
-        false
-    } else if provider == "usage:gemini" {
-        crate::usage::refresh_gemini(true).await.error.is_none()
-    } else {
-        store.refresh_usage(true).await.is_ok()
+    let query = async {
+        // Remote tests never invoke either provider, even with a synthetic login.
+        #[cfg(test)]
+        if ctx.remote.is_some() {
+            ctx.service
+                .0
+                .lock()
+                .unwrap()
+                .remote_refreshes
+                .push(provider.clone());
+            return true;
+        }
+        if provider == "usage:gemini" {
+            crate::usage::refresh_gemini(true).await.error.is_none()
+        } else {
+            store.refresh_usage(true).await.is_ok()
+        }
     };
+    let success = authorized && query.await;
     let Ok(mut g) = source.lock() else { return };
     for r in g
         .persisted
@@ -693,7 +748,7 @@ async fn limit(State(limits): State<Limits>, req: Request, next: Next) -> Respon
     result
 }
 
-fn routes() -> Router {
+pub(super) fn routes() -> Router {
     let limits: Limits = Arc::new(Mutex::new((Instant::now(), 0, 0)));
     Router::new()
         .route("/api/v1/pair", post(pair))
@@ -785,7 +840,7 @@ impl Reply<'_> {
     }
 }
 
-fn request_for(req: &wire::Request, body: &[u8]) -> Api<Request> {
+pub(super) fn request_for(req: &wire::Request, body: &[u8]) -> Api<Request> {
     use Op::*;
     let p = &req.params;
     let id = &p.id;
@@ -968,21 +1023,55 @@ impl Channel {
     }
 }
 
+async fn response_parts(
+    op: Op,
+    response: Response,
+) -> Api<(Status, Option<String>, Option<u32>, Bytes)> {
+    let (parts, body) = response.into_parts();
+    let body = to_bytes(body, response_limit(op))
+        .await
+        .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
+    let etag = parts
+        .headers
+        .get(header::ETAG)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned);
+    let retry_after = parts
+        .headers
+        .get(header::RETRY_AFTER)
+        .and_then(|h| h.to_str().ok()?.parse().ok());
+    Ok((parts.status, etag, retry_after, body))
+}
+
+// The TLS pipe owns the sequence numbers. The driver serializes calls and
+// checks the same authenticated session before handing off each fragment.
+pub(super) async fn remote_call(
+    service: &MobileAccess,
+    epoch: ServiceEpoch,
+    session: remote::Session,
+    req: &wire::Request,
+    body: &[u8],
+) -> Api<(Status, Option<String>, Option<u32>, Bytes)> {
+    let ctx = Context {
+        service: service.clone(),
+        epoch,
+        connection: 0,
+        remote: Some(session),
+    };
+    let app = ctx
+        .lock()?
+        .remote
+        .as_ref()
+        .ok_or(Status::UNAUTHORIZED)?
+        .app
+        .clone();
+    let request = request_for(req, body)?;
+    response_parts(req.op, Channel { app, ctx }.call(request).await?).await
+}
+
 impl<'a> InFlight<'a> {
     async fn finish(mut self, response: Response) -> Api<Reply<'a>> {
-        let (parts, body) = response.into_parts();
-        let body = to_bytes(body, response_limit(self.op))
-            .await
-            .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
-        let etag = parts
-            .headers
-            .get(header::ETAG)
-            .and_then(|h| h.to_str().ok())
-            .map(str::to_owned);
-        let retry_after = parts
-            .headers
-            .get(header::RETRY_AFTER)
-            .and_then(|h| h.to_str().ok()?.parse().ok());
+        let (status, etag, retry_after, body) = response_parts(self.op, response).await?;
         let mut hub = self.ctx.lock()?;
         let flow = &mut hub.active.as_mut().unwrap().flow;
         let seq = flow
@@ -993,7 +1082,7 @@ impl<'a> InFlight<'a> {
             v: wire::VERSION,
             seq,
             rid: self.rid.clone(),
-            status: parts.status.as_u16(),
+            status: status.as_u16(),
             etag,
             retry_after,
         })
@@ -1003,7 +1092,7 @@ impl<'a> InFlight<'a> {
         // protected data and must retain their original 401/403 status.
         if body.is_empty()
             && matches!(
-                parts.status,
+                status,
                 Status::NO_CONTENT | Status::UNAUTHORIZED | Status::FORBIDDEN
             )
         {

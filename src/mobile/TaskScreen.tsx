@@ -56,16 +56,17 @@ export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{s
   const [data,setData]=useState<Page>();
   const [last,setLast]=useState(lastSync);
   const [notice,setNotice]=useState("");
-  const [online,setOnline]=useState(true);
+  const [online,setOnline]=useState(!desktop.receipt_scope);
   const [retry,setRetry]=useState(0);
   const limited=useRef(0);
   const exit=useRef(onExit);
   exit.current=onExit;
+  const controlFailure=useRef<(reply:Connection)=>void>(onExit);
   const cursors=id ? pages : listPages;
   const cursor=cursors[cursors.length-1];
   const setCursors=id ? setPages : setListPages;
   useEffect(()=>{
-    let ended=false, generation=0, timer:number|undefined, backoff=1, etag="", check=false;
+    let ended=false, generation=0, timer:number|undefined, backoff=1, etag="", check=!!desktop.receipt_scope;
     setData(undefined);
     const schedule=(delay:number)=>{
       clearTimeout(timer);
@@ -74,19 +75,31 @@ export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{s
     const stale=(n:number)=>ended || document.hidden || generation!==n;
     function failure(reply:Connection) {
       if (reply.state==="busy") return schedule(300);
+      if(desktop.receipt_scope) {
+        setData(undefined);etag="";check=true;
+        if(["route_missing","forbidden","unauthorized"].includes(reply.state)) return exit.current(reply);
+      }
       if (reply.state==="revoked" || reply.state==="unpaired" || reply.state==="incompatible" || !reply.paired)
         return exit.current(reply);
       setOnline(false);
-      setNotice(reply.state==="missing" ? "记录或分页已变化，请返回列表刷新。" : messages[reply.state] || "读取失败");
+      setNotice(reply.state==="missing" ? "记录或分页已变化，请返回列表刷新。" :
+        desktop.receipt_scope&&reply.state==="interrupted" ? "连接中断，恢复后将核对回执。" : messages[reply.state] || "读取失败");
       if (reply.state==="limited") {
         limited.current=Date.now()+(reply.retry_after || 60)*1000;
         schedule(limited.current-Date.now());
-      } else if (reply.state==="offline" || reply.state==="unavailable") {
+      } else if (reply.state==="offline" || reply.state==="unavailable" ||
+        desktop.receipt_scope&&["interrupted","relay_error","desktop_offline"].includes(reply.state)) {
         check=true;
         schedule(Math.min(30000,backoff*1000+Math.random()*400));
         backoff=Math.min(30,backoff*2);
       } else { setData(undefined); etag=""; }
     }
+    controlFailure.current=reply=>{
+      if(ended)return;
+      generation++;
+      clearTimeout(timer);
+      failure(reply);
+    };
     async function refresh() {
       const n=generation;
       if(stale(n)) return;
@@ -96,7 +109,7 @@ export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{s
           const link=await invoke<Connection>("connection",{action:"refresh"});
           if(stale(n)) return;
           if(!link.meta) return failure(link);
-          if(link.meta.instance_id!==desktop.instance_id || !link.meta.features?.includes("tasks") ||
+          if(link.meta.instance_id!==desktop.instance_id || link.meta.receipt_scope!==desktop.receipt_scope || !link.meta.features?.includes("tasks") ||
               !link.meta.permissions.includes("view")) return exit.current(link);
           setMeta(link.meta);
           check=false;
@@ -132,13 +145,13 @@ export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{s
       check=true;
       if(document.hidden) {
         setOnline(false);
-        if(batch) {setData(undefined);etag="";}
+        if(batch||desktop.receipt_scope) {setData(undefined);etag="";}
       } else void refresh();
     };
     document.addEventListener("visibilitychange",visibility);
     void refresh();
     return ()=>{ ended=true;clearTimeout(timer);document.removeEventListener("visibilitychange",visibility); };
-  },[desktop.instance_id,id,batch,filter,cursor,retry]);
+  },[desktop.instance_id,desktop.receipt_scope,id,batch,filter,cursor,retry]);
 
   function navigate(next:string,result="") {
     setDispatch(false);setData(undefined);setNotice("");setId(next);setBatch(result);setPages([""]);
@@ -154,8 +167,9 @@ export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{s
       {id && <button className="back" onClick={()=>navigate(batch?id:"")}>‹ 返回{batch?"详情":"列表"}</button>}
       <h1>{dispatch?"派发":batch?"步骤结果":id?"任务详情":"任务"}</h1>
       {!canWrite&&!batch&&<p>{!online?"离线时不可提交操作。":"当前版本或权限仅支持查看，请在桌面核对任务控制权限。"}</p>}
-      <Control instance={desktop.instance_id} enabled={canWrite} dispatch={dispatch} target={!dispatch&&data&&"status" in data?data:undefined}
-        open={navigate} refresh={()=>setRetry(v=>v+1)} disconnect={onExit}/>
+      <Control instance={desktop.instance_id} scope={desktop.receipt_scope} enabled={canWrite} dispatch={dispatch} target={!dispatch&&data&&"status" in data?data:undefined}
+        open={navigate} refresh={()=>setRetry(v=>v+1)} disconnect={desktop.receipt_scope?r=>controlFailure.current(r):onExit}/>
+      {dispatch&&desktop.receipt_scope&&notice&&<div role="status">{notice} <button onClick={()=>setRetry(retry+1)}>重试</button></div>}
       {!dispatch&&<>
       {!id && <form onSubmit={e=>{e.preventDefault();setListPages([""]);setFilter({...draft});}}>
         <input placeholder="项目名称" aria-label="项目名称" maxLength={96} value={draft.project} onChange={e=>setDraft({...draft,project:e.target.value})}/>

@@ -1,5 +1,5 @@
 //! Remote pairing runs under the same task-writer / Hub lock as LAN. Only
-//! authenticated identity controls are implemented here. No task or account router.
+//! authenticated business calls leave the lock to enter the shared router.
 use super::*;
 use crate::{
     mobile_protocol::transport::{Kind, Message, Op, Outer, Response, MAX_DATA},
@@ -50,6 +50,83 @@ struct Peer {
     pipe: tls::Pipe,
     access: Option<Access>,
 }
+// A fresh token binds the grant to this TLS pipe, even on a reused channel.
+#[derive(Clone)]
+pub(super) struct Session {
+    ch: Channel,
+    hash: String,
+    permissions: Vec<String>,
+}
+impl Session {
+    pub(super) fn device<'a>(&self, hub: &'a Hub) -> Option<&'a Device> {
+        let desk = hub.remote.as_ref()?;
+        let peer = desk.peers.get(&self.ch)?;
+        let a = peer.access.as_ref()?;
+        let b = desk.id.active.as_ref()?;
+        (desk.connected
+            && desk.id.enabled
+            && desk.id.cert_expires > now()
+            && desk.acknowledged_device.as_ref() == Some(&peer.route)
+            && !peer.route.is_empty()
+            && peer.route == b.route_id
+            && b.device.id == a.device
+            && b.device.expires > now()
+            && b.device.permissions == self.permissions
+            && b.device.permissions.iter().any(|s| s == "view")
+            && a.deadline > Instant::now()
+            && a.expires > now()
+            && eq(&a.hash, &self.hash))
+        .then_some(&b.device)
+    }
+}
+struct Business {
+    session: Session,
+    request: crate::mobile_protocol::transport::Request,
+    body: Vec<u8>,
+}
+impl Business {
+    async fn run(&self, service: &MobileAccess, epoch: ServiceEpoch) -> Result<Vec<Vec<u8>>> {
+        let (status, etag, retry_after, bytes) = server::remote_call(
+            service,
+            epoch,
+            self.session.clone(),
+            &self.request,
+            &self.body,
+        )
+        .await
+        .unwrap_or_else(|status| (status, None, None, Default::default()));
+        let mut h = service.0.lock().map_err(|_| OFFLINE)?;
+        if h.epoch != epoch || self.session.device(&h).is_none() {
+            return Ok(vec![]);
+        }
+        let ch = self.session.ch;
+        let peer = h
+            .remote
+            .as_mut()
+            .and_then(|d| d.peers.get_mut(&ch))
+            .ok_or(OFFLINE)?;
+        peer.pipe.send_bytes(
+            &self.request.rid,
+            |c| {
+                Message::Res(Response {
+                    v: c.v,
+                    seq: c.seq,
+                    rid: c.rid,
+                    status: status.as_u16(),
+                    etag,
+                    retry_after,
+                })
+            },
+            &bytes,
+        )?;
+        peer.pipe
+            .drain()?
+            .chunks(MAX_DATA)
+            .map(|part| frame(Kind::Data, ch, part))
+            .collect()
+    }
+}
+
 struct ScanSlot {
     route: String,
     ticket: Ticket,
@@ -76,6 +153,9 @@ struct Registration {
 }
 pub(super) struct Desk {
     pub id: RemoteId,
+    pub(super) app: axum::Router,
+    business: Option<Business>,
+    unlink_reply: Option<Channel>,
     connected: bool,
     revision: u64,
     // A disconnected peer can remove a queued ACTIVE response. The newly
@@ -114,6 +194,9 @@ impl Desk {
         });
         Self {
             id,
+            app: server::routes(),
+            business: None,
+            unlink_reply: None,
             connected: false,
             revision: 0,
             acknowledged_device: None,
@@ -587,11 +670,6 @@ impl Desk {
         r: crate::mobile_protocol::transport::Request,
         body: &[u8],
     ) -> Result<()> {
-        if r.protocol_major != Some(PROTOCOL_MAJOR)
-            || !matches!(r.op, Op::Token | Op::Meta | Op::Unlink)
-        {
-            return Err(INVALID.into());
-        }
         let peer = self.peers.get_mut(&ch).ok_or(INVALID)?;
         let b = self
             .id
@@ -612,10 +690,34 @@ impl Desk {
                     rid: c.rid,
                     status,
                     etag: None,
-                    retry_after: None,
+                    retry_after: (status == 429).then_some(60),
                 })
             }
         };
+        if self.rates.1 > 90 {
+            peer.pipe.send_bytes(&r.rid, response(429), &[])?;
+            return Ok(());
+        }
+        if r.protocol_major != Some(PROTOCOL_MAJOR) {
+            peer.pipe.send_bytes(&r.rid, response(426), &[])?;
+            return Ok(());
+        }
+        if matches!(r.op, Op::Token | Op::Meta | Op::Unlink) {
+            if body.len() > 2048 {
+                peer.pipe.send_bytes(&r.rid, response(413), &[])?;
+                return Ok(());
+            }
+            // Earlier v2 clients encoded the unit value on meta and unlink.
+            let data = if body == b"null" { &[][..] } else { body };
+            if server::request_for(&r, data).is_err() {
+                peer.pipe.send_bytes(&r.rid, response(400), &[])?;
+                return Ok(());
+            }
+        }
+        if !b.device.permissions.iter().any(|s| s == "view") {
+            peer.pipe.send_bytes(&r.rid, response(403), &[])?;
+            return Ok(());
+        }
         if r.op == Op::Token {
             if !Self::proves(b, &peer.route, &parse(body)?) {
                 peer.pipe.send(&r.rid, response(401), &())?;
@@ -651,15 +753,30 @@ impl Desk {
                     desktop_version: env!("CARGO_PKG_VERSION").into(),
                     protocol_major: PROTOCOL_MAJOR,
                     instance_id: self.id.id.clone(),
+                    receipt_scope: Some(digest(&b.device.id)),
                     permissions: b.device.permissions.clone(),
-                    features: vec![],
+                    features: vec!["tasks".into(), "task_control".into(), "accounts".into()],
                 },
             )?;
+        } else if r.op != Op::Unlink {
+            if self.business.is_some() {
+                return Err(INVALID.into());
+            }
+            self.business = Some(Business {
+                session: Session {
+                    ch,
+                    hash: peer.access.as_ref().ok_or(INVALID)?.hash.clone(),
+                    permissions: b.device.permissions.clone(),
+                },
+                request: r,
+                body: body.to_vec(),
+            });
         } else {
             let device = b.device.id.clone();
             let mut unlinked = self.peers.remove(&ch).unwrap();
             self.change(store, &device, None, true)?;
-            unlinked.pipe.send(&r.rid, response(204), &())?;
+            unlinked.pipe.send_bytes(&r.rid, response(204), &[])?;
+            self.unlink_reply = Some(ch);
             self.out
                 .insert(0, frame(Kind::Data, ch, &unlinked.pipe.drain()?)?);
         }
@@ -676,7 +793,7 @@ impl Desk {
                 self.rates = (Instant::now(), 0, 0)
             }
             self.rates.1 = self.rates.1.saturating_add(1);
-            if self.rates.1 > 90 {
+            if self.rates.1 > 90 && !matches!(m, Message::Req(_)) {
                 return Err(INVALID.into());
             }
             match m {
@@ -763,7 +880,34 @@ impl Desk {
 }
 
 impl Desk {
+    // A queued identity reply may have waited for the relay's frame budget.
+    // The empty unlink acknowledgment is the only reply to a removed peer.
+    fn can_send(&self, frame: &[u8], unlink: Option<Channel>) -> bool {
+        if !self.connected || !self.id.enabled || self.id.cert_expires <= now() {
+            return false;
+        }
+        if frame[1] != Kind::Data as u8 {
+            return true;
+        }
+        let ch: Channel = frame[2..18].try_into().unwrap();
+        if unlink == Some(ch) {
+            return true;
+        }
+        let Some(peer) = self.peers.get(&ch) else {
+            return false;
+        };
+        peer.access.as_ref().is_none_or(|a| {
+            self.id.active.as_ref().is_some_and(|b| {
+                b.device.id == a.device
+                    && b.device.expires > now()
+                    && b.route_id == peer.route
+                    && !peer.route.is_empty()
+            })
+        })
+    }
     fn disconnect(&mut self) {
+        self.business = None;
+        self.unlink_reply = None;
         self.connected = false;
         self.acknowledged_device = None;
         self.out.clear();
@@ -786,7 +930,7 @@ impl Desk {
 }
 
 impl Hub {
-    pub(super) fn remote_start(&mut self, service: MobileAccess) -> Result<()> {
+    fn prepare_remote(&mut self) -> Result<(relay::Endpoint, relay::Ticket, u64)> {
         let store = self.storage.as_ref().map_err(Clone::clone)?;
         if self.active.is_some() || self.id.as_ref().is_some_and(|i| i.enabled) {
             return Err("请先关闭局域网访问".into());
@@ -799,6 +943,7 @@ impl Hub {
         let endpoint =
             relay::Endpoint::new(&desk.id.relay_url, &desk.id.host, relay::Proxy::System)
                 .map_err(|_| "中继地址无效")?;
+        let new_service = !desk.id.enabled || self.epoch == ServiceEpoch::default();
         let mut next = desk.id.clone();
         next.generation = next.generation.checked_add(1).ok_or(INVALID)?;
         next.enabled = true;
@@ -808,7 +953,16 @@ impl Hub {
         desk.connected = true;
         desk.revision = 0;
         self.warning = None;
-        self.epoch.0 += 1;
+        // Redial changes the WSS generation only. Already accepted jobs are
+        // invalidated by disabling the service, not by a transport failure.
+        if new_service {
+            self.epoch.0 += 1;
+        }
+        Ok((endpoint, ticket, generation))
+    }
+
+    pub(super) fn remote_start(&mut self, service: MobileAccess) -> Result<()> {
+        let (endpoint, ticket, generation) = self.prepare_remote()?;
         let epoch = self.epoch;
         tauri::async_runtime::spawn(async move {
             let result = match relay::ProbeDesktop::connect(&endpoint, &ticket).await {
@@ -820,7 +974,11 @@ impl Hub {
                 )),
             };
             if let Ok(mut h) = service.0.lock() {
-                if h.epoch == epoch {
+                if h.epoch == epoch
+                    && h.remote
+                        .as_ref()
+                        .is_some_and(|d| d.id.generation == generation)
+                {
                     if let Some(d) = &mut h.remote {
                         d.disconnect()
                     }
@@ -930,8 +1088,9 @@ pub(super) async fn drive(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut missed = 0;
     let mut incoming: Option<Vec<u8>> = None;
+    let mut sent = std::collections::VecDeque::new();
     loop {
-        let batch = {
+        let (mut batch, call, unlink) = {
             let mut hub = service.0.lock().map_err(|_| OFFLINE)?;
             if hub.epoch != epoch {
                 return Ok(());
@@ -952,9 +1111,42 @@ pub(super) async fn drive(
             if let Some(bytes) = incoming.take() {
                 desk.receive(store, &bytes)?
             }
-            std::mem::take(&mut desk.out)
+            (
+                std::mem::take(&mut desk.out),
+                desk.business.take(),
+                desk.unlink_reply.take(),
+            )
         };
-        for bytes in batch {
+        let mut protected = None;
+        if let Some(call) = call {
+            protected = Some((batch.len(), call.session.clone()));
+            batch.extend(call.run(service, epoch).await?);
+        }
+        for (index, bytes) in batch.into_iter().enumerate() {
+            // One maximum-size page spans more than the Room's 32 frames/s.
+            if sent.len() == 32 {
+                let oldest: tokio::time::Instant = sent.pop_front().unwrap();
+                tokio::time::sleep_until(oldest + Duration::from_secs(1)).await;
+            }
+            {
+                let hub = service.0.lock().map_err(|_| OFFLINE)?;
+                if hub.epoch != epoch {
+                    return Ok(());
+                }
+                if !hub
+                    .remote
+                    .as_ref()
+                    .is_some_and(|d| d.can_send(&bytes, unlink))
+                {
+                    continue;
+                }
+                if protected.as_ref().is_some_and(|(start, session)| {
+                    index >= *start && session.device(&hub).is_none()
+                }) {
+                    break;
+                }
+            }
+            sent.push_back(tokio::time::Instant::now());
             tokio::time::timeout(
                 Duration::from_secs(8),
                 socket.send(Ws::Binary(bytes.into())),

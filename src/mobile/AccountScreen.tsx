@@ -70,7 +70,9 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
   const [waiting,setWaiting]=useState(false);
   const [missing,setMissing]=useState("");
   const [confirm,setConfirm]=useState("");
-  const storage="settings."+desktop.instance_id;
+  const scope=desktop.receipt_scope;
+  const storage="settings."+desktop.instance_id+(scope?"."+scope:"");
+  const original=useRef<Query>();
   const active=useRef(false);
   const generation=useRef(0);
   const timer=useRef<number>();
@@ -85,11 +87,15 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
   }
   function failure(r:Connection) {
     setOnline(false);setConfirm("");
+    if(desktop.receipt_scope) {
+      setPool(undefined);setModels(undefined);
+      if(["route_missing","unauthorized"].includes(r.state)) return exit.current(r);
+    }
     if(["unpaired","revoked","forbidden","incompatible"].includes(r.state)){
       exit.current(r);return;
     }
     if(r.state==="limited")limited.current=Date.now()+(r.retry_after||60)*1000;
-    setNotice(messages[r.state]||"暂时无法读取配置，正在重试。");
+    setNotice(scope&&r.state==="interrupted"?"连接中断，恢复后将核对回执。":messages[r.state]||"暂时无法读取配置，正在重试。");
     schedule(Math.max(limited.current-Date.now(),backoff.current*1000+Math.random()*400));
     backoff.current=Math.min(30,backoff.current*2);
   }
@@ -100,19 +106,25 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
     const stale=()=>n!==generation.current||document.hidden;
     active.current=true;setBusy(true);clearTimeout(timer.current);
     try {
-      let key=localStorage.getItem(storage);
-      if(write&&key){schedule(0);return}
+      const stored=localStorage.getItem(storage);
+      let key:string|null=scope&&stored?.startsWith("{")?JSON.parse(stored).key:stored;
+      const retry=!!(scope&&write&&write===original.current&&key&&key===missing&&key===write.key);
+      if(write&&key&&!retry){schedule(0);return}
+      if(write?.key&&!retry){schedule(0);return}
       if(write){
         if(!online)return;
-        key=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
-        localStorage.setItem(storage,key);
+        key=key||Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+        // Keep only the opaque account ID, agent or provider with the lookup key.
+        const target=scope&&write.operation==="usage-refresh"?JSON.parse(write.payload!).provider:write.id;
+        localStorage.setItem(storage,scope?JSON.stringify({key,operation:write.operation,target}):key);
+        if(scope)original.current={...write,key};
         setWaiting(true);
         setConfirm("");setNotice("正在提交…");
       }else{
         const r=await invoke<Connection>("connection",{action:"refresh"});
         if(stale())return;
         if(!r.meta||r.state==="incompatible")return failure(r);
-        if(r.meta.instance_id!==desktop.instance_id||!r.meta.permissions.includes("accounts")||!r.meta.features?.includes("accounts")){
+        if(r.meta.instance_id!==desktop.instance_id||r.meta.receipt_scope!==desktop.receipt_scope||!r.meta.permissions.includes("accounts")||!r.meta.features?.includes("accounts")){
           return failure({state:"forbidden",paired:true});
         }
         setMeta(r.meta);
@@ -125,13 +137,19 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
           if(!write&&reply.state==="missing"){
             pending=true;
             setMissing(key);
-            setNotice("暂未查到回执。请核对最新设置，原请求可能仍在途中，手机不会自动重发。");
+            setNotice(scope&&!original.current?"暂未查到回执，手机已无原请求内容。请在桌面核实，手机将继续查询。":
+              "暂未查到回执。请核对最新设置，原请求可能仍在途中，手机不会自动重发。");
           }else{
-            if(write&&["busy","limited","rejected","oversize"].includes(reply.state))localStorage.removeItem(storage);
+            if(write&&!retry&&(["busy","limited","rejected","oversize"].includes(reply.state)||
+              scope&&["forbidden","unauthorized"].includes(reply.state))){
+              localStorage.removeItem(storage);
+              original.current=undefined;
+            }
             return failure(reply);
           }
         }else{
           const r=reply.page.data;
+          original.current=undefined;
           setMissing("");
           setNotice(r.reason);
           pending=r.state==="accepted";
@@ -168,6 +186,7 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
     const visibility=()=>{
       clearTimeout(timer.current);generation.current++;
       setOnline(false);setConfirm("");
+      if(document.hidden&&desktop.receipt_scope){setPool(undefined);setModels(undefined)}
       if(!document.hidden)schedule(Math.max(0,limited.current-Date.now()));
     };
     document.addEventListener("visibilitychange",visibility);visibility();
@@ -191,7 +210,9 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
     <main>
       <h1>账号与模型</h1>
       {notice&&<div role="status">{notice}</div>}
-      {missing&&<button disabled={busy||!online} onClick={acknowledgeMissing}>已核对配置，停止查询本次回执</button>}
+      {missing&&scope&&original.current?.key===missing&&<button disabled={busy||!online}
+        onClick={()=>void sync(original.current)}>已核对配置，按原内容和请求键重试</button>}
+      {missing&&!scope&&<button disabled={busy||!online} onClick={acknowledgeMissing}>已核对配置，停止查询本次回执</button>}
       {pool&&<>
         <div className="task-line"><h2>Codex · {available}/{pool.accounts.length} 可用</h2>
           <button className="back" disabled={blocked} onClick={()=>refresh("codex")}>刷新用量</button></div>

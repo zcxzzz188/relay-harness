@@ -9,7 +9,7 @@ import { AccountScreen } from "./AccountScreen";
 type Action = "refresh" | "scan" | "retry" | "unlink";
 export type Connection = {
   state: string; paired: boolean; code?: string; retry_after?: number;
-  meta?: { desktop_version: string; instance_id: string; permissions: string[]; features?: string[] };
+  meta?: { desktop_version: string; instance_id: string; receipt_scope?: string; permissions: string[]; features?: string[] };
 };
 export const messages: Record<string, string> = {
   unpaired: "在桌面设置中开启手机访问，生成二维码后扫码。",

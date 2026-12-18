@@ -116,6 +116,10 @@ type QueueCommand = Arc<
     dyn Fn(Option<crate::runner::mobile::Job>, MobileAccess, ServiceEpoch, String) + Send + Sync,
 >;
 struct Hub {
+    #[cfg(test)]
+    model_path: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    remote_refreshes: Vec<String>,
     remote: Option<remote::Desk>,
     accounts: crate::codex_accounts::AccountStore,
     queue: Option<QueueCommand>,
@@ -186,6 +190,10 @@ impl Hub {
             Ok(store)
         });
         Self {
+            #[cfg(test)]
+            model_path: None,
+            #[cfg(test)]
+            remote_refreshes: vec![],
             remote,
             accounts: crate::codex_accounts::AccountStore::current(),
             queue: None,

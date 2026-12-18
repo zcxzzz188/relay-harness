@@ -3,7 +3,7 @@
 use super::*;
 use crate::mobile_protocol::{
     transport::{Headers, Kind, Op, Outer, Request},
-    DesktopMeta, PROTOCOL_MAJOR,
+    DesktopMeta, TaskQuery, PROTOCOL_MAJOR,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::{
@@ -85,6 +85,8 @@ enum Phase {
     Promote,
     Token,
     Meta,
+    Ready,
+    Business,
     Unlink,
     Done,
 }
@@ -97,6 +99,8 @@ pub(crate) struct Phone {
     phase: Phase,
     unlink: bool,
     refreshed: bool,
+    token: String,
+    query: Option<Vec<u8>>,
 }
 #[derive(Default)]
 pub(crate) struct Event(pub u8, pub Vec<u8>);
@@ -160,6 +164,8 @@ impl Phone {
             phase,
             unlink: op == 3,
             refreshed: false,
+            token: String::new(),
+            query: None,
         })
     }
     fn prove(&mut self) -> Result<()> {
@@ -196,6 +202,56 @@ impl Phone {
             body,
         )
     }
+    // One outstanding command on the native worker. Keep the original UTF-8
+    // body intact. A missing reply never triggers another submission.
+    pub(crate) fn command(&mut self, op: i32, bytes: &[u8]) -> Result<Event> {
+        if !matches!(self.phase, Phase::Ready) {
+            return Err(INVALID);
+        }
+        self.refreshed = false;
+        match op {
+            7 if bytes.len() <= 6 * 65536 + 8192 => {
+                let q: TaskQuery = decode(bytes)?;
+                let (op, params, mut headers, body) = q.remote().ok_or(INVALID)?;
+                // Only safe reads are eligible for one transparent token refresh.
+                self.query = headers.key.is_empty().then(|| bytes.to_vec());
+                self.rid = random::<16>()?;
+                headers.authorization = self.token.clone();
+                self.phase = Phase::Business;
+                self.pipe.send_bytes(
+                    &self.rid,
+                    |c| {
+                        Message::Req(Request {
+                            v: c.v,
+                            seq: c.seq,
+                            rid: c.rid,
+                            op,
+                            params,
+                            headers,
+                            protocol_major: Some(PROTOCOL_MAJOR),
+                        })
+                    },
+                    &body,
+                )?;
+            }
+            8 | 9 if bytes.is_empty() => {
+                self.unlink = op == 9;
+                self.phase = if self.unlink {
+                    Phase::Unlink
+                } else {
+                    Phase::Meta
+                };
+                self.request(
+                    if self.unlink { Op::Unlink } else { Op::Meta },
+                    self.token.clone(),
+                    &(),
+                )?;
+            }
+            _ => return Err(INVALID),
+        }
+        Ok(Event::default())
+    }
+
     // The two local barriers require successful atomic Vault writes.
     pub(crate) fn saved(&mut self) -> Result<Event> {
         self.phase = match self.phase {
@@ -332,6 +388,19 @@ impl Phone {
                 self.phase = Phase::Promote;
                 Ok(Event(4, vec![]))
             }
+            (Phase::Token | Phase::Meta | Phase::Unlink, Message::Res(r))
+                if r.rid == self.rid && r.status == 426 =>
+            {
+                return Err("incompatible")
+            }
+            (Phase::Token | Phase::Meta | Phase::Unlink, Message::Res(r))
+                if r.rid == self.rid && r.status == 429 =>
+            {
+                Ok(Event(
+                    8,
+                    format!("429:{}", r.retry_after.unwrap_or(60)).into_bytes(),
+                ))
+            }
             (Phase::Token, Message::Res(r)) if r.rid == self.rid => {
                 if r.status == 401 {
                     return Err("revoked");
@@ -345,6 +414,7 @@ impl Phone {
                 if r.status != 200 || !hex(&t.access_token, 64) || t.expires_in != 900 {
                     return Err(INVALID);
                 }
+                self.token = format!("Bearer {}", t.access_token);
                 self.phase = if self.unlink {
                     Phase::Unlink
                 } else {
@@ -352,7 +422,7 @@ impl Phone {
                 };
                 self.request(
                     if self.unlink { Op::Unlink } else { Op::Meta },
-                    format!("Bearer {}", t.access_token),
+                    self.token.clone(),
                     &(),
                 )?;
                 Ok(Event::default())
@@ -365,9 +435,19 @@ impl Phone {
                     return Ok(Event::default());
                 }
                 let meta: DesktopMeta = decode(&body)?;
+                if meta.protocol_major != PROTOCOL_MAJOR {
+                    return Err("incompatible");
+                }
                 if r.status != 200
+                    || meta.receipt_scope.as_deref()
+                        != Some(
+                            hash(&self.record.as_ref().ok_or(INVALID)?.grant.device_id).as_str(),
+                        )
                     || meta.instance_id != self.record.as_ref().ok_or(INVALID)?.instance_id
-                    || !meta.features.is_empty()
+                    || meta
+                        .features
+                        .iter()
+                        .any(|s| !matches!(s.as_str(), "tasks" | "accounts" | "task_control"))
                     || !meta.permissions.iter().any(|s| s == "view")
                     || meta
                         .permissions
@@ -376,7 +456,39 @@ impl Phone {
                 {
                     return Err(INVALID);
                 }
+                self.phase = Phase::Ready;
+                if let Some(query) = self.query.take() {
+                    let event = self.command(7, &query)?;
+                    self.refreshed = true;
+                    return Ok(event);
+                }
                 Ok(Event(5, serde_json::to_vec(&meta).map_err(|_| INVALID)?))
+            }
+            (Phase::Business, Message::Res(r)) if r.rid == self.rid => {
+                if r.status == 401 && !self.refreshed && self.query.is_some() {
+                    self.refreshed = true;
+                    self.phase = Phase::Token;
+                    self.prove()?;
+                    return Ok(Event::default());
+                }
+                self.query = None;
+                self.phase = Phase::Ready;
+                let page = match r.status {
+                    304 => serde_json::json!({"unchanged":true}),
+                    200 | 202 | 409 | 412 => {
+                        serde_json::json!({"data":decode::<serde_json::Value>(&body)?, "etag":r.etag})
+                    }
+                    _ => {
+                        return Ok(Event(
+                            8,
+                            format!("{}:{}", r.status, r.retry_after.unwrap_or(60)).into_bytes(),
+                        ))
+                    }
+                };
+                Ok(Event(7, serde_json::to_vec(&page).map_err(|_| INVALID)?))
+            }
+            (Phase::Unlink, Message::Res(r)) if r.rid == self.rid && r.status == 401 => {
+                Err("unauthorized")
             }
             (Phase::Unlink, Message::Res(r)) if r.rid == self.rid && r.status == 204 => {
                 Ok(Event(6, vec![]))
@@ -393,13 +505,19 @@ impl Phone {
         if bytes.is_empty() {
             return Ok(vec![]);
         }
-        Outer {
-            kind: Kind::Data,
-            channel_id,
-            payload: &bytes,
+        let mut frames = Vec::new();
+        for payload in bytes.chunks(MAX_DATA) {
+            frames.extend(
+                Outer {
+                    kind: Kind::Data,
+                    channel_id,
+                    payload,
+                }
+                .encode()
+                .map_err(|_| INVALID)?,
+            );
         }
-        .encode()
-        .map_err(|_| INVALID)
+        Ok(frames)
     }
 }
 
@@ -414,6 +532,7 @@ fn step(op: i32, b: &[u8]) -> Result<Vec<u8>> {
             }
             4 => slot.as_mut().ok_or(INVALID)?.feed(b)?,
             5 => slot.as_mut().ok_or(INVALID)?.saved()?,
+            7..=9 => slot.as_mut().ok_or(INVALID)?.command(op, b)?,
             6 => {
                 *slot = None;
                 Event::default()

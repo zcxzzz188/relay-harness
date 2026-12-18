@@ -103,7 +103,7 @@ fun main(args: Array<String>) {
     }).sslSocketFactory(ssl.socketFactory, trust).build()
     val request = Request.Builder().url("https://relay.probe.invalid:$port/relay/v2")
         .header("Authorization", "Bearer $ticket").build()
-    if (args.first() in setOf("PAIR", "SAVE_FAIL")) {
+    if (args.first() in setOf("PAIR", "SAVE_FAIL", "BUSINESS")) {
         System.load(args[1])
         val failSave = args.first() == "SAVE_FAIL"
         var checked = false
@@ -111,7 +111,10 @@ fun main(args: Array<String>) {
         var candidate: ByteArray? = null
         var active = false
         try {
-            val data = RemotePair().run(client, request, 0, input.readLine().toByteArray(), { true },
+            val scan = input.readLine().toByteArray()
+            val dispatch = input.readLine().toByteArray()
+            val session = RemotePair()
+            val data = session.run(client, request, 0, scan, { true },
                 { state, code ->
                     check((code != null) == (state == "remote_check"))
                     if (code != null) {
@@ -126,8 +129,34 @@ fun main(args: Array<String>) {
                     if (failSave) throw java.io.IOException("synthetic failure")
                     candidate = it
                 },
-                { check(candidate != null && !active); active = true })
-            check(!failSave && active && data != null && String(data).contains("\"features\":[]"))
+                { check(candidate != null && !active); active = true }, keep = true)
+            try {
+                check(!failSave && active && data != null && String(data).contains("\"tasks\""))
+                val tasks = String(session.call(7, "{}".toByteArray()) { true }!!)
+                check("T103" in tasks && "DO_NOT_SEND" !in tasks)
+                val etag = Regex("[a-f0-9]{64}").find(tasks.substringAfter("\"etag\""))!!.value
+                check("unchanged" in String(session.call(7, """{"etag":"\"$etag\""}""".toByteArray()) { true }!!))
+                if (args.first() == "BUSINESS") {
+                    fun read(query: ByteArray) = String(session.call(7, query) { true }!!)
+                    val accounts = read("""{"operation":"accounts"}""".toByteArray())
+                    check("\"accounts\"" in accounts && "synthetic-a" !in accounts)
+                    val accepted = read(dispatch)
+                    check("\"state\":\"accepted\"" in accepted)
+                    check(accepted == read("""{"operation":"receipt","key":"${"a".repeat(32)}"}""".toByteArray()))
+                    check(accepted == read(dispatch))
+                    return
+                }
+                val deniedWrite = assertThrows(LinkError::class.java) { session.call(7, dispatch) { true } }
+                check(deniedWrite.state == "forbidden")
+                for (op in listOf("accounts", "models", "catalog")) {
+                    val denied = assertThrows(LinkError::class.java) {
+                        session.call(7, """{"operation":"$op"}""".toByteArray()) { true }
+                    }
+                    check(denied.state == "forbidden")
+                }
+            } finally {
+                session.close()
+            }
         } catch (e: LinkError) {
             check(failSave && e.state == "storage" && saving && !active && candidate == null)
         }

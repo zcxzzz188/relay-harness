@@ -6,6 +6,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConnectionAuthTest {
+    @Test fun remoteRetryAfterSurvivesPageChangeAndRoundsUp() {
+        val limit = RemoteLimit()
+        limit.check(0)
+        limit.record(remoteError("429:15"), 1)
+        limit.record(remoteError("403:60"), 2)
+        assertEquals(15, assertThrows(LinkError::class.java) { limit.check(3) }.retryAfter)
+        assertEquals(1, assertThrows(LinkError::class.java) { limit.check(15_000_000_000L) }.retryAfter)
+        limit.check(15_000_000_001L)
+        assertEquals("missing", remoteError("404:60").state)
+        assertEquals("unauthorized", remoteError("401:60").state)
+    }
+
+    @Test fun remoteBodyLimitsUseOriginalUtf8BeforeSending() {
+        for ((op, max) in listOf("dispatch" to 65536, "takeover" to 16384, "account-change" to 2048)) {
+            val text = "合" + "a".repeat(max - 3)
+            checkRemoteBody(op, text)
+            assertEquals("oversize", assertThrows(LinkError::class.java) { checkRemoteBody(op, text + "x") }.state)
+        }
+        assertEquals("oversize", assertThrows(LinkError::class.java) {
+            checkRemoteBody("dispatch", "x".repeat(410000))
+        }.state)
+    }
+
     private class Session(var token: String? = null) {
         var paired = true
         var foreground = true

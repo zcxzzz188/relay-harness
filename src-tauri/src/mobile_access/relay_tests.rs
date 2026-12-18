@@ -610,6 +610,24 @@ async fn local_inner_tls() {
         .unwrap();
     let desk = ProbeDesktop::connect(&ep, &ticket).await.unwrap();
     let mut hub = Hub::new(Ok(Store::Memory(Ok(()))));
+    let mut state = crate::runner::SharedInner::default();
+    state.persisted = crate::mobile_access::tasks::tests::fixture();
+    state.persisted.projects[0].path = std::env::temp_dir().to_string_lossy().into();
+    state.capabilities = crate::capabilities::default_capabilities();
+    let pool = crate::codex_accounts::tests::Fixture::new();
+    pool.accounts(&["synthetic-a", "synthetic-b"]);
+    hub.accounts = pool.0.clone();
+    hub.model_path = Some(pool.roles());
+    let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = queued.clone();
+    hub.queue = Some(Arc::new(move |job, _, _, _| {
+        if job.is_some() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    let source = Arc::new(std::sync::Mutex::new(state));
+    hub.task_source = Arc::downgrade(&source);
+    hub.save = |_| Ok(());
     hub.remote = Some(remote::Desk::new(id));
     hub.remote.as_mut().unwrap().test_connected();
     let epoch = hub.epoch;
@@ -676,7 +694,8 @@ async fn local_inner_tls() {
     rejected(&ep, &qr.route_ticket, Failure::Upgrade(401)).await;
     closed(&mut old).await;
     println!("121s: same desktop online, unapproved route expired and closed");
-    for mode in ["PAIR", "SAVE_FAIL"] {
+    for mode in ["PAIR", "SAVE_FAIL", "BUSINESS"] {
+        let business = mode == "BUSINESS";
         let previous = status()["device"].clone();
         let (qr, display) = issue();
         timeout(DEADLINE, display).await.unwrap().unwrap();
@@ -691,8 +710,12 @@ async fn local_inner_tls() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        let payload = serde_json::json!({"project":"p","allowed":["Gpt"],"title":"synthetic",
+            "requirements":"x".repeat(24000),"files":[],
+            "steps":[{"agent":"Gpt","model":crate::models::DEFAULT_GPT_MODEL,"effort":"high","instruction":"synthetic"}]});
+        let dispatch = serde_json::json!({"operation":"dispatch","key":"a".repeat(32),"payload":payload.to_string()});
         let input = format!(
-            "{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{dispatch}\n",
             addr.port(),
             B64.encode(cert.as_ref()),
             qr.route_ticket,
@@ -717,8 +740,8 @@ async fn local_inner_tls() {
                 request: pending["id"].as_str().unwrap().into(),
                 code,
                 approve: true,
-                tasks: false,
-                accounts: false,
+                tasks: business,
+                accounts: business,
             })
             .unwrap();
         assert!(timeout(Duration::from_secs(15), jvm.wait())
@@ -727,6 +750,17 @@ async fn local_inner_tls() {
             .unwrap()
             .success());
         assert!(!run.is_finished());
+        if business {
+            assert_eq!(
+                status()["device"]["permissions"],
+                serde_json::json!(["view", "tasks", "accounts"])
+            );
+            assert_eq!(queued.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(source.lock().unwrap().persisted.operations.len(), 1);
+            println!("JNI + WSS + DO: account read, fragmented dispatch, receipt and retry, one queued job");
+            continue;
+        }
+        assert_eq!(queued.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(
             status()["device"]["permissions"],
             serde_json::json!(["view"])
@@ -739,6 +773,17 @@ async fn local_inner_tls() {
             assert_eq!(status()["device"], previous);
             service.manage(Manage::RemoteCancel).unwrap();
             assert_eq!(status()["device"], previous);
+            // The replacement scan may start only after the relay confirms
+            // the cancelled candidate has been removed from the snapshot.
+            timeout(DEADLINE, async {
+                while status()["online"] != true {
+                    assert!(!run.is_finished());
+                    sleep(Duration::from_millis(40)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(status()["activating"], false);
             println!("JNI storage failure: no promotion, original device retained");
         }
     }

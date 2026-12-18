@@ -22,10 +22,13 @@ async function send<T>(query:Query) {
   return invoke<Connection & {page?:{data:T}}>("connection",{action:"tasks",query});
 }
 
-export function Control({instance,enabled,target,dispatch,open,refresh,disconnect}:{
-  instance:string;enabled:boolean;target?:Target;dispatch:boolean;open:(id:string)=>void;refresh:()=>void;disconnect:(c:Connection)=>void;
+export function Control({instance,scope,enabled,target,dispatch,open,refresh,disconnect}:{
+  instance:string;scope?:string;enabled:boolean;target?:Target;dispatch:boolean;open:(id:string)=>void;refresh:()=>void;disconnect:(c:Connection)=>void;
 }) {
-  const storage="operations."+instance;
+  const storage="operations."+instance+(scope?"."+scope:"");
+  const originals=useRef(new Map<string,Query>());
+  // A stored target alone does not prove that a queued operation was accepted.
+  const [accepted,setAccepted]=useState<string[]>([]);
   const [pending,setPending]=useState<Record<string,string>>(()=>JSON.parse(localStorage.getItem(storage)||"{}"));
   const [missing,setMissing]=useState<string[]>([]);
   const [verb,setVerb]=useState("");
@@ -49,16 +52,25 @@ export function Control({instance,enabled,target,dispatch,open,refresh,disconnec
   const delay=useRef(0);
   const identity=dispatch?"dispatch":target?.id;
   useEffect(()=>{setPreview(undefined);setVerb("");setLines([empty]);setCatalog(undefined)},[identity]);
-  useEffect(()=>{if(!enabled)setPreview(undefined)},[enabled]);
+  useEffect(()=>{
+    if(!enabled){
+      setPreview(undefined);
+      if(scope){setCatalog(undefined);setInfo("");setAccepted([])}
+    }
+  },[enabled,scope]);
   function remember(key:string,id?:string){
     const next:Record<string,string>=JSON.parse(localStorage.getItem(storage)||"{}");
-    if(id===undefined)delete next[key];else next[key]=id;
+    if(id===undefined){delete next[key];originals.current.delete(key)}else next[key]=id;
     setMissing(keys=>keys.filter(k=>k!==key));
     localStorage.setItem(storage,JSON.stringify(next));
     setPending(next);
   }
   function handle(key:string,r:Receipt,submitted:boolean){
     setInfo((r.task?r.task+" · ":"")+r.reason);
+    originals.current.delete(key);
+    if(scope&&r.state==="rejected"){setCatalog(undefined);setPreview(undefined)}
+    if(scope)setAccepted(keys=>r.state==="accepted" ?
+      (keys.includes(key)?keys:[...keys,key]) : keys.filter(k=>k!==key));
     if(r.state!=="accepted")remember(key);
     else if(submitted || pending[key]==="")remember(key,r.id);
     if(!submitted && pending[key]==="" && r.id && ["done","accepted"].includes(r.state)){
@@ -75,7 +87,7 @@ export function Control({instance,enabled,target,dispatch,open,refresh,disconnec
     }else if(r.state!=="accepted")latest.current.refresh();
   }
   function error(link:Connection){
-    if(["revoked","unpaired","incompatible"].includes(link.state))latest.current.disconnect(link);
+    if(["revoked","unpaired","incompatible"].includes(link.state)||scope&&link.state!=="oversize")latest.current.disconnect(link);
     if(link.state==="limited")delay.current=Date.now()+(link.retry_after||60)*1000;
     setInfo(link.state==="oversize"?"内容过长，请缩短后重新确认。":messages[link.state]||"连接失败，请检查桌面状态。");
   }
@@ -99,8 +111,14 @@ export function Control({instance,enabled,target,dispatch,open,refresh,disconnec
               // A delayed POST can still arrive after this lookup. A manual
               // retry for this target must compete under the original key.
               setMissing(keys=>keys.includes(key)?keys:[...keys,key]);
-              setInfo("暂未查到回执。请先核对任务。再次确认同一操作将沿用原请求键。");
-            }else {if(reply.state!=="busy")error(reply);break}
+              setInfo(scope&&!originals.current.has(key)?"暂未查到回执。请在桌面核实，原请求内容已不在手机内存中。":"暂未查到回执。请先核对任务。再次确认同一操作将沿用原请求键。");
+            }else {
+              if(reply.state!=="busy"){
+                error(reply);
+                if(scope)return;
+              }
+              break;
+            }
           }
           if(!ended&&!document.hidden&&!lock.current&&!catalog&&(dispatch||verb==="takeover")){
             const reply=await send<Catalog>({operation:"catalog"});
@@ -108,7 +126,10 @@ export function Control({instance,enabled,target,dispatch,open,refresh,disconnec
             if(reply.page)setCatalog(reply.page.data);
             else if(reply.state!=="busy")error(reply);
           }
-        }catch{if(!ended)setInfo("连接中断，恢复后仅查询回执。")}
+        }catch{if(!ended){
+          if(scope)error({state:"interrupted",paired:true});
+          else setInfo("连接中断，恢复后仅查询回执。");
+        }}
       }
       if(!ended) timer=window.setTimeout(sync,Math.max(3000,Object.keys(pending).length*2000));
     }
@@ -146,23 +167,35 @@ export function Control({instance,enabled,target,dispatch,open,refresh,disconnec
     if(!dispatch && (preview.id!==target?.id||preview.revision!==target?.revision)){
       setInfo("任务已变化，请重新确认。");setPreview(undefined);return;
     }
+    if(scope && retryKey) {
+      const prior=originals.current.get(retryKey);
+      if(!prior||prior.operation!==preview.operation||prior.id!==preview.id||prior.revision!==preview.revision||prior.payload!==preview.payload){
+        setPreview(undefined);setInfo("原请求仍待核实，只能用原内容和修订重试。");return;
+      }
+    }
     lock.current=true;setBusy(true);
     const key=retryKey||Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,"0")).join("");
     try{
+      if(scope)originals.current.set(key,preview);
       remember(key,preview.id||"");
       const reply=await send<Receipt>({...preview,key});
       if(reply.page)handle(key,reply.page.data,true);
-      else if(["busy","forbidden","revoked","limited","oversize","unpaired"].includes(reply.state)){
+      else if(["busy","forbidden","revoked","limited","oversize","unpaired"].includes(reply.state)||scope&&reply.state==="unauthorized"){
         if(!retryKey)remember(key);
         if(reply.state==="busy")setInfo("正在刷新，本次未提交，请稍后重新确认。");
         else error(reply);
         latest.current.refresh();
-      }else setInfo("未收到回执，将查询桌面，请勿重复提交。");
-    }catch{setInfo("未能确认提交结果，请核对桌面任务。")}
+      }else if(scope)error(reply);
+      else setInfo("未收到回执，将查询桌面，请勿重复提交。");
+    }catch{
+      if(scope)error({state:"interrupted",paired:true});
+      else setInfo("未能确认提交结果，请核对桌面任务。");
+    }
     finally{lock.current=false;setBusy(false);setPreview(undefined)}
   }
 
-  const blocked=busy||!enabled||(!retryKey&&waiting.length>0&&(dispatch||target?.status!=="queued"));
+  const blocked=busy||!enabled||!!(scope&&retryKey&&!originals.current.has(retryKey))||
+    (!retryKey&&waiting.length>0&&(dispatch||target?.status!=="queued"||!!scope&&waiting.some(k=>!accepted.includes(k))));
   const update=(i:number,line:Line)=>setLines(lines.map((v,j)=>j===i?line:v));
   const show=dispatch||!!target;
   const label=(v:string)=>v==="resume"&&target?.original?.pending?"继续接手":verbs[v];

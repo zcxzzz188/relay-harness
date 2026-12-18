@@ -1067,9 +1067,13 @@ pub(crate) mod tests {
 
     impl Fixture {
         pub(crate) fn new() -> Self {
+            // Several parallel mobile tests can observe the same Windows clock tick.
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
             let root = std::env::temp_dir().join(format!(
-                "harness-codex-pool ' fixture-{}-{}",
+                "harness-codex-pool ' fixture-{}-{}-{}",
                 std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -1077,6 +1081,12 @@ pub(crate) mod tests {
             ));
             fs::create_dir_all(&root).unwrap();
             Self(AccountStore { root })
+        }
+
+        pub(crate) fn roles(&self) -> PathBuf {
+            let path = self.0.root.join("roles.json");
+            fs::write(&path, include_bytes!("../../agent-roles.json")).unwrap();
+            path
         }
 
         pub(crate) fn usage(&self, name: &str, used_5h: f64, used_week: f64) {

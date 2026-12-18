@@ -35,6 +35,7 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
     private val vault = Vault(screen)
     private val candidate = Vault(screen, candidate = true)
     @Volatile private var remote: RemotePair? = null
+    private val remoteLimit = RemoteLimit()
     @Volatile private var progress = "pending"
     private val worker = Executors.newSingleThreadExecutor()
     private var scanner: Dialog? = null
@@ -173,24 +174,41 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
                 val recovering = ticket == null && candidate.exists()
                 val stored = ticket ?: try { if (recovering) candidate.read() else vault.read() }
                     catch (_: Exception) { throw LinkError("storage") }
+                val cached = remote
+                if (cached != null && (ticket != null || recovering || stored.getInt("v") != 2 || !cached.available)) {
+                    cached.close()
+                    remote = null
+                }
                 if (stored.getInt("v") == 2) {
-                    if (action == "tasks") throw LinkError("forbidden")
                     access = null
-                    val url = stored.getString("relay_url")
-                    val relay = RelayLink(url, requireNotNull(java.net.URI(url).host))
-                    val route = (if (ticket == null) stored.getJSONObject("grant") else stored).getString("route_ticket")
-                    val op = when { raw != null -> 0; recovering -> 1; action == "unlink" -> 3; else -> 2 }
-                    val session = RemotePair()
-                    remote = session
-                    progress = "relay_connect"
-                    val (client, request) = relay.connection(route, session.receiveBy)
+                    remoteLimit.check()
                     val active = { foreground && start == generation }
+                    val query = if (action == "tasks") {
+                        if (recovering) throw LinkError("verify_later")
+                        val args = invoke.getArgs().getJSONObject("query")
+                        checkRemoteBody(args.optString("operation"), args.optString("payload"))
+                        args.toString().toByteArray()
+                    } else null
+                    val session = remote ?: RemotePair()
                     val data = try {
-                        session.run(client, request, op, (raw ?: stored.toString()).toByteArray(), active,
-                            { state, value -> if (active()) { code = value; progress = state } },
-                            { candidate.save(JSONObject(String(it, Charsets.UTF_8))) },
-                            { vault.save(candidate.read()); candidate.clear() })
+                        val meta = if (remote == null) {
+                            val url = stored.getString("relay_url")
+                            val relay = RelayLink(url, requireNotNull(java.net.URI(url).host))
+                            val route = (if (ticket == null) stored.getJSONObject("grant") else stored).getString("route_ticket")
+                            val op = when { raw != null -> 0; recovering -> 1; action == "unlink" -> 3; else -> 2 }
+                            remote = session
+                            progress = "relay_connect"
+                            val (client, request) = relay.connection(route, session.receiveBy)
+                            session.run(client, request, op, (raw ?: stored.toString()).toByteArray(), active,
+                                { state, value -> if (active()) { code = value; progress = state } },
+                                { candidate.save(JSONObject(String(it, Charsets.UTF_8))) },
+                                { vault.save(candidate.read()); candidate.clear() }, keep = true)
+                        } else if (query == null) {
+                            session.call(if (action == "unlink") 9 else 8, byteArrayOf(), active)
+                        } else null
+                        if (query == null) meta else session.call(7, query, active)
                     } catch (e: LinkError) {
+                        remoteLimit.record(e)
                         if (active() && e.state == "revoked" && !candidate.exists()) vault.clear()
                         if (candidate.exists() && e.state in listOf("interrupted", "relay_error", "route_missing"))
                             throw LinkError("verify_later")
@@ -200,6 +218,8 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
                     if (data == null) {
                         vault.clear()
                         finish(invoke, result("unpaired"))
+                    } else if (query != null) {
+                        finish(invoke, result("tasks").apply { put("page", JSONObject(String(data, Charsets.UTF_8))) })
                     } else finish(invoke, result("online").apply { put("meta", JSONObject(String(data, Charsets.UTF_8))) })
                     return@execute
                 }
@@ -253,7 +273,10 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
                 finish(invoke, result("invalid"))
             } finally {
                 current = null
-                remote = null
+                if (remote?.available != true) {
+                    remote?.close()
+                    remote = null
+                }
             }
         }
     }
@@ -279,7 +302,15 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
         code = null
         scanned = null
         scanner?.cancel()
-        remote?.cancel()
+        remote?.let { session ->
+            session.cancel()
+            worker.execute {
+                if (remote === session) {
+                    session.close()
+                    remote = null
+                }
+            }
+        }
         current?.cancel()
     }
 

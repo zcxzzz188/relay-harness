@@ -18,10 +18,21 @@ import java.util.concurrent.TimeUnit
 internal class RemotePair : WebSocketListener() {
     val receiveBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
     private external fun step(operation: Int, bytes: ByteArray): ByteArray
-    private val frames = ArrayBlockingQueue<ByteArray>(16)
+    private val frames = ArrayBlockingQueue<ByteArray>(48)
     @Volatile private var socket: WebSocket? = null
     @Volatile private var stopped: String? = null
     @Volatile private var stage = "relay_connect"
+
+    private var client: OkHttpClient? = null
+    val available get() = stopped == null && socket != null
+
+    // Called on the plugin worker that owns the thread-local Rust session.
+    fun close() {
+        cancel()
+        client?.dispatcher?.executorService?.shutdown()
+        client = null
+        step(6, byteArrayOf())
+    }
 
     fun cancel(state: String = "interrupted") {
         stopped = state
@@ -53,12 +64,41 @@ internal class RemotePair : WebSocketListener() {
 
     fun run(client: OkHttpClient, request: Request, operation: Int, record: ByteArray,
             current: () -> Boolean, status: (String, String?) -> Unit,
-            persist: (ByteArray) -> Unit, promote: () -> Unit): ByteArray? {
+            persist: (ByteArray) -> Unit, promote: () -> Unit, keep: Boolean = false): ByteArray? {
+        this.client = client
+        var retained = false
+        try {
+            val data = exchange(operation, record, current, status, persist, promote) {
+                RelayLink.open(client, request, this)
+            }
+            retained = keep && data != null
+            return data
+        } finally {
+            if (!retained) close()
+        }
+    }
+
+    fun call(operation: Int, query: ByteArray, current: () -> Boolean): ByteArray? {
+        require(operation in 7..9 && available)
+        try {
+            return exchange(operation, query, current, { _, _ -> }, { error("unexpected save") },
+                { error("unexpected grant") }, { error("closed") })
+        } catch (e: Exception) {
+            if (e !is LinkError || e.state !in listOf("missing", "oversize", "forbidden")) close()
+            throw e
+        } finally {
+            if (operation == 9) close()
+        }
+    }
+
+    private fun exchange(operation: Int, record: ByteArray, current: () -> Boolean,
+                         status: (String, String?) -> Unit, persist: (ByteArray) -> Unit,
+                         promote: () -> Unit, open: () -> WebSocket): ByteArray? {
         fun live() {
             if (!current()) throw LinkError("interrupted")
             stopped?.let { throw LinkError(it) }
         }
-        var deadline = receiveBy
+        var deadline = if (operation < 7) receiveBy else System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
         var waiting = operation == 1
         var displayed = ""
         try {
@@ -74,9 +114,16 @@ internal class RemotePair : WebSocketListener() {
                 if (event == 255) throw LinkError(String(payload, Charsets.UTF_8))
                 if (socket == null) {
                     if (deadline - System.nanoTime() <= 0) throw LinkError("relay_connect_timeout")
-                    socket = RelayLink.open(client, request, this)
+                    socket = open()
                 }
-                if (wire.isNotEmpty() && socket?.send(wire.toByteString()) != true) throw LinkError("interrupted")
+                var at = 0
+                while (at < wire.size) {
+                    live()
+                    val size = 22 + ByteBuffer.wrap(wire, at + 18, 4).int
+                    require(size in 22..16406 && size <= wire.size - at)
+                    if (socket?.send(wire.toByteString(at, size)) != true) throw LinkError("interrupted")
+                    at += size
+                }
                 when (event) {
                     1 -> stage = "desktop_verify"
                     2 -> {
@@ -99,7 +146,8 @@ internal class RemotePair : WebSocketListener() {
                         reply = step(5, byteArrayOf())
                         continue
                     }
-                    5 -> return payload
+                    5, 7 -> return payload
+                    8 -> throw remoteError(String(payload, Charsets.UTF_8))
                     6 -> return null
                 }
                 while (true) {
@@ -115,6 +163,7 @@ internal class RemotePair : WebSocketListener() {
                         continue
                     }
                     if (left <= 0) throw LinkError(when {
+                        operation >= 7 -> "interrupted"
                         waiting -> "verify_later"
                         stage == "approval_pending" -> "expired"
                         else -> stage + "_timeout"
@@ -127,9 +176,6 @@ internal class RemotePair : WebSocketListener() {
                 }
             }
         } finally {
-            socket?.cancel()
-            client.dispatcher.executorService.shutdown()
-            step(6, byteArrayOf())
             status("pending", null)
         }
     }

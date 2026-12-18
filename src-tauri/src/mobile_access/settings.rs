@@ -224,6 +224,7 @@ fn selection(
 }
 
 pub(super) fn change_model(
+    #[cfg(test)] model_path: Option<&std::path::Path>,
     agent: &str,
     rev: &str,
     body: &[u8],
@@ -231,15 +232,17 @@ pub(super) fn change_model(
     cfg: &AppConfig,
 ) -> Result<(), &'static str> {
     let change = selection(agent, body, caps, cfg)?;
-    router::save_model_and_router_settings(&change, None, None, None, rev)
-        .map(drop)
-        .map_err(|e| {
-            if e == router::SETTINGS_CONFLICT {
-                STALE
-            } else {
-                SAVE
-            }
-        })
+    #[cfg(test)]
+    let saved = router::checked_save(model_path.ok_or(SAVE)?, rev, &change, None, None, None);
+    #[cfg(not(test))]
+    let saved = router::save_model_and_router_settings(&change, None, None, None, rev);
+    saved.map(drop).map_err(|e| {
+        if e == router::SETTINGS_CONFLICT {
+            STALE
+        } else {
+            SAVE
+        }
+    })
 }
 
 #[cfg(test)]

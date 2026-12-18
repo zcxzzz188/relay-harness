@@ -141,7 +141,7 @@ fn finish(d: &mut Desk, p: &mut Phone) {
     assert_eq!(ev, 5);
     let meta: DesktopMeta = parse(&b).unwrap();
     assert_eq!(meta.instance_id, d.id.id);
-    assert!(meta.features.is_empty());
+    assert_eq!(meta.features, ["tasks", "task_control", "accounts"]);
     assert!(d.peers[&CH].access.is_some());
 }
 fn paired() -> (Desk, Vec<u8>) {
@@ -303,8 +303,19 @@ fn unactivated_cannot_exchange_read_write_or_unlink() {
         Op::Token,
         Op::Meta,
         Op::Tasks,
+        Op::Detail,
+        Op::Results,
+        Op::Catalog,
+        Op::Receipt,
+        Op::Accounts,
+        Op::Models,
         Op::Dispatch,
+        Op::Pause,
+        Op::Resume,
+        Op::Takeover,
         Op::AccountChange,
+        Op::ModelChange,
+        Op::UsageRefresh,
         Op::Unlink,
     ] {
         let req = Request {
@@ -320,6 +331,7 @@ fn unactivated_cannot_exchange_read_write_or_unlink() {
             .identity(&mem(), CH, req, &serde_json::to_vec(&proof).unwrap())
             .is_err());
         assert!(d.id.active.is_none() && d.peers[&CH].access.is_none());
+        assert!(d.business.is_none());
     }
     let mut bad = proof;
     bad.credential = random_hex::<32>().unwrap();
@@ -611,3 +623,6 @@ fn wrong_or_missing_alpn_and_tls12_cannot_authenticate() {
             .is_err());
     }
 }
+
+#[path = "remote_business_tests.rs"]
+mod business;

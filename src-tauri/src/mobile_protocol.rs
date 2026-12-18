@@ -375,6 +375,126 @@ pub struct TaskQuery {
     payload: String,
 }
 
+impl TaskQuery {
+    // Only the typed mobile query crosses JNI. No method, URI or auth header
+    // is taken from the WebView. The server independently validates the fields.
+    pub(crate) fn remote(
+        self,
+    ) -> Option<(
+        transport::Op,
+        transport::Params,
+        transport::Headers,
+        Vec<u8>,
+    )> {
+        use transport::{Headers, Op, Params};
+        let mut params = Params::default();
+        let mut headers = Headers::default();
+        let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let op = if self.operation.is_empty() {
+            if !self.key.is_empty()
+                || !self.revision.is_empty()
+                || !self.payload.is_empty()
+                || !self.id.is_empty() && !hex(&self.id, 64)
+                || !self.batch.is_empty() && (self.id.is_empty() || self.id != self.batch)
+                || !self.etag.is_empty()
+                    && !self
+                        .etag
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .is_some_and(|s| hex(s, 64))
+            {
+                return None;
+            }
+            headers.if_none_match = self.etag;
+            params.id = self.id;
+            params.batch = self.batch;
+            params.cursor = self.cursor;
+            params.status = self.status;
+            params.project = self.project;
+            params.task = self.task;
+            if params.id.is_empty() {
+                Op::Tasks
+            } else if params.batch.is_empty() {
+                Op::Detail
+            } else {
+                Op::Results
+            }
+        } else {
+            if [
+                &self.batch,
+                &self.cursor,
+                &self.status,
+                &self.project,
+                &self.task,
+                &self.etag,
+            ]
+            .iter()
+            .any(|s| !s.is_empty())
+            {
+                return None;
+            }
+            match self.operation.as_str() {
+                "receipt"
+                    if hex(&self.key, 32)
+                        && self.id.is_empty()
+                        && self.revision.is_empty()
+                        && self.payload.is_empty() =>
+                {
+                    params.key = self.key;
+                    Op::Receipt
+                }
+                name if self.key.is_empty()
+                    && self.id.is_empty()
+                    && self.revision.is_empty()
+                    && self.payload.is_empty() =>
+                {
+                    match name {
+                        "catalog" => Op::Catalog,
+                        "accounts" => Op::Accounts,
+                        "models" => Op::Models,
+                        _ => return None,
+                    }
+                }
+                name if hex(&self.key, 32) => {
+                    headers.key = self.key;
+                    if self.id.is_empty() && self.revision.is_empty() {
+                        match name {
+                            "dispatch" => Op::Dispatch,
+                            "usage-refresh" => Op::UsageRefresh,
+                            _ => return None,
+                        }
+                    } else {
+                        if !hex(&self.revision, 64) {
+                            return None;
+                        }
+                        headers.if_match = format!("\"{}\"", self.revision);
+                        if name == "model-change"
+                            && matches!(self.id.as_str(), "GPT" | "Gemini" | "DeepSeek")
+                        {
+                            params.agent = self.id;
+                            Op::ModelChange
+                        } else {
+                            if !hex(&self.id, 64) {
+                                return None;
+                            }
+                            params.id = self.id;
+                            match name {
+                                "pause" => Op::Pause,
+                                "resume" => Op::Resume,
+                                "takeover" => Op::Takeover,
+                                "account-change" => Op::AccountChange,
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        };
+        Some((op, params, headers, self.payload.into_bytes()))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct TaskPage {
     unchanged: Option<bool>,
@@ -557,6 +677,8 @@ pub struct DesktopMeta {
     pub desktop_version: String,
     pub protocol_major: u16,
     pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_scope: Option<String>,
     pub permissions: Vec<String>,
     pub features: Vec<String>,
 }
@@ -771,6 +893,7 @@ mod tests {
             desktop_version: env!("CARGO_PKG_VERSION").into(),
             protocol_major: PROTOCOL_MAJOR,
             instance_id: "test".into(),
+            receipt_scope: None,
             permissions: vec![],
             features: vec![],
         };

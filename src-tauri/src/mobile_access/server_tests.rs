@@ -1081,6 +1081,7 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
     let pool = crate::codex_accounts::tests::Fixture::new();
     pool.accounts(&["private-a", "private-b"]);
     h.accounts = pool.0.clone();
+    h.model_path = Some(pool.roles());
     let mut state = crate::runner::SharedInner::default();
     state.persisted = tasks::tests::fixture();
     state.capabilities = crate::capabilities::default_capabilities();

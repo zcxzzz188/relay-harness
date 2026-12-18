@@ -211,7 +211,7 @@ pub fn save_model_and_router_settings(
     Ok(updated)
 }
 
-fn checked_save(
+pub(crate) fn checked_save(
     path: &Path, expected: &str, selections: &HashMap<String, AgentModelSelection>,
     semantic_router: Option<&SemanticRouterConfig>, watchdog: Option<bool>, fallback: Option<bool>,
 ) -> Result<RolesConfig, String> {
