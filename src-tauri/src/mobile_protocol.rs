@@ -48,6 +48,23 @@ pub mod transport {
         reason: Option<Reason>,
     }
 
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Slot {
+        route_id: String,
+        expires: u64,
+        until: Option<u64>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Slots {
+        generation: u64,
+        revision: u64,
+        candidate: Option<Slot>,
+        activating: Option<Slot>,
+        device: Option<Slot>,
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     pub enum FrameError {
         Version,
@@ -62,7 +79,6 @@ pub mod transport {
         pub payload: &'a [u8],
     }
 
-    #[cfg(desktop)]
     impl<'a> Outer<'a> {
         fn validate(&self) -> Result<(), FrameError> {
             if self.kind == Kind::Data {
@@ -75,6 +91,30 @@ pub mod transport {
             }
             if !self.payload.trim_ascii_start().starts_with(b"{") {
                 return Err(FrameError::Metadata);
+            }
+            if matches!(self.kind, Kind::Register | Kind::Ready)
+                && self.channel_id == 3u128.to_be_bytes()
+            {
+                let s: Slots =
+                    serde_json::from_slice(self.payload).map_err(|_| FrameError::Metadata)?;
+                let valid = |r: &Slot| valid_id(&r.route_id) && r.expires > 0;
+                let plain = |r: &Slot| valid(r) && r.until.is_none();
+                if s.generation == 0
+                    || s.revision == 0
+                    || s.candidate.is_some() && s.activating.is_some()
+                    || s.candidate.as_ref().is_some_and(|r| !plain(r))
+                    || s.device.as_ref().is_some_and(|r| !plain(r))
+                    || s.activating.as_ref().is_some_and(|r| {
+                        !valid(r) || r.until.is_none_or(|v| v == 0 || v > r.expires)
+                    })
+                    || s.device
+                        .as_ref()
+                        .zip(s.activating.as_ref().or(s.candidate.as_ref()))
+                        .is_some_and(|(a, b)| a.route_id == b.route_id)
+                {
+                    return Err(FrameError::Metadata);
+                }
+                return Ok(());
             }
             let control: RouteControl =
                 serde_json::from_slice(self.payload).map_err(|_| FrameError::Metadata)?;
@@ -258,8 +298,6 @@ pub mod transport {
         u32::from_be_bytes(prefix.try_into().unwrap()) as usize
     }
 
-    // serde_json is currently a desktop dependency. The wire types above are shared.
-    #[cfg(desktop)]
     impl Message {
         fn validate(&self) -> Result<(), FrameError> {
             let (version, seq, rid) = match self {

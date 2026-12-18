@@ -1,18 +1,18 @@
-// The only data accepted in step 2 is HPR2 followed by a random 16-byte nonce.
+// The room sees signed routes, never the contents of the inner TLS stream.
 interface Env {
   ROOM: DurableObjectNamespace
   ROOM_ID: string
   RELAY_HOST: string
   VERIFY_KEY: string
 }
-type Slot = "candidate" | "device"
+type Slot = "candidate" | "activating" | "device"
 type Ticket = {
   v: number, aud: string, room: string, role: "desktop" | Slot,
   jti: string, iat: number, exp: number, generation: number
 }
-type Route = { route_id: string, expires: number }
+type Route = { route_id: string, expires: number, until?: number }
 type Connection = { generation: number, second?: number, count?: number }
-type Desktop = Connection & { role: "desktop", slots: Partial<Record<Slot, Route>> }
+type Desktop = Connection & { role: "desktop", slots: Partial<Record<Slot, Route>>, revision?: number }
 type Phone = Connection & Route & { role: Slot, channel: string }
 type Attachment = Desktop | Phone
 
@@ -71,9 +71,9 @@ export default {
   }
 }
 
-const REGISTER = 1, OPEN = 2, READY = 3, DATA = 4
+const REGISTER = 1, OPEN = 2, READY = 3, DATA = 4, CLOSE = 5
 // Registration and its ACK address a control slot. Live data channels are random.
-const selectors = { candidate: "0".repeat(31) + "1", device: "0".repeat(31) + "2" }
+const selectors = { candidate: "0".repeat(31) + "1", device: "0".repeat(31) + "2", snapshot: "0".repeat(31) + "3" }
 function control(kind: number, channel: string, value: object) {
   const body = utf8.encode(JSON.stringify(value))
   const frame = new Uint8Array(22 + body.length)
@@ -95,7 +95,7 @@ export class Room {
   }
 
   // Reconstruct on every event, including the first event after hibernation.
-  private live(except?: WebSocket) {
+  private live(except?: WebSocket, registering?: WebSocket) {
     const peers = new Map<WebSocket, Attachment>()
     let desktop: WebSocket | undefined
     for (const ws of this.state.getWebSockets()) {
@@ -106,9 +106,14 @@ export class Room {
     }
     const desk = desktop ? peers.get(desktop) as Desktop : undefined
     const t = now()
+    // Only the current desktop may atomically move an existing channel to
+    // the next stage. Its registration can arrive after the previous cutoff.
+    // Never defer expiry for a phone, a new Upgrade or a DATA frame.
+    const updating = desktop !== undefined && registering === desktop
     if (desk && desktop) {
-      for (const key of ["candidate", "device"] as const) {
-        if ((desk.slots[key]?.expires ?? Infinity) <= t) {
+      for (const key of ["candidate", "activating", "device"] as const) {
+        const route = desk.slots[key]
+        if (route && (route.until ?? route.expires) <= t && !updating) {
           delete desk.slots[key]
           desktop.serializeAttachment(desk)
         }
@@ -119,7 +124,7 @@ export class Room {
       if (a.role === "desktop") continue
       const slot = desk?.slots[a.role]
       if (!desk || desk.generation !== a.generation || slot?.route_id !== a.route_id ||
-          a.expires <= t || a.expires > slot.expires) {
+          (!updating && a.expires <= t) || a.expires > slot.expires) {
         close(ws, desk ? "EXPIRED" : "DESKTOP_OFFLINE")
       } else {
         phones.set(ws, a)
@@ -145,12 +150,13 @@ export class Room {
       attachment = { role, generation, slots: {} }
     } else {
       if (!desktop || !desk) return deny(503, "DESKTOP_OFFLINE")
-      const slot = desk.slots[role]
+      const key = role === "device" && desk.slots.activating?.route_id === jti ? "activating" : role
+      const slot = desk.slots[key]
       if (!slot || slot.route_id !== jti || exp !== slot.expires) return deny(403)
-      for (const phone of phones.values()) if (phone.role === role) return deny(409)
+      for (const phone of phones.values()) if (phone.role === key) return deny(409)
       const channel = hex(crypto.getRandomValues(new Uint8Array(16)))
-      attachment = { role, generation: desk.generation, channel, ...slot }
-      desktop.send(control(OPEN, channel, { generation: desk.generation, ...slot }))
+      attachment = { role: key, generation: desk.generation, channel, ...slot }
+      desktop.send(control(OPEN, channel, { generation: desk.generation, route_id: jti, expires: exp }))
     }
     const [client, server] = Object.values(new WebSocketPair())
     this.state.acceptWebSocket(server)
@@ -160,11 +166,13 @@ export class Room {
   }
 
   webSocketMessage(ws: WebSocket, message: ArrayBuffer | string) {
-    const { desktop, desk, phones } = this.live()
+    const snapshot = typeof message !== "string" && message.byteLength >= 22 &&
+      new Uint8Array(message)[1] === REGISTER && hex(new Uint8Array(message, 2, 16)) === selectors.snapshot
+    const { desktop, desk, phones } = this.live(undefined, snapshot ? ws : undefined)
     const a = ws === desktop ? desk : phones.get(ws)
     try {
       if (!desktop || !desk || !a || typeof message === "string" ||
-          message.byteLength < 22 || message.byteLength > 22 + 1024) throw Error()
+          message.byteLength < 22 || message.byteLength > 22 + 16384) throw Error()
       const frame = new Uint8Array(message)
       if (frame[0] !== 2 || new DataView(message).getUint32(18) !== frame.length - 22) throw Error()
       const t = now()
@@ -177,7 +185,48 @@ export class Room {
       }
       ws.serializeAttachment(a)
       const channel = hex(frame.subarray(2, 18))
+      if (frame[1] !== DATA && frame.length > 22 + 1024) throw Error()
+      if (frame[1] === CLOSE && a.role === "desktop") {
+        for (const [peer, p] of phones) if (p.channel === channel) close(peer)
+        return
+      }
       if (frame[1] === REGISTER && a.role === "desktop") {
+        if (channel === selectors.snapshot) {
+          // Whole-route snapshots are fenced by the desktop connection and revision.
+          // A retry after a lost ACK must not transfer a second channel.
+          const body = decode.decode(frame.subarray(22))
+          const { generation, revision, candidate, activating, device } = JSON.parse(body)
+          const slots: Desktop["slots"] = {}
+          for (const key of ["candidate", "activating", "device"] as const) {
+            const value = { candidate, activating, device }[key]
+            if (value === undefined) continue
+            const { route_id, expires, until } = value
+            if (!id(route_id) || !Number.isSafeInteger(expires) || expires <= t ||
+                expires - t > (key === "candidate" ? 120 : 90 * 86400) ||
+                (key === "activating" ? (!Number.isSafeInteger(until) || until <= t || until > t + 120 ||
+                  until > expires) : until !== undefined)) throw Error()
+            slots[key] = { route_id, expires, until }
+          }
+          if (generation !== a.generation || !Number.isSafeInteger(revision) || revision <= 0 ||
+              revision < (a.revision ?? 0) || (candidate && activating) ||
+              (device && (candidate ?? activating)?.route_id === device.route_id) ||
+              body !== JSON.stringify({ generation, revision, ...slots }) ||
+              (revision === a.revision && JSON.stringify(slots) !== JSON.stringify(a.slots))) throw Error()
+          if (revision !== a.revision) {
+            for (const [peer, p] of phones) {
+              const next = p.role === "candidate" && activating && activating.until - 120 < p.expires ? "activating" :
+                p.role === "activating" && device?.route_id === p.route_id ? "device" : null
+              if (next) peer.serializeAttachment({ ...p, role: next, ...slots[next], until: slots[next]?.until })
+            }
+            a.slots = slots
+            a.revision = revision
+            ws.serializeAttachment(a)
+            this.live()
+          }
+          ws.send(control(READY, channel, { generation, revision, ...slots }))
+          return
+        }
+        if (a.revision) throw Error()
         const role = channel === selectors.device ? "device" :
           channel === selectors.candidate ? "candidate" : null
         if (!role) throw Error()
@@ -197,8 +246,8 @@ export class Room {
         ws.send(control(READY, channel, { generation, route_id, expires }))
         return
       }
-      if (frame[1] !== DATA || frame.length !== 42 || decode.decode(frame.subarray(22, 26)) !== "HPR2")
-        throw Error()
+      if (frame[1] !== DATA || frame.length <= 22) throw Error()
+      if (!desk.revision && (frame.length !== 42 || decode.decode(frame.subarray(22, 26)) !== "HPR2")) throw Error()
       if (a.role !== "desktop") {
         if (a.channel !== channel) throw Error()
         desktop.send(message)
@@ -216,11 +265,18 @@ export class Room {
 
   webSocketClose(ws: WebSocket, code: number) {
     if (code !== 1006) ws.close()
-    this.live(ws)
+    this.depart(ws)
   }
 
   webSocketError(ws: WebSocket) {
     close(ws)
-    this.live(ws)
+    this.depart(ws)
+  }
+
+  private depart(ws: WebSocket) {
+    const a: Attachment = ws.deserializeAttachment()
+    const { desktop, desk } = this.live(ws)
+    if (a.role !== "desktop" && desk?.revision && a.generation === desk.generation)
+      desktop?.send(control(CLOSE, a.channel, {}))
   }
 }

@@ -587,3 +587,162 @@ async fn local_checks() {
     restarted.socket.close(None).await.unwrap();
     worker.kill().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "loopback Wrangler, private JVM stdin/stdout and actual debug JNI library"]
+async fn local_inner_tls() {
+    use crate::mobile_access::{
+        remote,
+        storage::{RemoteId, Store},
+        Hub, Manage, MobileAccess,
+    };
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut id = RemoteId::new(format!("wss://{HOST}/relay/v2"), HOST.into()).unwrap();
+    id.enabled = true;
+    id.generation = chrono::Utc::now().timestamp_millis() as u64;
+    let gen = id.generation;
+    let signer = Signer::restore(&id.signing).unwrap();
+    let upstream = listener().await.local_addr().unwrap();
+    let mut worker = wrangler(upstream, &id.room, &signer).await;
+    let ep = local_tls(upstream).await;
+    let ticket = signer
+        .issue(HOST, &id.room, Role::Desktop, gen, now() + 60)
+        .unwrap();
+    let desk = ProbeDesktop::connect(&ep, &ticket).await.unwrap();
+    let mut hub = Hub::new(Ok(Store::Memory(Ok(()))));
+    hub.remote = Some(remote::Desk::new(id));
+    hub.remote.as_mut().unwrap().test_connected();
+    let epoch = hub.epoch;
+    let service = MobileAccess(Arc::new(std::sync::Mutex::new(hub)));
+    let server = service.clone();
+    let run = tokio::spawn(async move { remote::drive(&server, epoch, gen, desk.socket).await });
+    let status = || service.manage(Manage::Status).unwrap()["remote"].clone();
+    timeout(DEADLINE, async {
+        while status()["online"] != true {
+            assert!(!run.is_finished());
+            sleep(Duration::from_millis(40)).await
+        }
+    })
+    .await
+    .unwrap();
+    let issue = || {
+        let mut h = service.0.lock().unwrap();
+        let Hub {
+            storage, remote, ..
+        } = &mut *h;
+        remote
+            .as_mut()
+            .unwrap()
+            .test_start(storage.as_ref().unwrap())
+    };
+    let (qr, display) = issue();
+    let started = Instant::now();
+    timeout(DEADLINE, display).await.unwrap().unwrap();
+    let mut old = ep.upgrade(&qr.route_ticket).await.unwrap();
+    let ready = read(&mut old).await;
+    assert_eq!(Outer::decode(&ready).unwrap().kind, Kind::Ready);
+    let mut handset =
+        crate::remote_tls::phone::Phone::new(0, &serde_json::to_vec(&qr).unwrap()).unwrap();
+    assert_eq!(handset.feed(&ready).unwrap().0, 1);
+    old.send(Message::Binary(handset.drain().unwrap().into()))
+        .await
+        .unwrap();
+    assert_eq!(handset.feed(&read(&mut old).await).unwrap().0, 0);
+    assert!(status()["pending"].is_null());
+    old.send(Message::Binary(handset.drain().unwrap().into()))
+        .await
+        .unwrap();
+    assert_eq!(handset.feed(&read(&mut old).await).unwrap().0, 2);
+    let unapproved = status()["pending"].clone();
+    assert!(unapproved["id"].is_string());
+    tokio::time::sleep_until((started + Duration::from_secs(61)).into()).await;
+    assert!(!run.is_finished() && status()["online"] == true);
+    assert_eq!(status()["pending"], unapproved);
+    rejected(&ep, &qr.route_ticket, Failure::Upgrade(409)).await;
+    println!("61s: desktop online after desktop ticket expiry, scan slot occupied");
+    tokio::time::sleep_until((started + Duration::from_secs(121)).into()).await;
+    assert!(!run.is_finished() && status()["online"] == true);
+    assert!(status()["ticket"].is_null());
+    assert!(status()["pending"].is_null());
+    assert!(service
+        .manage(Manage::RemoteDecide {
+            request: unapproved["id"].as_str().unwrap().into(),
+            code: unapproved["code"].as_str().unwrap().into(),
+            approve: true,
+            tasks: false,
+            accounts: false
+        })
+        .is_err());
+    rejected(&ep, &qr.route_ticket, Failure::Upgrade(401)).await;
+    closed(&mut old).await;
+    println!("121s: same desktop online, unapproved route expired and closed");
+    for mode in ["PAIR", "SAVE_FAIL"] {
+        let previous = status()["device"].clone();
+        let (qr, display) = issue();
+        timeout(DEADLINE, display).await.unwrap().unwrap();
+        let (addr, cert) = ep.local.as_ref().unwrap();
+        let mut jvm = child("java")
+            .arg("-cp")
+            .arg(std::env::var_os("RELAY_TEST_CP").unwrap())
+            .arg("com.harness.mobile.RelayLinkTestKt")
+            .arg(mode)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug/harness_lib.dll"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = format!(
+            "{}\n{}\n{}\n{}\n",
+            addr.port(),
+            B64.encode(cert.as_ref()),
+            qr.route_ticket,
+            serde_json::to_string(&qr).unwrap()
+        );
+        jvm.stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(jvm.stdout.take().unwrap()).lines();
+        let code = timeout(Duration::from_secs(15), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let pending = &status()["pending"];
+        assert!(pending["code"] == code);
+        service
+            .manage(Manage::RemoteDecide {
+                request: pending["id"].as_str().unwrap().into(),
+                code,
+                approve: true,
+                tasks: false,
+                accounts: false,
+            })
+            .unwrap();
+        assert!(timeout(Duration::from_secs(15), jvm.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+        assert!(!run.is_finished());
+        assert_eq!(
+            status()["device"]["permissions"],
+            serde_json::json!(["view"])
+        );
+        if mode == "PAIR" {
+            assert_eq!(status()["activating"], false);
+            println!("JNI + Kotlin + WSS + DO: pinned TLS, same exporter, staged save/activate, token and view-only meta");
+        } else {
+            assert_eq!(status()["activating"], true);
+            assert_eq!(status()["device"], previous);
+            service.manage(Manage::RemoteCancel).unwrap();
+            assert_eq!(status()["device"], previous);
+            println!("JNI storage failure: no promotion, original device retained");
+        }
+    }
+    service.manage(Manage::RemoteDisable).unwrap();
+    timeout(DEADLINE, run).await.unwrap().unwrap().unwrap();
+    worker.kill().await.unwrap();
+}

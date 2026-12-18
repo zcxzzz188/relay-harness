@@ -1,13 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "./mobileAccess.css";
 
 type Status = {
-  can_manage: boolean;
+  can_manage: boolean; lan_enabled: boolean;
   addresses: string[]; running: boolean; port: number; ip: string | null;
   host: string | null; ticket: number | null; error: string | null;
   pending: { id: string; name: string; code: string } | null;
   device: { id: string; permissions: string[]; expires: number } | null;
+  remote: {
+    enabled: boolean; online: boolean; relay_url: string; instance: string; room: string;
+    public_key: string; renew: boolean; activating: boolean; ticket: number | null;
+    pending: Status["pending"]; device: (NonNullable<Status["device"]> & { retired: boolean }) | null;
+  } | null;
 };
 type Code = { pixels: string; expires: number };
 const labels = { view: "查看", tasks: "任务控制", accounts: "账号调整" };
@@ -32,6 +38,8 @@ export function MobileAccessSettings() {
   const [status, setStatus] = useState<Status>();
   const [ip, setIp] = useState("");
   const [host, setHost] = useState("");
+  const [relay, setRelay] = useState("");
+  const [legacy, setLegacy] = useState(false);
   const [qr, setQr] = useState<Code>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -46,43 +54,83 @@ export function MobileAccessSettings() {
     if (!poll) { locked.current = true; setBusy(true); setError(""); }
     try {
       const call = <T,>(command: object) => invoke<T>("mobile_access", { command });
-      if (action === "pair") {
+      if (action === "pair" || action === "remote_pair") {
+        setQr(undefined);
         setQr(await call<Code>({ action }));
         action = "status";
       }
       const next = await call<Status>({ action, ...args });
       if (serial !== sequence.current) return;
       setStatus(next);
-      if (!next.ticket) setQr(undefined);
+      if (!next.ticket && !next.remote?.ticket) setQr(undefined);
       if (!poll && action === "status" && !status) {
         setIp(next.ip ?? next.addresses[0] ?? "");
         setHost(next.host && next.host !== next.ip ? next.host : "");
+        setRelay(next.remote?.relay_url ?? "");
+        setLegacy(next.running);
       }
     } catch (e) { if (serial === sequence.current) setError(String(e)); }
     finally { if (!poll) { locked.current = false; setBusy(false); } }
   }
   useEffect(() => { void run("status"); }, []);
   useEffect(() => {
-    if (!status?.running) return;
+    if (!status?.running && !status?.remote?.enabled) return;
     const id = window.setInterval(() => void run("status", {}, true), 1200);
-    return () => clearInterval(id);
-  }, [status?.running]);
-  const pending = status?.pending, device = status?.device;
+    const unlisten = listen("remote-pending", () => void run("status", {}, true));
+    return () => { clearInterval(id); void unlisten.then(stop => stop()); };
+  }, [status?.running, status?.remote?.enabled]);
+  const remote = status?.remote;
+  const lan = !!status?.running || (legacy && !remote?.enabled);
+  const pending = lan ? status?.pending : remote?.pending, device = lan ? status?.device : remote?.device;
+  const decide = (approve: boolean) => pending && run(lan ? "decide" : "remote_decide", {
+    request: pending.id, ...(!lan && {code: pending.code}), approve, tasks: approve && tasks, accounts: approve && accounts
+  });
   useEffect(() => { setAccounts(false); setTasks(false); }, [pending?.id]);
   const remaining = qr ? qr.expires - Math.floor(Date.now()/1000) : 0;
   return <section className="ag-card phone-access">
     <div className="section-title">手机访问</div>
     {(error || status?.error) && <p role="alert">{error || status?.error}</p>}
     {status?.can_manage && <fieldset disabled={busy}>
-      {status.running ? <>
+      {!status.running && !remote?.enabled && <button onClick={() => setLegacy(!lan)}>
+        {lan ? "返回远程连接" : "使用局域网兼容模式"}
+      </button>}
+      {!lan && <>
+        {!remote?.enabled && <div className="phone-row">
+          <input aria-label="中继地址" value={relay} placeholder="wss://域名/relay/v2" onChange={e => setRelay(e.target.value)} />
+          <button disabled={!relay} onClick={() => run("remote_configure", {url:relay})}>
+            {remote?.renew && relay === remote.relay_url ? "更新证书并重新配对" : "保存中继配置"}
+          </button>
+        </div>}
+        {!remote && <p>尚未配置中继。远程配对仅验证连接和授权，暂不开放任务与账号操作。</p>}
+        {remote && <>
+          <p>桌面 {remote.instance.slice(0,8)} · {remote.relay_url}</p>
+          <details><summary>中继登记信息</summary>
+            <p>房间 {remote.room}</p><p style={{overflowWrap:"anywhere"}}>验签公钥 {remote.public_key}</p>
+          </details>
+          {remote.renew && <p role="alert">远程证书已到期或将在 30 天内到期。请关闭远程访问，更新证书并重新扫码。</p>}
+          <div className="phone-row">
+            {remote.enabled && <strong>{remote.online ? "远程已连接" : "等待中继登记确认"}</strong>}
+            {(!remote.enabled || (!remote.online && status.error)) &&
+              <button disabled={relay !== remote.relay_url} onClick={() => run("remote_enable")}>{remote.enabled ? "重新连接" : "启用远程"}</button>}
+            {remote.enabled && <button onClick={() => {
+              if (window.confirm("关闭将作废远程设备授权和配对码。继续关闭？")) void run("remote_disable");
+            }}>关闭远程访问</button>}
+          </div>
+          {remote.activating && <p role="status">已批准，等待手机激活。激活前保留原设备。</p>}
+          {remote.device?.retired && <p>旧连接授权已作废，请重新扫码确认保留的权限。</p>}
+        </>}
+      </>}
+      {(lan ? status.running : remote?.online) ? <>
+        {lan && <>
         <div className="phone-row">
           <strong>已开启 · {status.host}:{status.port}</strong>
           <button onClick={() => run("disable")}>关闭访问</button>
         </div>
         <p>只允许可信手机访问此端口。请用防火墙和 Tailscale 访问规则限制来源。</p>
+        </>}
         <div className="phone-row">
-          <button className="ag-btn-primary" onClick={() => run("pair")}>{qr || pending ? "重新生成二维码" : "配对手机"}</button>
-          {(qr || pending) && <button onClick={() => run("cancel")}>取消配对</button>}
+          <button className="ag-btn-primary" onClick={() => run(lan ? "pair" : "remote_pair")}>{qr || pending ? "重新生成二维码" : "配对手机"}</button>
+          {(qr || pending || (!lan && remote?.activating)) && <button onClick={() => run(lan ? "cancel" : "remote_cancel")}>取消配对</button>}
         </div>
         {qr && remaining > 0 && !pending && <div className="phone-qr">
           <PairImage pixels={qr.pixels} />
@@ -90,18 +138,18 @@ export function MobileAccessSettings() {
         </div>}
         {pending && <div role="group" aria-label="待确认的手机">
           <p>{pending.name} 请求配对。请核对手机上的确认码 <strong>{pending.code}</strong>。</p>
-          {device && <p>批准后会替换当前手机。</p>}
+          {device && <p>{lan ? "批准" : "手机激活"}后会替换当前手机。</p>}
           <div className="phone-row">
             <label><input type="checkbox" checked disabled />查看</label>
             <label><input type="checkbox" checked={tasks} onChange={e => setTasks(e.target.checked)} />任务控制</label>
             <label><input type="checkbox" checked={accounts} onChange={e => setAccounts(e.target.checked)} />账号调整</label>
           </div>
           <div className="phone-row">
-            <button className="ag-btn-primary" onClick={() => run("decide", { request: pending.id, approve: true, tasks, accounts })}>确认码一致，批准</button>
-            <button onClick={() => run("decide", { request: pending.id, approve: false, tasks: false, accounts: false })}>拒绝</button>
+            <button className="ag-btn-primary" onClick={() => decide(true)}>确认码一致，批准</button>
+            <button onClick={() => decide(false)}>拒绝</button>
           </div>
         </div>}
-      </> : <>
+      </> : lan && <>
         <p>已关闭。优先选择 Tailscale，也可使用可信局域网。只监听所选地址的 {status.port} 端口。</p>
         <div className="phone-row">
           <select aria-label="私网地址" value={ip} onChange={e => {setIp(e.target.value); setHost("");}}>
@@ -111,7 +159,7 @@ export function MobileAccessSettings() {
           {isTail(ip) && <input aria-label="MagicDNS 名称" placeholder="可选，完整 .ts.net 名称" value={host} onChange={e => setHost(e.target.value)} />}
           <button className="ag-btn-primary" disabled={!status.addresses.includes(ip)} onClick={() => run("enable", {ip,host})}>开启访问</button>
           <button onClick={() => run("status")}>刷新</button>
-          {(status.error || device) && <button onClick={() => run("disable")}>保存关闭状态</button>}
+          {(status.lan_enabled || status.error || device) && <button onClick={() => run("disable")}>保存关闭状态</button>}
         </div>
       </>}
       {device && <>
@@ -119,8 +167,8 @@ export function MobileAccessSettings() {
         <div className="phone-row">
           <span>查看</span>
           {device.permissions.filter(p => p !== "view").map(scope =>
-            <button key={scope} onClick={() => run("downgrade", {device:device.id,scope})}>移除{labels[scope as keyof typeof labels]}</button>)}
-          <button onClick={() => run("revoke", {device:device.id})}>撤销设备</button>
+            <button key={scope} onClick={() => run(lan ? "downgrade" : "remote_change", {device:device.id,scope})}>移除{labels[scope as keyof typeof labels]}</button>)}
+          <button onClick={() => run(lan ? "revoke" : "remote_change", {device:device.id})}>撤销设备</button>
         </div>
       </>}
     </fieldset>}

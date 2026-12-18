@@ -2,6 +2,7 @@ package com.harness.mobile
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
 import android.content.pm.PackageManager
 import android.os.Build
@@ -32,6 +33,9 @@ private const val LOCAL = "android.permission.ACCESS_LOCAL_NETWORK"
 ])
 class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
     private val vault = Vault(screen)
+    private val candidate = Vault(screen, candidate = true)
+    @Volatile private var remote: RemotePair? = null
+    @Volatile private var progress = "pending"
     private val worker = Executors.newSingleThreadExecutor()
     private var scanner: Dialog? = null
     private var scanned: JSONObject? = null
@@ -44,13 +48,14 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
 
     private fun result(state: String) = JSObject().apply {
         put("state", state)
-        put("paired", vault.exists())
+        put("paired", vault.exists() || candidate.exists())
     }
 
     private fun finish(invoke: Invoke, response: JSObject) {
         screen.runOnUiThread {
             busy = false
             code = null
+            progress = "pending"
             invoke.resolve(response)
         }
     }
@@ -60,20 +65,41 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
         screen.runOnUiThread {
             val action = invoke.getArgs().getString("action")
             if (action == "status") {
-                invoke.resolve(result("pending").apply { put("code", code) })
+                invoke.resolve(result(progress).apply { if (foreground) put("code", code) })
             } else if (busy || !foreground) {
                 invoke.resolve(result("busy"))
             } else {
                 busy = true
-                if (action == "scan") {
-                    if (screen.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                        cameraReady(invoke)
-                    } else requestPermissionForAlias("camera", invoke, "cameraReady")
-                } else if (!vault.exists()) {
+                if (candidate.exists() && action == "scan") {
+                    val confirm = AlertDialog.Builder(screen).setTitle("还有待核实的授权")
+                        .setMessage("请先在桌面核实。放弃后将删除待核实的候选记录，保留原手机记录。")
+                        .setNegativeButton("取消") { _, _ -> finish(invoke, result("verify_later")) }
+                        .setPositiveButton("放弃并重新扫码") { _, _ ->
+                            if (!foreground) finish(invoke, result("interrupted"))
+                            else try {
+                                candidate.clear()
+                                check(!candidate.exists())
+                                scan(invoke)
+                            } catch (_: Exception) { finish(invoke, result("storage")) }
+                        }.setOnCancelListener { finish(invoke, result("verify_later")) }.create()
+                    scanner = confirm
+                    confirm.setOnDismissListener { if (scanner === confirm) scanner = null }
+                    confirm.show()
+                } else if (action == "scan") {
+                    scan(invoke)
+                } else if (candidate.exists() && action == "unlink") {
+                    finish(invoke, result("verify_later"))
+                } else if (!vault.exists() && !candidate.exists()) {
                     finish(invoke, result("unpaired"))
                 } else connect(invoke, null, action == "retry")
             }
         }
+    }
+
+    private fun scan(invoke: Invoke) {
+        if (screen.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            cameraReady(invoke)
+        } else requestPermissionForAlias("camera", invoke, "cameraReady")
     }
 
     @PermissionCallback
@@ -89,7 +115,7 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
         dialog.setContentView(view)
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog.setOnCancelListener { finish(invoke, result("cancelled")) }
-        dialog.setOnDismissListener { view.pause(); scanner = null }
+        dialog.setOnDismissListener { view.pause(); if (scanner === dialog) scanner = null }
         dialog.show()
         view.decodeSingle { barcode ->
             if (!dialog.isShowing) return@decodeSingle
@@ -100,7 +126,26 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
                 val ticket = JSONObject(text)
                 require(ticket.getString("token").matches(Regex("[a-f0-9]{32}")))
                 val ttl = ticket.getLong("expires") - System.currentTimeMillis() / 1000
-                if (ttl !in 1L..150L) finish(invoke, result("expired"))
+                if (ticket.getInt("v") == 2) {
+                    require(text.toByteArray().size <= 1024)
+                    if (ttl !in 1L..120L) { finish(invoke, result("expired")); return@decodeSingle }
+                    val url = ticket.getString("relay_url")
+                    val host = requireNotNull(java.net.URI(url).host)
+                    RelayLink(url, host)
+                    val instance = ticket.getString("instance_id")
+                    require(instance.matches(Regex("[a-f0-9]{32}")))
+                    val confirm = AlertDialog.Builder(screen).setTitle("确认远程配对")
+                        .setMessage("中继 $host\n桌面 ${instance.take(8)}")
+                        .setNegativeButton("取消") { _, _ -> finish(invoke, result("cancelled")) }
+                        .setPositiveButton("继续") { _, _ ->
+                            if (foreground) connect(invoke, ticket, true, text)
+                            else finish(invoke, result("interrupted"))
+                        }.setOnCancelListener { finish(invoke, result("cancelled")) }.create()
+                    scanner = confirm
+                    confirm.setOnDismissListener { if (scanner === confirm) scanner = null }
+                    confirm.show()
+                } else if (candidate.exists()) finish(invoke, result("verify_later"))
+                else if (ttl !in 1L..150L) finish(invoke, result("expired"))
                 else connect(invoke, ticket, true)
             } catch (_: Exception) {
                 finish(invoke, result("invalid"))
@@ -119,13 +164,45 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
         } else connect(invoke, ticket, false)
     }
 
-    private fun connect(invoke: Invoke, ticket: JSONObject?, prompt: Boolean) {
+    private fun connect(invoke: Invoke, ticket: JSONObject?, prompt: Boolean, raw: String? = null) {
         val start = generation
         val protocol = invoke.getArgs().getInt("protocol")
         val action = invoke.getArgs().getString("action")
         worker.execute {
             try {
-                val stored = ticket ?: try { vault.read() } catch (_: Exception) { throw LinkError("storage") }
+                val recovering = ticket == null && candidate.exists()
+                val stored = ticket ?: try { if (recovering) candidate.read() else vault.read() }
+                    catch (_: Exception) { throw LinkError("storage") }
+                if (stored.getInt("v") == 2) {
+                    if (action == "tasks") throw LinkError("forbidden")
+                    access = null
+                    val url = stored.getString("relay_url")
+                    val relay = RelayLink(url, requireNotNull(java.net.URI(url).host))
+                    val route = (if (ticket == null) stored.getJSONObject("grant") else stored).getString("route_ticket")
+                    val op = when { raw != null -> 0; recovering -> 1; action == "unlink" -> 3; else -> 2 }
+                    val session = RemotePair()
+                    remote = session
+                    progress = "relay_connect"
+                    val (client, request) = relay.connection(route, session.receiveBy)
+                    val active = { foreground && start == generation }
+                    val data = try {
+                        session.run(client, request, op, (raw ?: stored.toString()).toByteArray(), active,
+                            { state, value -> if (active()) { code = value; progress = state } },
+                            { candidate.save(JSONObject(String(it, Charsets.UTF_8))) },
+                            { vault.save(candidate.read()); candidate.clear() })
+                    } catch (e: LinkError) {
+                        if (active() && e.state == "revoked" && !candidate.exists()) vault.clear()
+                        if (candidate.exists() && e.state in listOf("interrupted", "relay_error", "route_missing"))
+                            throw LinkError("verify_later")
+                        throw e
+                    }
+                    if (!active()) throw LinkError("interrupted")
+                    if (data == null) {
+                        vault.clear()
+                        finish(invoke, result("unpaired"))
+                    } else finish(invoke, result("online").apply { put("meta", JSONObject(String(data, Charsets.UTF_8))) })
+                    return@execute
+                }
                 val link = DesktopLink(stored, protocol)
                 current = link
                 if (!foreground || start != generation) throw LinkError("offline")
@@ -176,6 +253,7 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
                 finish(invoke, result("invalid"))
             } finally {
                 current = null
+                remote = null
             }
         }
     }
@@ -201,12 +279,14 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
         code = null
         scanned = null
         scanner?.cancel()
+        remote?.cancel()
         current?.cancel()
     }
 
     override fun onResume(activity: AppCompatActivity) { foreground = true }
 
     override fun onDestroy(activity: AppCompatActivity) {
+        remote?.cancel()
         current?.cancel()
         worker.shutdownNow()
     }

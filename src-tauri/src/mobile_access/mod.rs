@@ -1,4 +1,5 @@
 mod relay;
+mod remote;
 mod server;
 mod settings;
 mod storage;
@@ -115,6 +116,7 @@ type QueueCommand = Arc<
     dyn Fn(Option<crate::runner::mobile::Job>, MobileAccess, ServiceEpoch, String) + Send + Sync,
 >;
 struct Hub {
+    remote: Option<remote::Desk>,
     accounts: crate::codex_accounts::AccountStore,
     queue: Option<QueueCommand>,
     save: fn(&crate::config::PersistedState) -> Result<(), String>,
@@ -150,6 +152,13 @@ impl MobileAccess {
         hub.task_source = Arc::downgrade(&controller.inner);
         let active = hub.id.as_ref().filter(|id| id.enabled).cloned();
         let service = Self(Arc::new(Mutex::new(hub)));
+        if let Ok(mut h) = service.0.lock() {
+            if h.remote.as_ref().is_some_and(|d| d.id.enabled) {
+                if let Err(e) = h.remote_start(service.clone()) {
+                    h.warning = Some(e)
+                }
+            }
+        }
         if let Some(id) = active {
             let restore = service.clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -170,11 +179,14 @@ impl MobileAccess {
 impl Hub {
     fn new(storage: Result<storage::Store, String>) -> Self {
         let mut id = None;
+        let mut remote = None;
         let storage = storage.and_then(|store| {
             id = store.load()?;
+            remote = store.load_remote()?.map(remote::Desk::new);
             Ok(store)
         });
         Self {
+            remote,
             accounts: crate::codex_accounts::AccountStore::current(),
             queue: None,
             save: crate::config::save_state,
@@ -197,6 +209,9 @@ impl Hub {
     }
     fn start(&mut self, ip: Ipv4Addr, host: &str, service: MobileAccess) -> Result<(), String> {
         self.storage.as_ref().map_err(Clone::clone)?;
+        if self.remote.as_ref().is_some_and(|r| r.id.enabled) {
+            return Err("请先关闭远程访问".into());
+        }
         if self.active.is_some() {
             return Err("请先关闭手机访问".into());
         }
@@ -246,6 +261,9 @@ impl Hub {
         self.access.clear();
     }
     fn stop(&mut self) -> Result<(), String> {
+        if self.remote.as_ref().is_some_and(|r| r.id.enabled) {
+            return Err("请在远程访问中关闭服务".into());
+        }
         self.deactivate();
         if let Some(mut id) = self.id.clone() {
             id.enabled = false;
@@ -290,20 +308,14 @@ impl Hub {
         let expires = now() + PAIR_SECONDS as i64;
         let payload = json!({"v":PROTOCOL_MAJOR,"host":id.host,"ip":id.ip,"port":PORT,
             "instance_id":id.id,"fingerprint":digest(&id.cert),"token":secret,"expires":expires});
-        let qr =
-            qrcode::QrCode::new(payload.to_string().as_bytes()).map_err(|_| "配对码生成失败")?;
-        let pixels: String = qr
-            .to_colors()
-            .iter()
-            .map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' })
-            .collect();
+        let image = qr_image(payload.to_string().as_bytes(), expires)?;
         self.ticket = Some(Ticket {
             hash: digest(secret),
             deadline: Instant::now() + Duration::from_secs(PAIR_SECONDS),
             expires,
         });
         self.pending = None;
-        Ok(json!({"pixels":pixels, "expires":expires}))
+        Ok(image)
     }
 
     fn decide(
@@ -388,8 +400,10 @@ impl Hub {
 
     fn view(&mut self) -> Value {
         self.expire();
-        json!({"can_manage":self.storage.is_ok(),"addresses":addresses(),"port":PORT,
-            "running":self.active.is_some(),"error":self.storage.as_ref().err().or(self.warning.as_ref()),
+        json!({"remote":self.remote.as_ref().map(remote::Desk::status),
+            "can_manage":self.storage.is_ok(),"addresses":addresses(),"port":PORT,
+            "running":self.active.is_some(),"lan_enabled":self.id.as_ref().is_some_and(|id|id.enabled),
+            "error":self.storage.as_ref().err().or(self.warning.as_ref()),
             "ip":self.id.as_ref().map(|id|id.ip),"host":self.id.as_ref().map(|id|&id.host),
             "ticket":self.ticket.as_ref().map(|t|t.expires),
             "pending":self.pending.as_ref().map(|p|json!({"id":p.request_id,"name":p.name,"code":p.code})),
@@ -398,10 +412,38 @@ impl Hub {
     }
 }
 
+fn qr_image(bytes: &[u8], expires: i64) -> Result<Value, String> {
+    let qr = qrcode::QrCode::new(bytes).map_err(|_| "配对码生成失败")?;
+    let pixels: String = qr
+        .to_colors()
+        .iter()
+        .map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' })
+        .collect();
+    Ok(json!({"pixels":pixels,"expires":expires}))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum Manage {
     Status,
+    RemoteConfigure {
+        url: String,
+    },
+    RemoteEnable,
+    RemoteDisable,
+    RemotePair,
+    RemoteCancel,
+    RemoteDecide {
+        request: String,
+        code: String,
+        approve: bool,
+        tasks: bool,
+        accounts: bool,
+    },
+    RemoteChange {
+        device: String,
+        scope: Option<String>,
+    },
     Enable {
         ip: Ipv4Addr,
         host: String,
@@ -434,6 +476,20 @@ pub(crate) async fn mobile_access(
         return Err("仅限桌面主窗口".into());
     }
     let service = state.inner().clone();
+    if matches!(command, Manage::RemotePair) {
+        use tauri::Emitter;
+        let rx = service
+            .0
+            .lock()
+            .map_err(|_| "手机访问不可用")?
+            .remote_qr(Arc::new(move || {
+                let _ = window.emit("remote-pending", ());
+            }))?;
+        return tokio::time::timeout(Duration::from_secs(9), rx)
+            .await
+            .map_err(|_| "登记超时，请重试")?
+            .map_err(|_| "登记已中断，请重新生成".into());
+    }
     tokio::task::spawn_blocking(move || service.manage(command))
         .await
         .map_err(|_| "手机访问操作失败".to_string())?
@@ -447,6 +503,13 @@ impl MobileAccess {
         }
         match command {
             Manage::Status => (),
+            Manage::RemoteEnable => hub.remote_start(self.clone())?,
+            Manage::RemoteConfigure { .. }
+            | Manage::RemoteDisable
+            | Manage::RemoteCancel
+            | Manage::RemoteDecide { .. }
+            | Manage::RemoteChange { .. }
+            | Manage::RemotePair => hub.remote_command(command)?,
             Manage::Enable { ip, host } => hub.start(ip, &host, self.clone())?,
             Manage::Disable => hub.stop()?,
             Manage::Pair => return hub.qr(),

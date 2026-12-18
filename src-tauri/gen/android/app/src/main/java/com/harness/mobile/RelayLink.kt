@@ -16,11 +16,13 @@ import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
 
-// A single background probe. No Vault, WebView, pairing token or API calls.
+// Shared validated WSS endpoint for probes and the private TLS bridge.
 internal class RelayLink(url: String, private val trustedHost: String) {
     init {
         require(trustedHost.length <= 253 && trustedHost.matches(
@@ -35,14 +37,35 @@ internal class RelayLink(url: String, private val trustedHost: String) {
 
     fun probe(routeTicket: String): Result {
         val started = System.nanoTime()
+        return try {
+            val (client, request) = connection(routeTicket)
+            Probe(client.proxy != Proxy.NO_PROXY, started).run(client, request)
+        } catch (_: LinkError) { Result(Stage.PROXY, elapsed(started)) }
+    }
+
+    fun connection(routeTicket: String, deadline: Long? = null): Pair<OkHttpClient, Request> {
         val uri = URI("https://$trustedHost/relay/v2")
         // Resolve once through the phone's own selector. A failed proxy must never
         // make OkHttp retry directly. Android's default socket factory retains VPN routing.
-        val proxy = try {
+        val selection = FutureTask {
             val selector = ProxySelector.getDefault()
             if (selector == null) Proxy.NO_PROXY else selector.select(uri).first()
+        }
+        val proxy = try {
+            if (deadline == null) {
+                selection.run()
+                selection.get()
+            } else {
+                // A system PAC lookup can block before OkHttp starts its own timers.
+                Thread(selection, "relay-proxy").apply { isDaemon = true; start() }
+                selection.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
+            }
+        } catch (_: TimeoutException) {
+            throw LinkError("relay_connect_timeout")
         } catch (_: Exception) {
-            return Result(Stage.PROXY, elapsed(started))
+            throw LinkError("relay_error")
+        } finally {
+            selection.cancel(true)
         }
         val client = OkHttpClient.Builder().proxy(proxy)
             .dns(object : Dns {
@@ -57,10 +80,19 @@ internal class RelayLink(url: String, private val trustedHost: String) {
         require(routeTicket.length <= 1017 && routeTicket.matches(
             Regex("""eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]{86}""")))
         val request = Request.Builder().url(uri.toString()).header("Authorization", "Bearer $routeTicket").build()
-        return Probe(proxy != Proxy.NO_PROXY, started).run(client, request)
+        return client to request
     }
 
     companion object {
+        fun open(client: OkHttpClient, request: Request, listener: WebSocketListener): WebSocket {
+            require(request.isHttps)
+            return client.newBuilder()
+                .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+                .connectTimeout(8, TimeUnit.SECONDS).pingInterval(25, TimeUnit.SECONDS)
+                .addInterceptor { chain ->
+                    chain.proceed(chain.request().newBuilder().removeHeader("Sec-WebSocket-Extensions").build())
+                }.build().newWebSocket(request, listener)
+        }
         private fun elapsed(since: Long) = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since)
 
         internal fun publicIp(address: InetAddress): Boolean {
@@ -95,12 +127,7 @@ internal class RelayLink(url: String, private val trustedHost: String) {
             require(request.isHttps)
             // OkHttp 4 adds a permessage-deflate offer while building the upgrade.
             // Strip the offer before any hop (including the Wrangler dev proxy).
-            val socket = client.newBuilder()
-                .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
-                .connectTimeout(8, TimeUnit.SECONDS).pingInterval(25, TimeUnit.SECONDS)
-                .addInterceptor { chain ->
-                    chain.proceed(chain.request().newBuilder().removeHeader("Sec-WebSocket-Extensions").build())
-                }.build().newWebSocket(request, this)
+            val socket = open(client, request, this)
             try {
                 if (!done.await(8, TimeUnit.SECONDS)) finish(Stage.TIMEOUT)
                 return outcome.get()

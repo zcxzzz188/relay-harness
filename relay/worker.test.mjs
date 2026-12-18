@@ -107,3 +107,78 @@ test("reject non-probes, forged registration, incorrect sizes and version", () =
     assert.deepEqual(desk.sent, [])
   }
 })
+
+test("retrying a snapshot preserves the old device until activation and revokes its channel before ACK", () => {
+  const { desk, phone } = peers()
+  const device = desk.deserializeAttachment().slots.device
+  const candidate = { route_id: randomId(), expires: now() + 90 }
+  const activating = { route_id: randomId(), expires: now() + 86400, until: now() + 120 }
+  const next = socket({ role: "candidate", generation: 5, channel: randomId(), ...candidate })
+  next.readyState = 0
+  const wake = () => new Room({ getWebSockets: () => [desk, phone, next] })
+  function register(revision, slots) {
+    const body = Buffer.from(JSON.stringify({ generation: 5, revision, ...slots }))
+    const bytes = new Uint8Array(22 + body.length)
+    bytes.set([2, 1])
+    bytes[17] = 3
+    new DataView(bytes.buffer).setUint32(18, body.length)
+    bytes.set(body, 22)
+    wake().webSocketMessage(desk, bytes.buffer)
+    bytes[1] = 3
+    assert.deepEqual(desk.sent.shift(), bytes)
+  }
+  register(1, { candidate, device })
+  next.readyState = 1
+  for (let retry = 0; retry < 2; retry++) {
+    register(2, { activating, device })
+    assert.equal(phone.readyState, 1)
+    assert.equal(next.deserializeAttachment().role, "activating")
+    assert.equal(next.deserializeAttachment().route_id, activating.route_id)
+    assert.equal(next.readyState, 1)
+  }
+  const promoted = { route_id: activating.route_id, expires: activating.expires }
+  const send = desk.send.bind(desk)
+  desk.send = data => { assert.equal(phone.readyState, 3); send(data) }
+  for (let retry = 0; retry < 2; retry++) {
+    register(3, { device: promoted })
+    assert.equal(next.deserializeAttachment().role, "device")
+    assert.equal(next.readyState, 1)
+  }
+  assert.equal(wake().fetch({ headers: { get: () => JSON.stringify({
+    role: "device", jti: device.route_id, exp: device.expires, generation: 0
+  }) } }).status, 403)
+  register(4, {})
+  assert.equal(next.readyState, 3)
+  assert.deepEqual(desk.deserializeAttachment().slots, {})
+})
+
+test("only a timely desktop approval can move a scan channel across its cutoff", () => {
+  const cutoff = now() - 2
+  const candidate = { route_id: randomId(), expires: cutoff }
+  for (const action of ["timely", "late", "none", "phone"]) {
+    const desk = socket({ role: "desktop", generation: 5, revision: 1, slots: { candidate } })
+    const channel = randomId()
+    const phone = socket({ role: "candidate", generation: 5, channel, ...candidate })
+    const wake = () => new Room({ getWebSockets: () => [desk, phone] })
+    const activating = { route_id: randomId(), expires: cutoff + 86400,
+      until: cutoff + (action === "late" ? 120 : 119) }
+    const body = Buffer.from(JSON.stringify({ generation: 5, revision: 2,
+      activating: action === "none" ? undefined : activating }))
+    const register = new Uint8Array(22 + body.length)
+    register.set([2, 1])
+    register[17] = 3
+    new DataView(register.buffer).setUint32(18, body.length)
+    register.set(body, 22)
+    wake().webSocketMessage(action === "phone" ? phone : desk, register.buffer)
+    const data = new Uint8Array(23)
+    data.set([2, 4])
+    data.set(Buffer.from(channel, "hex"), 2)
+    data[21] = 1
+    wake().webSocketMessage(desk, data.buffer)
+    assert.equal(desk.readyState, 1)
+    assert.equal(desk.sent.length, action === "phone" ? 0 : 1)
+    assert.equal(phone.sent.length, action === "timely" ? 1 : 0)
+    assert.equal(phone.readyState, action === "timely" ? 1 : 3)
+    assert.equal(desk.deserializeAttachment().slots.candidate, undefined)
+  }
+})

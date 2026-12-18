@@ -120,6 +120,44 @@ pub(super) enum Store {
 }
 
 impl Store {
+    // The existing sibling lock covers both modes. Never deserialize a LAN
+    // identity as a remote one or migrate credentials between them.
+    pub fn load_remote(&self) -> Result<Option<RemoteId>, String> {
+        let path = match self {
+            Self::Locked { path, .. } => path.with_extension("remote.dpapi"),
+            #[cfg(test)]
+            Self::Memory(_) => return Ok(None),
+        };
+        let bytes = match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("远程身份读取失败".into()),
+            Ok(bytes) => bytes,
+        };
+        serde_json::from_slice(&protect(&bytes, false)?)
+            .map(Some)
+            .map_err(|_| "远程身份无效".into())
+    }
+
+    pub fn save_remote(&self, id: &RemoteId) -> Result<(), String> {
+        let path = match self {
+            Self::Locked { path, .. } => path.with_extension("remote.dpapi"),
+            #[cfg(test)]
+            Self::Memory(r) => return r.clone(),
+        };
+        let bytes = protect(
+            &serde_json::to_vec(id).map_err(|_| "远程身份编码失败")?,
+            true,
+        )?;
+        let temp = path.with_extension("dpapi.tmp");
+        let mut file = std::fs::File::create(&temp).map_err(|_| "远程身份保存失败")?;
+        use std::io::Write;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "远程身份保存失败")?;
+        drop(file);
+        std::fs::rename(temp, path).map_err(|_| "远程身份保存失败".into())
+    }
+
     pub fn open() -> Result<Self, String> {
         Self::acquire(path()?)
     }
@@ -178,6 +216,58 @@ impl Store {
         std::fs::write(&temp, seal(id)?)
             .and_then(|_| std::fs::rename(temp, path))
             .map_err(|_| "手机访问配置保存失败".into())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Binding {
+    pub device: Device,
+    pub grant_id: String,
+    pub route_id: String,
+    pub activate_by: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct RemoteId {
+    pub id: String,
+    pub cert: Vec<u8>,
+    pub key: Vec<u8>,
+    pub cert_expires: i64,
+    pub relay_url: String,
+    pub host: String,
+    pub room: String,
+    pub signing: Vec<u8>,
+    pub generation: u64,
+    pub enabled: bool,
+    pub candidate: Option<Binding>,
+    pub active: Option<Binding>,
+}
+impl RemoteId {
+    pub fn new(url: String, host: String) -> Result<Self, String> {
+        let err = |_| "远程证书生成失败";
+        let key = rcgen::KeyPair::generate().map_err(err)?;
+        let mut params = rcgen::CertificateParams::new(vec![crate::remote_tls::NAME.to_string()])
+            .map_err(err)?;
+        let t = time::OffsetDateTime::now_utc();
+        params.not_before = t - time::Duration::minutes(5);
+        params.not_after = t + time::Duration::days(365);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        let cert = params.self_signed(&key).map_err(err)?;
+        Ok(Self {
+            id: random_hex::<16>()?,
+            cert: cert.der().to_vec(),
+            key: key.serialize_der(),
+            cert_expires: params.not_after.unix_timestamp(),
+            relay_url: url,
+            host,
+            room: random_hex::<16>()?,
+            signing: relay::Signer::generate().map_err(|_| "路由密钥生成失败")?,
+            generation: 0,
+            enabled: false,
+            candidate: None,
+            active: None,
+        })
     }
 }
 

@@ -37,9 +37,10 @@ internal fun checkCode(token: String, nonce: String): String {
     return ((ByteBuffer.wrap(bytes).int.toLong() and 0xffffffffL) % 1000000).toString().padStart(6, '0')
 }
 
-internal class Vault(context: Context) {
-    private val file = AtomicFile(File(context.noBackupFilesDir, "desktop.gcm"))
-    private val alias = "com.harness.mobile.desktop"
+internal class Vault(context: Context, candidate: Boolean = false) {
+    private val name = if (candidate) "activation" else "desktop"
+    private val file = AtomicFile(File(context.noBackupFilesDir, "$name.gcm"))
+    private val alias = "com.harness.mobile.$name"
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val existing = store.getKey(alias, null) as? SecretKey
@@ -62,14 +63,19 @@ internal class Vault(context: Context) {
         cipher.init(Cipher.ENCRYPT_MODE, key())
         require(cipher.iv.size == 12)
         val encrypted = cipher.iv + cipher.doFinal(record.toString().toByteArray())
+        val remote = record.optInt("v") == 2
         val out = file.startWrite()
         try {
             out.write(encrypted)
+            // AtomicFile may only log sync/rename failures. Propagate a failed
+            // sync before committing either remote record or releasing its barrier.
+            if (remote) out.fd.sync()
             file.finishWrite(out)
         } catch (e: Exception) {
             file.failWrite(out)
             throw e
         }
+        if (remote) check(file.readFully().contentEquals(encrypted))
     }
 
     fun read(): JSONObject {

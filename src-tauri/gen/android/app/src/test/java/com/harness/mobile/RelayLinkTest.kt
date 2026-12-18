@@ -20,6 +20,26 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 class RelayLinkTest {
+    @Test fun pendingDeadlineIncludesProxySelection() {
+        val original = ProxySelector.getDefault()
+        try {
+            ProxySelector.setDefault(object : ProxySelector() {
+                override fun select(uri: URI): List<Proxy> {
+                    Thread.sleep(8000)
+                    return listOf(Proxy.NO_PROXY)
+                }
+                override fun connectFailed(uri: URI, address: SocketAddress, error: java.io.IOException) = Unit
+            })
+            val link = RelayLink("wss://demo.workers.dev/relay/v2", "demo.workers.dev")
+            val error = assertThrows(LinkError::class.java) {
+                link.connection("", System.nanoTime() + 50_000_000L)
+            }
+            assertTrue(error.state == "relay_connect_timeout")
+        } finally {
+            ProxySelector.setDefault(original)
+        }
+    }
+
     @Test fun proxySelectionFailureIncludesElapsedTime() {
         val original = ProxySelector.getDefault()
         try {
@@ -83,6 +103,36 @@ fun main(args: Array<String>) {
     }).sslSocketFactory(ssl.socketFactory, trust).build()
     val request = Request.Builder().url("https://relay.probe.invalid:$port/relay/v2")
         .header("Authorization", "Bearer $ticket").build()
+    if (args.first() in setOf("PAIR", "SAVE_FAIL")) {
+        System.load(args[1])
+        val failSave = args.first() == "SAVE_FAIL"
+        var checked = false
+        var saving = false
+        var candidate: ByteArray? = null
+        var active = false
+        try {
+            val data = RemotePair().run(client, request, 0, input.readLine().toByteArray(), { true },
+                { state, code ->
+                    check((code != null) == (state == "remote_check"))
+                    if (code != null) {
+                        check(!checked && code.matches(Regex("[0-9]{6}")))
+                        checked = true
+                        println(code) // private pipe to the approving test, never inherited stdout
+                    }
+                },
+                {
+                    check(checked && !saving && !active && candidate == null)
+                    saving = true
+                    if (failSave) throw java.io.IOException("synthetic failure")
+                    candidate = it
+                },
+                { check(candidate != null && !active); active = true })
+            check(!failSave && active && data != null && String(data).contains("\"features\":[]"))
+        } catch (e: LinkError) {
+            check(failSave && e.state == "storage" && saving && !active && candidate == null)
+        }
+        return
+    }
     val result = RelayLink.Probe(false).run(client, request)
     println("OkHttp WSS $result")
     check(result.stage == RelayLink.Stage.valueOf(args.single()))

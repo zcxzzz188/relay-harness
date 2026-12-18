@@ -15,6 +15,14 @@ export const messages: Record<string, string> = {
   unpaired: "在桌面设置中开启手机访问，生成二维码后扫码。",
   paired: "配对成功，正在连接桌面端。", busy: "正在连接…",
   scanning: "请扫码，在桌面核对确认码后批准。",
+  relay_connect: "正在连接中继。", desktop_contact: "正在联系桌面。", desktop_verify: "正在验证桌面身份。",
+  remote_check: "桌面已收到，请核对两端确认码。", activation: "正在核实授权并激活设备。",
+  approval_pending: "确认码已到期，正在核实桌面是否已批准。",
+  verify_later: "等待核实。请重新连接，或在桌面核实后重新扫码。",
+  desktop_offline: "桌面离线，请确认电脑运行和联网。", route_missing: "连接授权不可用，请在桌面核实。",
+  relay_error: "中继连接失败，请检查网络和中继配置。",
+  relay_connect_timeout: "连接中继超时，请重试。", desktop_contact_timeout: "联系桌面超时，请重试。",
+  desktop_verify_timeout: "验证桌面身份或等待桌面收件超时，请重试。",
   offline: "连接中断，正在重试。请检查桌面和私网连接。",
   camera: "未获相机权限。请允许使用相机后再次扫码。",
   local: "未获局域网访问权限。请在系统设置中允许访问后重试。",
@@ -42,6 +50,7 @@ function ConnectionPage() {
   const [lastSync, setLastSync] = useState("");
   const [code, setCode] = useState("");
   const active = useRef(false);
+  const statusSequence = useRef(0);
   const timer = useRef<number>();
   const backoff = useRef(1);
   const limitedUntil = useRef(0);
@@ -61,8 +70,11 @@ function ConnectionPage() {
       setLink(prev => ({ paired: prev.paired, state: "scanning" }));
       progress = window.setInterval(() => {
         if (document.hidden) return;
+        const sequence = ++statusSequence.current;
         void invoke<Connection>("connection", { action: "status" }).then(result => {
-          if (progress && result.code) setCode(result.code);
+          if (!progress || document.hidden || sequence !== statusSequence.current) return;
+          setCode(result.code ?? "");
+          if (result.state !== "pending" && messages[result.state]) setLink(result);
         }).catch(() => {});
       }, 400);
     }
@@ -98,6 +110,8 @@ function ConnectionPage() {
     live.current = true;
     const resume = () => {
       clearTimeout(timer.current);
+      statusSequence.current++;
+      setCode("");
       if (!document.hidden) void run("refresh");
     };
     document.addEventListener("visibilitychange", resume);

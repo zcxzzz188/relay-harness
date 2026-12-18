@@ -1,7 +1,7 @@
-//! Outbound synthetic probes only. No Hub, storage, application or business callbacks.
-#![allow(dead_code)] // No application entry point until the remote transport is enabled.
+//! Shared outbound WSS transport. The probe never receives application frames.
+#![allow(dead_code)]
 use super::{now, random_hex};
-use crate::mobile_protocol::transport::{Kind, Outer, MAX_BUFFER, MAX_CONTROL, OUTER_HEADER};
+use crate::mobile_protocol::transport::{Kind, Outer, MAX_BUFFER, OUTER_HEADER};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::client::proxy::matcher::Matcher;
@@ -10,8 +10,10 @@ use ring::{
     signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING},
 };
 use serde::Serialize;
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -27,7 +29,7 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 
-type Socket = WebSocketStream<TlsStream<TcpStream>>;
+pub(super) type Socket = WebSocketStream<TlsStream<TcpStream>>;
 const PATH: &str = "/relay/v2";
 const DEADLINE: Duration = Duration::from_secs(8);
 const PING: Duration = Duration::from_secs(25);
@@ -71,16 +73,27 @@ struct Claims<'a> {
 }
 
 pub(super) struct Ticket {
-    token: String,
+    pub(super) token: String,
     role: Role,
-    id: String,
-    expires: i64,
+    pub(super) id: String,
+    pub(super) expires: i64,
     generation: u64,
 }
 
 pub(super) struct Signer(EcdsaKeyPair);
 
 impl Signer {
+    pub(super) fn generate() -> Result<Vec<u8>> {
+        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+            .map(|key| key.as_ref().to_vec())
+            .map_err(|_| Failure::Signing)
+    }
+
+    pub(super) fn restore(der: &[u8]) -> Result<Self> {
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der, &SystemRandom::new())
+            .map(Self)
+            .map_err(|_| Failure::Signing)
+    }
     pub(super) fn ephemeral() -> Result<Self> {
         let rng = SystemRandom::new();
         let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
@@ -468,7 +481,7 @@ impl Endpoint {
             value.set_sensitive(true);
             request.headers_mut().insert("authorization", value);
         }
-        let max = Some(OUTER_HEADER + MAX_CONTROL);
+        let max = Some(OUTER_HEADER + crate::mobile_protocol::transport::MAX_DATA);
         let cfg = WebSocketConfig::default()
             .max_message_size(max)
             .max_frame_size(max)
@@ -506,7 +519,7 @@ struct Registration<'a> {
 }
 
 pub(super) struct ProbeDesktop {
-    socket: Socket,
+    pub(super) socket: Socket,
     generation: u64,
     pub(super) connected_in: Duration,
 }
