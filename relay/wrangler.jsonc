@@ -1,0 +1,15 @@
+{
+  "name": "harness-relay",
+  "main": "worker.ts",
+  "compatibility_date": "2026-04-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "send_metrics": false,
+  "dev": { "ip": "127.0.0.1", "inspector_ip": "127.0.0.1" },
+  "durable_objects": {
+    "bindings": [{ "name": "ROOM", "class_name": "Room" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }]
+  // Supply RELAY_HOST, ROOM_ID and VERIFY_KEY (base64url raw P-256 public key)
+  // per deployment. Missing bindings fail closed. No signing key belongs here.
+}

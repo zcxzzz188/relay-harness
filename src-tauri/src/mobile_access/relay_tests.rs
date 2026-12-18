@@ -1,0 +1,432 @@
+use super::*;
+use crate::mobile_access::storage::Identity;
+use std::{net::Ipv4Addr, path::Path, process::Stdio};
+use tokio::{
+    io::copy_bidirectional,
+    net::TcpListener,
+    process::{Child, Command},
+    time::sleep,
+};
+
+const HOST: &str = "relay.probe.invalid";
+
+#[test]
+fn production_endpoint_is_exact_and_public_only() {
+    let host = "demo.workers.dev";
+    for url in [
+        "wss://demo.workers.dev/relay/v2",
+        "wss://demo.workers.dev:443/relay/v2",
+    ] {
+        assert!(Endpoint::new(url, host, Proxy::System).is_ok());
+    }
+    for url in [
+        "ws://demo.workers.dev/relay/v2",
+        "wss://demo.workers.dev/relay/v2?x",
+        "wss://demo.workers.dev/relay/v2#",
+        "wss://demo.workers.dev:8443/relay/v2",
+        "wss://user@demo.workers.dev/relay/v2",
+        "wss://other.workers.dev/relay/v2",
+    ] {
+        assert!(Endpoint::new(url, host, Proxy::Direct).is_err());
+    }
+    for host in [
+        HOST,
+        "127.0.0.1",
+        "127.1",
+        "localhost",
+        "host.local",
+        "host.lan",
+        "[::1]",
+        "a..b",
+    ] {
+        assert!(Endpoint::new(&format!("wss://{host}{PATH}"), host, Proxy::Direct).is_err());
+    }
+    for ip in [
+        "0.0.0.0",
+        "127.0.0.1",
+        "10.1.2.3",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.168.1.1",
+        "192.0.2.10",
+        "100.64.0.1",
+        "224.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "fd00::1",
+        "fe80::1",
+        "2001:db8::2",
+    ] {
+        assert!(!public_ip(ip.parse().unwrap()), "{ip}");
+    }
+    assert!(public_ip("1.1.1.1".parse().unwrap()));
+    assert!(public_ip("2606:4700:4700::1111".parse().unwrap()));
+}
+
+async fn listener() -> TcpListener {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+}
+
+async fn proxy(target: Option<SocketAddr>) -> Proxy {
+    let server = listener().await;
+    let port = server.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut client, _) = server.accept().await.unwrap();
+        let expected = format!("CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\n\r\n");
+        let mut buf = vec![0; expected.len()];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, expected.as_bytes());
+        if let Some(addr) = target {
+            let mut upstream = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = copy_bidirectional(&mut client, &mut upstream).await;
+        } else {
+            client
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    Proxy::Connect("127.0.0.1".into(), port)
+}
+
+#[tokio::test]
+async fn required_proxy_never_falls_back_on_407() {
+    let endpoint = Endpoint::new(
+        "wss://demo.workers.dev/relay/v2",
+        "demo.workers.dev",
+        Proxy::Direct,
+    )
+    .unwrap();
+    let endpoint = Endpoint {
+        host: HOST.into(),
+        proxy: proxy(None).await,
+        ..endpoint
+    };
+    assert_eq!(endpoint.dial().await.unwrap_err(), Failure::ProxyAuth);
+}
+
+#[tokio::test]
+async fn proxy_auth_with_same_packet_body() {
+    let server = listener().await;
+    let proxy = Proxy::Connect("127.0.0.1".into(), server.local_addr().unwrap().port());
+    let ep = Endpoint::new("wss://demo.workers.dev/relay/v2", "demo.workers.dev", proxy).unwrap();
+    let reply = async {
+        let (mut client, _) = server.accept().await.unwrap();
+        let mut request = [0; 512];
+        assert!(client.read(&mut request).await.unwrap() > 0);
+        client
+            .write_all(b"HTTP/1.1 407 Auth Required\r\nContent-Length: 4\r\n\r\nbody")
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(ep.dial(), reply);
+    assert_eq!(result.unwrap_err(), Failure::ProxyAuth);
+}
+
+fn child(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear().stdin(Stdio::null()).kill_on_drop(true);
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "SystemDrive",
+        "ComSpec",
+        "PATHEXT",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    cmd
+}
+
+// Both external connections use WSS with an in-memory, test-only trust anchor.
+// Terminate TLS on loopback so Wrangler never needs a private-key file.
+async fn local_tls(upstream: SocketAddr) -> Endpoint {
+    let id = Identity::new(Ipv4Addr::LOCALHOST, HOST.into()).unwrap();
+    let acceptor = id.tls().unwrap();
+    let server = listener().await;
+    let address = server.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = server.accept().await {
+            let tls = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut incoming) = tls.accept(client).await {
+                    let mut worker = TcpStream::connect(upstream).await.unwrap();
+                    let _ = copy_bidirectional(&mut incoming, &mut worker).await;
+                }
+            });
+        }
+    });
+    Endpoint {
+        host: HOST.into(),
+        proxy: Proxy::Direct,
+        local: Some((address, id.cert.into())),
+    }
+}
+
+async fn wrangler(addr: SocketAddr, room: &str, signer: &Signer) -> Child {
+    let relay = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("relay");
+    for item in std::fs::read_dir(&relay).unwrap() {
+        let name = item.unwrap().file_name();
+        let name = name.to_string_lossy();
+        assert!(!name.starts_with(".env") && !name.starts_with(".dev.vars"));
+    }
+    let mut worker = child("node")
+        .current_dir(relay)
+        .env("WRANGLER_SEND_METRICS", "false")
+        .env("WRANGLER_WRITE_LOGS", "false")
+        .env("CLOUDFLARE_CF_FETCH_ENABLED", "false")
+        .env("CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV", "false")
+        .env("CI", "true")
+        .arg(std::env::var_os("WRANGLER_CLI").expect("absolute path to wrangler-dist/cli.js"))
+        .args([
+            "dev",
+            "--local",
+            "--ip",
+            "127.0.0.1",
+            "--port",
+            &addr.port().to_string(),
+            "--inspector-ip",
+            "127.0.0.1",
+            "--inspector-port",
+            "0",
+            "--local-upstream",
+            HOST,
+            "--upstream-protocol",
+            "https",
+            "--no-show-interactive-dev-session",
+            "--log-level",
+            "warn",
+            "--var",
+            &format!("RELAY_HOST:{HOST}"),
+            "--var",
+            &format!("ROOM_ID:{room}"),
+            "--var",
+            &format!("VERIFY_KEY:{}", signer.public_key()),
+        ])
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        assert!(
+            worker.try_wait().unwrap().is_none(),
+            "Wrangler exited during startup"
+        );
+        if TcpStream::connect(addr).await.is_ok() {
+            return worker;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("local Wrangler did not start")
+}
+
+async fn read(ws: &mut Socket) -> Vec<u8> {
+    match timeout(DEADLINE, ws.next()).await.unwrap() {
+        Some(Ok(Message::Binary(bytes))) => bytes.to_vec(),
+        msg => panic!("expected binary frame, got {msg:?}"),
+    }
+}
+
+async fn rejected(ep: &Endpoint, token: &str, expected: Failure) {
+    assert_eq!(ep.upgrade(token).await.err(), Some(expected));
+}
+
+async fn phone(ep: &Endpoint, ticket: &Ticket) -> (Socket, [u8; 16]) {
+    let mut ws = ep.upgrade(&ticket.token).await.unwrap();
+    let ready = read(&mut ws).await;
+    let f = Outer::decode(&ready).unwrap();
+    assert_eq!(f.kind, Kind::Ready);
+    assert_eq!(f.payload, b"{}");
+    (ws, f.channel_id)
+}
+
+fn probe(channel_id: [u8; 16]) -> Vec<u8> {
+    let mut payload = *b"HPR2................";
+    getrandom::fill(&mut payload[4..]).unwrap();
+    Outer {
+        kind: Kind::Data,
+        channel_id,
+        payload: &payload,
+    }
+    .encode()
+    .unwrap()
+}
+
+async fn closed(ws: &mut Socket) {
+    assert!(matches!(
+        timeout(DEADLINE, ws.next()).await.unwrap(),
+        None | Some(Ok(Message::Close(_))) | Some(Err(_))
+    ));
+}
+
+async fn kotlin(ep: &Endpoint, ticket: &Ticket, expected: &str) {
+    let (addr, cert) = ep.local.as_ref().unwrap();
+    let mut jvm = child("java")
+        .arg("-cp")
+        .arg(std::env::var_os("RELAY_TEST_CP").expect("JVM test classpath"))
+        .arg("com.harness.mobile.RelayLinkTestKt")
+        .arg(expected)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // No ticket in a command line, environment variable, file or log.
+    let args = format!(
+        "{}\n{}\n{}\n",
+        addr.port(),
+        B64.encode(cert.as_ref()),
+        ticket.token
+    );
+    jvm.stdin
+        .take()
+        .unwrap()
+        .write_all(args.as_bytes())
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_secs(20), jvm.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+}
+
+#[tokio::test]
+#[ignore = "requires WRANGLER_CLI and RELAY_TEST_CP; loopback only"]
+async fn local_wss() {
+    timeout(Duration::from_secs(90), local_checks())
+        .await
+        .unwrap();
+}
+
+async fn local_checks() {
+    let signer = Signer::ephemeral().unwrap();
+    let room = random_hex::<16>().unwrap();
+    let addr = listener().await.local_addr().unwrap();
+    let mut worker = wrangler(addr, &room, &signer).await;
+    let mut ep = local_tls(addr).await;
+    let (address, cert) = ep.local.clone().unwrap();
+    let other = Identity::new(Ipv4Addr::LOCALHOST, HOST.into()).unwrap();
+    ep.local = Some((address, other.cert.into()));
+    rejected(&ep, "", Failure::Tls).await;
+    ep.local = Some((address, cert));
+
+    let issue = |role, generation| {
+        signer
+            .issue(HOST, &room, role, generation, now() + 60)
+            .unwrap()
+    };
+    let first = issue(Role::Desktop, 1);
+    let candidate = issue(Role::Candidate, 0);
+    let device = issue(Role::Device, 0);
+    rejected(&ep, "", Failure::Upgrade(401)).await;
+    let foreign = Signer::ephemeral()
+        .unwrap()
+        .issue(HOST, &room, Role::Desktop, 1, now() + 60)
+        .unwrap();
+    rejected(&ep, &foreign.token, Failure::Upgrade(401)).await;
+    let t = now();
+    for (v, host, r, iat, exp) in [
+        (1, HOST, &room, t, t + 60),
+        (2, "wrong.invalid", &room, t, t + 60),
+        (2, HOST, &random_hex::<16>().unwrap(), t, t + 60),
+        (2, HOST, &room, t - 10, t - 1),
+        (2, HOST, &room, t, t + 61),
+    ] {
+        let bad = signer
+            .sign(Claims {
+                v,
+                aud: host,
+                room: r,
+                role: Role::Desktop,
+                jti: random_hex::<16>().unwrap(),
+                iat,
+                exp,
+                generation: 1,
+            })
+            .unwrap();
+        rejected(&ep, &bad.token, Failure::Upgrade(401)).await;
+    }
+    rejected(&ep, &device.token, Failure::DesktopOffline).await;
+    println!("WSS: wrong certificate, missing/foreign/invalid tickets and offline phone rejected");
+
+    ep.proxy = proxy(Some(address)).await;
+    let mut desk = ProbeDesktop::connect(&ep, &first).await.unwrap();
+    ep.proxy = Proxy::Direct;
+    rejected(&ep, &first.token, Failure::Upgrade(409)).await;
+    rejected(&ep, &candidate.token, Failure::Upgrade(403)).await;
+    desk.register(Role::Candidate, Some(&candidate))
+        .await
+        .unwrap();
+    desk.register(Role::Device, Some(&device)).await.unwrap();
+    rejected(&ep, &issue(Role::Candidate, 0).token, Failure::Upgrade(403)).await;
+    let (mut a, ca) = phone(&ep, &candidate).await;
+    let (mut b, cb) = phone(&ep, &device).await;
+    assert_ne!(ca, cb);
+    rejected(&ep, &device.token, Failure::Upgrade(409)).await;
+    for channel in [ca, cb] {
+        let msg = read(&mut desk.socket).await;
+        let open = Outer::decode(&msg).unwrap();
+        assert_eq!((open.kind, open.channel_id), (Kind::Open, channel));
+    }
+    let bytes = probe(cb);
+    b.send(Message::Binary(bytes.clone().into())).await.unwrap();
+    let got = read(&mut desk.socket).await;
+    assert_eq!(got, bytes);
+    desk.handle(&got).await.unwrap();
+    assert_eq!(read(&mut b).await, bytes);
+    a.send(Message::Binary(probe(cb).into())).await.unwrap();
+    closed(&mut a).await;
+    let (mut a, _) = phone(&ep, &candidate).await;
+    desk.register(Role::Candidate, None).await.unwrap();
+    closed(&mut a).await;
+    rejected(&ep, &candidate.token, Failure::Upgrade(403)).await;
+    println!("CONNECT + DO: registered slots, distinct channels, byte-exact echo, no eviction, misroute and revocation rejected");
+
+    let second = issue(Role::Desktop, 2);
+    let mut next = ProbeDesktop::connect(&ep, &second).await.unwrap();
+    closed(&mut desk.socket).await;
+    closed(&mut b).await;
+    rejected(&ep, &first.token, Failure::Upgrade(409)).await;
+    rejected(&ep, &device.token, Failure::Upgrade(403)).await;
+    next.register(Role::Device, Some(&device)).await.unwrap();
+    next.socket
+        .send(Message::Binary(probe(cb).into()))
+        .await
+        .unwrap();
+    let (mut b, new_id) = phone(&ep, &device).await;
+    assert_ne!(cb, new_id);
+    assert!(timeout(Duration::from_millis(250), b.next()).await.is_err());
+    next.socket.close(None).await.unwrap();
+    closed(&mut b).await;
+    rejected(&ep, &device.token, Failure::DesktopOffline).await;
+    worker.kill().await.unwrap();
+    sleep(Duration::from_millis(700)).await;
+    let mut worker = wrangler(addr, &room, &signer).await;
+    rejected(&ep, &device.token, Failure::DesktopOffline).await;
+    kotlin(&ep, &device, "DESKTOP_OFFLINE").await;
+    rejected(&ep, &second.token, Failure::Upgrade(409)).await;
+    let mut restarted = ProbeDesktop::connect(&ep, &issue(Role::Desktop, 3))
+        .await
+        .unwrap();
+    rejected(&ep, &device.token, Failure::Upgrade(403)).await;
+    restarted
+        .register(Role::Device, Some(&device))
+        .await
+        .unwrap();
+    println!("Wrangler restarted: old generation rejected, slots empty, no offline delivery, registration ACK");
+    tokio::select! {
+        result=restarted.echo()=>panic!("echo stopped: {result:?}"),
+        ()=kotlin(&ep,&device,"ECHO")=>{}
+    }
+    restarted.socket.close(None).await.unwrap();
+    worker.kill().await.unwrap();
+}

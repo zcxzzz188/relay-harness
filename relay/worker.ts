@@ -1,0 +1,226 @@
+// The only data accepted in step 2 is HPR2 followed by a random 16-byte nonce.
+interface Env {
+  ROOM: DurableObjectNamespace
+  ROOM_ID: string
+  RELAY_HOST: string
+  VERIFY_KEY: string
+}
+type Slot = "candidate" | "device"
+type Ticket = {
+  v: number, aud: string, room: string, role: "desktop" | Slot,
+  jti: string, iat: number, exp: number, generation: number
+}
+type Route = { route_id: string, expires: number }
+type Connection = { generation: number, second?: number, count?: number }
+type Desktop = Connection & { role: "desktop", slots: Partial<Record<Slot, Route>> }
+type Phone = Connection & Route & { role: Slot, channel: string }
+type Attachment = Desktop | Phone
+
+const utf8 = new TextEncoder()
+const decode = new TextDecoder("utf-8", { fatal: true })
+const id = (s: unknown) => typeof s === "string" && /^[0-9a-f]{32}$/.test(s)
+const now = () => Math.floor(Date.now() / 1000)
+const hex = (a: Uint8Array) => Array.from(a, n => n.toString(16).padStart(2, "0")).join("")
+const deny = (status: number, reason = "UNAUTHORIZED") =>
+  new Response(reason, { status, headers: { "Cache-Control": "no-store", "Relay-Error": reason } })
+
+function unbase(s: string) {
+  const bytes = atob(s.replace(/-/g, "+").replace(/_/g, "/"))
+  if (btoa(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") !== s) throw Error()
+  return Uint8Array.from(bytes, c => c.charCodeAt(0))
+}
+
+async function verify(auth: string, env: Env): Promise<Ticket> {
+  // Fixed protected header {"alg":"ES256","typ":"JWT"}. No token-selected keys.
+  if (auth.length > 1024 || !auth.startsWith("Bearer ")) throw Error()
+  const parts = auth.slice(7).split(".")
+  if (parts.length !== 3 || parts[0] !== "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9") throw Error()
+  const key = await crypto.subtle.importKey("raw", unbase(env.VERIFY_KEY),
+    { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"])
+  if (!await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key,
+    unbase(parts[2]), utf8.encode(parts[0] + "." + parts[1]))) throw Error()
+  const body = decode.decode(unbase(parts[1]))
+  const { v, aud, room, role, jti, iat, exp, generation } = JSON.parse(body)
+  const claims = { v, aud, room, role, jti, iat, exp, generation }
+  const ttl = role === "desktop" ? 60 : role === "candidate" ? 120 : role === "device" ? 90 * 86400 : 0
+  const t = now()
+  if (body !== JSON.stringify(claims) || v !== 2 || aud !== env.RELAY_HOST ||
+      room !== env.ROOM_ID || !id(room) || !id(jti) || !Number.isSafeInteger(iat) ||
+      !Number.isSafeInteger(exp) || iat > t || exp <= t || exp - iat > ttl ||
+      !Number.isSafeInteger(generation) || (role === "desktop" ? generation < 1 : generation !== 0))
+    throw Error()
+  return claims
+}
+
+export default {
+  async fetch(request: Request, env: Env) {
+    if (!env.RELAY_HOST || request.method !== "GET" ||
+        request.url !== "https://" + env.RELAY_HOST + "/relay/v2" ||
+        request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return deny(400)
+    let ticket: Ticket
+    try {
+      ticket = await verify(request.headers.get("Authorization") ?? "", env)
+    } catch {
+      return deny(401)
+    }
+    // One configured room. Never forward client headers, cookies, extensions or the ticket.
+    const room = env.ROOM.get(env.ROOM.idFromName(env.ROOM_ID))
+    return room.fetch("https://room.invalid/", {
+      headers: { Upgrade: "websocket", "X-Route": JSON.stringify(ticket) }
+    })
+  }
+}
+
+const REGISTER = 1, OPEN = 2, READY = 3, DATA = 4
+// Registration and its ACK address a control slot. Live data channels are random.
+const selectors = { candidate: "0".repeat(31) + "1", device: "0".repeat(31) + "2" }
+function control(kind: number, channel: string, value: object) {
+  const body = utf8.encode(JSON.stringify(value))
+  const frame = new Uint8Array(22 + body.length)
+  frame.set([2, kind])
+  frame.set(channel.match(/../g)!.map(s => parseInt(s, 16)), 2)
+  new DataView(frame.buffer).setUint32(18, body.length)
+  frame.set(body, 22)
+  return frame
+}
+
+function close(ws: WebSocket, reason = "CLOSED") {
+  if (ws.readyState === 1) ws.close(4000, reason)
+}
+
+export class Room {
+  private state: DurableObjectState
+  constructor(state: DurableObjectState) {
+    this.state = state
+  }
+
+  // Reconstruct on every event, including the first event after hibernation.
+  private live(except?: WebSocket) {
+    const peers = new Map<WebSocket, Attachment>()
+    let desktop: WebSocket | undefined
+    for (const ws of this.state.getWebSockets()) {
+      if (ws === except || ws.readyState !== 1) continue
+      const a: Attachment = ws.deserializeAttachment()
+      if (a.role === "desktop") desktop = ws
+      peers.set(ws, a)
+    }
+    const desk = desktop ? peers.get(desktop) as Desktop : undefined
+    const t = now()
+    if (desk && desktop) {
+      for (const key of ["candidate", "device"] as const) {
+        if ((desk.slots[key]?.expires ?? Infinity) <= t) {
+          delete desk.slots[key]
+          desktop.serializeAttachment(desk)
+        }
+      }
+    }
+    const phones = new Map<WebSocket, Phone>()
+    for (const [ws, a] of peers) {
+      if (a.role === "desktop") continue
+      const slot = desk?.slots[a.role]
+      if (!desk || desk.generation !== a.generation || slot?.route_id !== a.route_id ||
+          a.expires <= t || a.expires > slot.expires) {
+        close(ws, desk ? "EXPIRED" : "DESKTOP_OFFLINE")
+      } else {
+        phones.set(ws, a)
+      }
+    }
+    return { desktop, desk, phones }
+  }
+
+  fetch(request: Request) {
+    const ticket: Ticket = JSON.parse(request.headers.get("X-Route")!)
+    const { role, jti, exp, generation } = ticket
+    if (exp <= now()) return deny(401, "EXPIRED")
+    const { desktop, desk, phones } = this.live()
+    let attachment: Attachment
+    if (role === "desktop") {
+      // Only a signed, strictly newer connection can take over. The sole durable
+      // value is an integer replay fence, never tickets, slots, probes or commands.
+      const kv = this.state.storage.kv
+      if (generation <= (kv.get<number>("generation") ?? 0)) return deny(409)
+      kv.put("generation", generation)
+      if (desktop) close(desktop)
+      for (const ws of phones.keys()) close(ws)
+      attachment = { role, generation, slots: {} }
+    } else {
+      if (!desktop || !desk) return deny(503, "DESKTOP_OFFLINE")
+      const slot = desk.slots[role]
+      if (!slot || slot.route_id !== jti || exp !== slot.expires) return deny(403)
+      for (const phone of phones.values()) if (phone.role === role) return deny(409)
+      const channel = hex(crypto.getRandomValues(new Uint8Array(16)))
+      attachment = { role, generation: desk.generation, channel, ...slot }
+      desktop.send(control(OPEN, channel, { generation: desk.generation, ...slot }))
+    }
+    const [client, server] = Object.values(new WebSocketPair())
+    this.state.acceptWebSocket(server)
+    server.serializeAttachment(attachment)
+    if (attachment.role !== "desktop") server.send(control(READY, attachment.channel, {}))
+    return new Response(null, { status: 101, webSocket: client })
+  }
+
+  webSocketMessage(ws: WebSocket, message: ArrayBuffer | string) {
+    const { desktop, desk, phones } = this.live()
+    const a = ws === desktop ? desk : phones.get(ws)
+    try {
+      if (!desktop || !desk || !a || typeof message === "string" ||
+          message.byteLength < 22 || message.byteLength > 22 + 1024) throw Error()
+      const frame = new Uint8Array(message)
+      if (frame[0] !== 2 || new DataView(message).getUint32(18) !== frame.length - 22) throw Error()
+      const t = now()
+      a.count = a.second === t ? (a.count ?? 0) + 1 : 1
+      a.second = t
+      if (a.count > 32) {
+        close(ws, "LIMITED")
+        this.live(ws)
+        return
+      }
+      ws.serializeAttachment(a)
+      const channel = hex(frame.subarray(2, 18))
+      if (frame[1] === REGISTER && a.role === "desktop") {
+        const role = channel === selectors.device ? "device" :
+          channel === selectors.candidate ? "candidate" : null
+        if (!role) throw Error()
+        const body = decode.decode(frame.subarray(22))
+        const { generation, route_id, expires } = JSON.parse(body)
+        if (body !== JSON.stringify({ generation, route_id, expires }) || generation !== a.generation)
+          throw Error()
+        if (route_id === undefined && expires === undefined) {
+          delete a.slots[role]
+        } else {
+          if (!id(route_id) || !Number.isSafeInteger(expires) || expires <= t ||
+              expires - t > (role === "candidate" ? 120 : 90 * 86400)) throw Error()
+          a.slots[role] = { route_id, expires }
+        }
+        ws.serializeAttachment(a)
+        this.live() // revoke replaced slots before ACK
+        ws.send(control(READY, channel, { generation, route_id, expires }))
+        return
+      }
+      if (frame[1] !== DATA || frame.length !== 42 || decode.decode(frame.subarray(22, 26)) !== "HPR2")
+        throw Error()
+      if (a.role !== "desktop") {
+        if (a.channel !== channel) throw Error()
+        desktop.send(message)
+      } else {
+        for (const [phone, peer] of phones) {
+          if (peer.channel === channel) return phone.send(message)
+        }
+        // A phone may have left while its echo was in flight. Never queue the response.
+      }
+    } catch {
+      close(ws, "UNAUTHORIZED")
+      this.live(ws)
+    }
+  }
+
+  webSocketClose(ws: WebSocket, code: number) {
+    if (code !== 1006) ws.close()
+    this.live(ws)
+  }
+
+  webSocketError(ws: WebSocket) {
+    close(ws)
+    this.live(ws)
+  }
+}
