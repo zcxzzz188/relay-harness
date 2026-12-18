@@ -1020,12 +1020,32 @@ fn claim_saved(
     None
 }
 
+// Called after acquiring the session slot. Hold the service lock until the
+// guarded transition is saved, including rejection after revocation.
+pub(crate) fn claim_queued(
+    service: &crate::mobile_access::MobileAccess,
+    epoch: crate::mobile_access::ServiceEpoch,
+    device: &str,
+    source: &Mutex<SharedInner>,
+    job: &Job,
+    save: fn(&PersistedState) -> Result<(), String>,
+) -> Option<Claim> {
+    service.with_control(epoch, device, |authorized| {
+        let mut g = source.lock().unwrap();
+        let result = claim_saved(&mut g, job, authorized, save);
+        if result.is_none() {
+            let _ = save(&g.persisted);
+        }
+        result
+    })
+}
+
 impl AppController {
     pub(crate) fn queue_mobile(
         &self,
         job: Job,
         service: crate::mobile_access::MobileAccess,
-        epoch: u64,
+        epoch: crate::mobile_access::ServiceEpoch,
         device: String,
     ) {
         let slot = self.session_locks.enqueue(&job.sid);
@@ -1035,14 +1055,14 @@ impl AppController {
                 SessionAcquireResult::Immediate(g) => g,
                 SessionAcquireResult::Queued(w) => w.wait().await,
             };
-            let claim = service.with_control(epoch, &device, |authorized| {
-                let mut g = controller.inner.lock().unwrap();
-                let result = claim_saved(&mut g, &job, authorized, config::save_state);
-                if result.is_none() {
-                    let _ = config::save_state(&g.persisted);
-                }
-                result
-            });
+            let claim = claim_queued(
+                &service,
+                epoch,
+                &device,
+                &controller.inner,
+                &job,
+                config::save_state,
+            );
             controller.emit_snapshot();
             let Some((p, allowed)) = claim else {
                 controller.resume_suspended_email_task(&job.sid).await;

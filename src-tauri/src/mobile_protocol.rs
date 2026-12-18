@@ -3,6 +3,324 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
 
+/// Transport framing is independent of the v1 business API. No URLs, HTTP
+/// methods, arbitrary header maps or connection generations come from a REQ.
+pub mod transport {
+    use super::*;
+
+    pub const VERSION: u8 = 2;
+    pub const OUTER_HEADER: usize = 22;
+    pub const MAX_CONTROL: usize = 1024;
+    pub const MAX_DATA: usize = 16 * 1024;
+    pub const MAX_META: usize = 4096;
+    pub const MAX_BODY: usize = 524288;
+    pub const MAX_REMAINING: usize = 2 + MAX_META + MAX_BODY;
+    pub const MAX_IN_FLIGHT: usize = 8;
+    pub const MAX_BUFFER: usize = 1024 * 1024;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(u8)]
+    pub enum Kind {
+        Register = 1,
+        Open = 2,
+        Ready = 3,
+        Data = 4,
+        Close = 5,
+        RouteError = 6,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+    enum Reason {
+        DesktopOffline,
+        Closed,
+        Expired,
+        Unauthorized,
+        Limited,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RouteControl {
+        generation: Option<u64>,
+        route_id: Option<String>,
+        expires: Option<u64>,
+        reason: Option<Reason>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum FrameError {
+        Version,
+        Kind,
+        Length,
+        Metadata,
+    }
+
+    pub struct Outer<'a> {
+        pub kind: Kind,
+        pub channel_id: [u8; 16],
+        pub payload: &'a [u8],
+    }
+
+    #[cfg(desktop)]
+    impl<'a> Outer<'a> {
+        fn validate(&self) -> Result<(), FrameError> {
+            if self.kind == Kind::Data {
+                return (self.payload.len() <= MAX_DATA)
+                    .then_some(())
+                    .ok_or(FrameError::Length);
+            }
+            if self.payload.len() > MAX_CONTROL {
+                return Err(FrameError::Length);
+            }
+            if !self.payload.trim_ascii_start().starts_with(b"{") {
+                return Err(FrameError::Metadata);
+            }
+            let control: RouteControl =
+                serde_json::from_slice(self.payload).map_err(|_| FrameError::Metadata)?;
+            if control.generation == Some(0)
+                || control.expires == Some(0)
+                || control.route_id.as_ref().is_some_and(|id| !valid_id(id))
+                || (self.kind == Kind::RouteError && control.reason.is_none())
+            {
+                return Err(FrameError::Metadata);
+            }
+            Ok(())
+        }
+
+        pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
+            self.validate()?;
+            let mut out = Vec::with_capacity(OUTER_HEADER + self.payload.len());
+            out.extend([VERSION, self.kind as u8]);
+            out.extend(self.channel_id);
+            out.extend((self.payload.len() as u32).to_be_bytes());
+            out.extend(self.payload);
+            Ok(out)
+        }
+
+        pub fn decode(bytes: &'a [u8]) -> Result<Self, FrameError> {
+            if bytes.len() < OUTER_HEADER || length(&bytes[18..22]) != bytes.len() - OUTER_HEADER {
+                return Err(FrameError::Length);
+            }
+            if bytes[0] != VERSION {
+                return Err(FrameError::Version);
+            }
+            let kind = match bytes[1] {
+                1 => Kind::Register,
+                2 => Kind::Open,
+                3 => Kind::Ready,
+                4 => Kind::Data,
+                5 => Kind::Close,
+                6 => Kind::RouteError,
+                _ => return Err(FrameError::Kind),
+            };
+            let frame = Self {
+                kind,
+                channel_id: bytes[2..18].try_into().unwrap(),
+                payload: &bytes[OUTER_HEADER..],
+            };
+            frame.validate()?;
+            Ok(frame)
+        }
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum Op {
+        Token,
+        Meta,
+        Unlink,
+        Tasks,
+        Detail,
+        Results,
+        Catalog,
+        Dispatch,
+        Pause,
+        Resume,
+        Takeover,
+        Receipt,
+        Accounts,
+        Models,
+        AccountChange,
+        ModelChange,
+        UsageRefresh,
+    }
+
+    #[derive(Serialize, Deserialize, Default)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct Params {
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub id: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub key: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub agent: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub batch: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub cursor: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub status: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub project: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
+        pub task: String,
+    }
+
+    #[derive(Serialize, Deserialize, Default)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct Headers {
+        #[serde(rename = "Authorization", skip_serializing_if = "String::is_empty")]
+        pub authorization: String,
+        #[serde(rename = "If-None-Match", skip_serializing_if = "String::is_empty")]
+        pub if_none_match: String,
+        #[serde(rename = "If-Match", skip_serializing_if = "String::is_empty")]
+        pub if_match: String,
+        #[serde(rename = "Idempotency-Key", skip_serializing_if = "String::is_empty")]
+        pub key: String,
+    }
+
+    // Serde structs normally also accept positional arrays. Keep field names
+    // mandatory without collapsing duplicate keys through a JSON value map.
+    fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = T;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        d.deserialize_map(Object(std::marker::PhantomData))
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Request {
+        pub v: u8,
+        pub seq: u64,
+        pub rid: String,
+        pub op: Op,
+        #[serde(default, deserialize_with = "object")]
+        pub params: Params,
+        #[serde(default, deserialize_with = "object")]
+        pub headers: Headers,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub protocol_major: Option<u16>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Response {
+        pub v: u8,
+        pub seq: u64,
+        pub rid: String,
+        pub status: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub etag: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub retry_after: Option<u32>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Control {
+        pub v: u8,
+        pub seq: u64,
+        pub rid: String,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
+    pub enum Message {
+        Req(Request),
+        Res(Response),
+        PairBegin(Control),
+        PairPending(Control),
+        PairGrant(Control),
+        Activate(Control),
+        Active(Control),
+        Invalidate(Control),
+        Ping(Control),
+        Pong(Control),
+        Close(Control),
+    }
+
+    fn valid_id(id: &str) -> bool {
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    fn length(prefix: &[u8]) -> usize {
+        u32::from_be_bytes(prefix.try_into().unwrap()) as usize
+    }
+
+    // serde_json is currently a desktop dependency. The wire types above are shared.
+    #[cfg(desktop)]
+    impl Message {
+        fn validate(&self) -> Result<(), FrameError> {
+            let (version, seq, rid) = match self {
+                Self::Req(m) => (m.v, m.seq, &m.rid),
+                Self::Res(m) if (100..=599).contains(&m.status) => (m.v, m.seq, &m.rid),
+                Self::Res(_) => return Err(FrameError::Metadata),
+                Self::PairBegin(m)
+                | Self::PairPending(m)
+                | Self::PairGrant(m)
+                | Self::Activate(m)
+                | Self::Active(m)
+                | Self::Invalidate(m)
+                | Self::Ping(m)
+                | Self::Pong(m)
+                | Self::Close(m) => (m.v, m.seq, &m.rid),
+            };
+            if version != VERSION {
+                return Err(FrameError::Version);
+            }
+            if seq == 0 || !valid_id(rid) {
+                return Err(FrameError::Metadata);
+            }
+            Ok(())
+        }
+
+        pub fn encode(&self, body: &[u8]) -> Result<Vec<u8>, FrameError> {
+            self.validate()?;
+            let meta = serde_json::to_vec(self).map_err(|_| FrameError::Metadata)?;
+            if meta.len() > MAX_META || body.len() > MAX_BODY {
+                return Err(FrameError::Length);
+            }
+            let remaining = 2 + meta.len() + body.len();
+            let mut out = Vec::with_capacity(4 + remaining);
+            out.extend((remaining as u32).to_be_bytes());
+            out.extend((meta.len() as u16).to_be_bytes());
+            out.extend(meta);
+            out.extend(body);
+            Ok(out)
+        }
+
+        pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), FrameError> {
+            if !(6..=4 + MAX_REMAINING).contains(&bytes.len())
+                || length(&bytes[..4]) != bytes.len() - 4
+            {
+                return Err(FrameError::Length);
+            }
+            let n = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+            if n > MAX_META || 6 + n > bytes.len() || bytes.len() - 6 - n > MAX_BODY {
+                return Err(FrameError::Length);
+            }
+            let data = &bytes[6..6 + n];
+            if !data.trim_ascii_start().starts_with(b"{") {
+                return Err(FrameError::Metadata);
+            }
+            let meta: Self = serde_json::from_slice(data).map_err(|_| FrameError::Metadata)?;
+            meta.validate()?;
+            Ok((meta, &bytes[6 + n..]))
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct TaskQuery {
@@ -230,6 +548,139 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
     use tauri_utils::{config::parse::read_from, platform::Target};
+
+    use super::transport::*;
+
+    #[test]
+    fn outer_vectors_and_limits() {
+        let data = b"\x02\x04\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x00\x00\x00\x03\x16\x03\x03";
+        let frame = Outer::decode(data).unwrap();
+        assert_eq!(frame.kind, Kind::Data);
+        assert_eq!(frame.channel_id[15], 255);
+        assert_eq!(frame.payload, &[0x16, 3, 3]);
+        assert_eq!(frame.encode().unwrap(), data);
+        let error = b"\x02\x06abcdefghijklmnop\x00\x00\x00\x1c{\"reason\":\"DESKTOP_OFFLINE\"}";
+        assert_eq!(Outer::decode(error).unwrap().encode().unwrap(), error);
+        for (index, invalid) in [(0, 1), (1, 7), (1, 0), (21, 4), (21, 2)] {
+            let mut bad = *data;
+            bad[index] = invalid;
+            assert!(Outer::decode(&bad).is_err());
+        }
+        for n in 0..data.len() {
+            assert!(Outer::decode(&data[..n]).is_err());
+        }
+        for payload in [
+            r#"{"token":"secret"}"#,
+            r#"{"generation":1,"generation":2}"#,
+            r#"{"reason":"custom"}"#,
+            r#"{"route_id":"https://example.invalid"}"#,
+            r#"{"status":200}"#,
+            r#"{"generation":0}"#,
+            "[]",
+            "{",
+        ] {
+            let frame = Outer {
+                kind: Kind::Register,
+                channel_id: [1; 16],
+                payload: payload.as_bytes(),
+            };
+            assert!(frame.encode().is_err(), "{payload}");
+        }
+        for (kind, limit) in [(Kind::Open, MAX_CONTROL), (Kind::Data, MAX_DATA)] {
+            let mut payload = br#"{"generation":1}"#.to_vec();
+            payload.resize(limit, b' ');
+            let mut bytes = Outer {
+                kind,
+                channel_id: [2; 16],
+                payload: &payload,
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(Outer::decode(&bytes).unwrap().payload.len(), limit);
+            bytes[18..22].copy_from_slice(&((limit + 1) as u32).to_be_bytes());
+            bytes.push(b' ');
+            assert!(matches!(Outer::decode(&bytes), Err(FrameError::Length)));
+        }
+    }
+
+    fn raw_frame(meta: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = ((2 + meta.len() + body.len()) as u32)
+            .to_be_bytes()
+            .to_vec();
+        out.extend((meta.len() as u16).to_be_bytes());
+        out.extend(meta);
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn inner_vectors_retain_exact_bytes_and_reject_ambiguous_metadata() {
+        let req = b"\x00\x00\x00\x6d\x00\x6b{\"type\":\"REQ\",\"v\":2,\"seq\":1,\"rid\":\"00112233445566778899aabbccddeeff\",\"op\":\"tasks\",\"params\":{},\"headers\":{}}";
+        let res = b"\x00\x00\x00\x57\x00\x52{\"type\":\"RES\",\"v\":2,\"seq\":1,\"rid\":\"00112233445566778899aabbccddeeff\",\"status\":200}\x00\xff\xfe";
+        for wire in [req.as_slice(), res.as_slice()] {
+            let (msg, body) = Message::decode(wire).unwrap();
+            assert_eq!(msg.encode(body).unwrap(), wire);
+            for n in 0..wire.len() {
+                assert!(Message::decode(&wire[..n]).is_err());
+            }
+        }
+        let meta = std::str::from_utf8(&req[6..]).unwrap();
+        for (from, to) in [
+            ("REQ", "UNKNOWN"),
+            ("\"v\":2", "\"v\":1"),
+            ("\"seq\":1", "\"seq\":0"),
+            ("001122", "nothex"),
+            ("\"v\":2", "\"v\":2,\"v\":2"),
+            ("\"type\":\"REQ\"", "\"type\":\"REQ\",\"type\":\"REQ\""),
+            ("tasks", "https://example.invalid"),
+            ("tasks", "../tasks"),
+            ("\"params\":{}", r#""params":[]"#),
+            ("\"headers\":{}", r#""headers":[]"#),
+            ("\"params\":{}", r#""params":{"id":"a","id":"b"}"#),
+            ("\"headers\":{}", r#""headers":{"Host":"localhost"}"#),
+            (
+                "\"headers\":{}",
+                r#""headers":{"Authorization":"a","Authorization":"b"}"#,
+            ),
+            ("\"headers\":{}", r#""headers":{},"connection":4"#),
+        ] {
+            let bad = meta.replace(from, to);
+            assert!(
+                Message::decode(&raw_frame(bad.as_bytes(), &[])).is_err(),
+                "{bad}"
+            );
+        }
+        let positional = br#"["REQ",2,1,"00112233445566778899aabbccddeeff","tasks",{},{},1]"#;
+        assert!(Message::decode(&raw_frame(positional, &[])).is_err());
+        let mut malformed = *req;
+        malformed[6] = 0xff;
+        assert!(Message::decode(&malformed).is_err());
+        malformed[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(matches!(
+            Message::decode(&malformed),
+            Err(FrameError::Length)
+        ));
+        malformed[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            Message::decode(&malformed),
+            Err(FrameError::Length)
+        ));
+        let mut padded = req[6..].to_vec();
+        padded.resize(MAX_META, b' ');
+        let body = vec![42; MAX_BODY];
+        let maximum = raw_frame(&padded, &body);
+        assert_eq!(maximum.len(), 528390);
+        assert_eq!(Message::decode(&maximum).unwrap().1, body);
+        padded.push(b' ');
+        assert!(matches!(
+            Message::decode(&raw_frame(&padded, &[])),
+            Err(FrameError::Length)
+        ));
+        assert!(matches!(
+            Message::decode(&raw_frame(&req[6..], &vec![0; MAX_BODY + 1])),
+            Err(FrameError::Length)
+        ));
+    }
 
     #[test]
     fn merged_platform_configs_keep_desktop_services_out_of_android() {

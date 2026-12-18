@@ -1,32 +1,63 @@
 use super::*;
+use crate::mobile_protocol::transport::{self as wire, Message, Op};
 use axum::{
-    body::Bytes,
+    body::{to_bytes, Body, Bytes},
     extract::{DefaultBodyLimit, Request, State},
-    http::{header, HeaderMap, StatusCode as Status},
+    http::{header, HeaderMap, Method, StatusCode as Status},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::{task::JoinSet, time::timeout};
 
 type Api<T> = Result<T, Status>;
 
+// The router holds only the shared rate window. Inject the caller's trusted
+// context at the transport boundary, so the Hub never owns a reference to itself.
+pub(super) struct Active {
+    app: Router,
+    connection: u64,
+    flow: Flow,
+}
+impl Active {
+    pub(super) fn new() -> Self {
+        Self {
+            app: routes(),
+            connection: 1,
+            flow: Flow::default(),
+        }
+    }
+}
+
+pub(super) struct Channel {
+    app: Router,
+    ctx: Context,
+}
+
 #[derive(Clone)]
 struct Context {
     service: MobileAccess,
-    epoch: u64,
-    limits: Arc<Mutex<(Instant, u32, u32)>>,
+    epoch: ServiceEpoch,
+    connection: u64,
 }
 impl Context {
+    fn current(&self, hub: &Hub) -> bool {
+        hub.epoch == self.epoch
+            && hub
+                .active
+                .as_ref()
+                .is_some_and(|a| a.connection == self.connection)
+    }
+
     fn lock(&self) -> Api<std::sync::MutexGuard<'_, Hub>> {
         let mut hub = self
             .service
             .0
             .lock()
             .map_err(|_| Status::SERVICE_UNAVAILABLE)?;
-        if hub.epoch != self.epoch || hub.stop.is_none() {
+        if !self.current(&hub) {
             return Err(Status::SERVICE_UNAVAILABLE);
         }
         hub.expire();
@@ -54,6 +85,35 @@ fn hex(value: &str, len: usize) -> bool {
 }
 
 impl Hub {
+    pub(super) fn channel(&self, service: MobileAccess) -> Channel {
+        let active = self
+            .active
+            .as_ref()
+            .expect("channel requires enabled service");
+        Channel {
+            app: active.app.clone(),
+            ctx: Context {
+                service,
+                epoch: self.epoch,
+                connection: active.connection,
+            },
+        }
+    }
+
+    fn authorized_job(&self, epoch: ServiceEpoch, device: &str, permission: &str) -> bool {
+        self.epoch == epoch
+            && self.active.is_some()
+            && self
+                .id
+                .as_ref()
+                .and_then(|i| i.device.as_ref())
+                .is_some_and(|d| {
+                    d.id == device
+                        && d.expires > now()
+                        && d.permissions.iter().any(|p| p == permission)
+                })
+    }
+
     fn claim(&mut self, req: Pair) -> Api<(Instant, oneshot::Receiver<Value>)> {
         self.expire();
         if !hex(&req.token, 32)
@@ -142,7 +202,7 @@ impl Hub {
     }
 }
 
-async fn pair(State(ctx): State<Context>, body: Bytes) -> Api<Json<Value>> {
+async fn pair(Extension(ctx): Extension<Context>, body: Bytes) -> Api<Json<Value>> {
     let data = serde_json::from_slice(&body).map_err(|_| Status::BAD_REQUEST)?;
     let (deadline, rx) = ctx.lock()?.claim(data)?;
     tokio::time::timeout_at(deadline.into(), rx)
@@ -152,12 +212,12 @@ async fn pair(State(ctx): State<Context>, body: Bytes) -> Api<Json<Value>> {
         .map_err(|_| Status::FORBIDDEN)
 }
 
-async fn token(State(ctx): State<Context>, body: Bytes) -> Api<Json<Value>> {
+async fn token(Extension(ctx): Extension<Context>, body: Bytes) -> Api<Json<Value>> {
     let data = serde_json::from_slice(&body).map_err(|_| Status::BAD_REQUEST)?;
     ctx.lock()?.exchange(data).map(Json)
 }
 
-async fn meta(State(ctx): State<Context>, headers: HeaderMap) -> Api<Json<DesktopMeta>> {
+async fn meta(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Json<DesktopMeta>> {
     let hub = ctx.lock()?;
     let device = hub.authorize(&headers, "view")?;
     Ok(Json(DesktopMeta {
@@ -170,7 +230,7 @@ async fn meta(State(ctx): State<Context>, headers: HeaderMap) -> Api<Json<Deskto
 }
 
 async fn task_read(
-    State(ctx): State<Context>,
+    Extension(ctx): Extension<Context>,
     headers: HeaderMap,
     uri: axum::http::Uri,
     axum::extract::Query(filter): axum::extract::Query<tasks::Filter>,
@@ -215,26 +275,22 @@ async fn task_read(
 }
 
 impl MobileAccess {
-    pub(crate) fn with_control<T>(&self, epoch: u64, device: &str, f: impl FnOnce(bool) -> T) -> T {
+    pub(crate) fn with_control<T>(
+        &self,
+        epoch: ServiceEpoch,
+        device: &str,
+        f: impl FnOnce(bool) -> T,
+    ) -> T {
         let hub = self.0.lock().ok();
-        let authorized = hub.as_ref().is_some_and(|h| {
-            h.epoch == epoch
-                && h.stop.is_some()
-                && h.id
-                    .as_ref()
-                    .and_then(|i| i.device.as_ref())
-                    .is_some_and(|d| {
-                        d.id == device
-                            && d.expires > now()
-                            && d.permissions.iter().any(|p| p == "tasks")
-                    })
-        });
+        let authorized = hub
+            .as_ref()
+            .is_some_and(|h| h.authorized_job(epoch, device, "tasks"));
         f(authorized)
     }
 }
 
 async fn control_read(
-    State(ctx): State<Context>,
+    Extension(ctx): Extension<Context>,
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Api<Json<Value>> {
@@ -274,7 +330,7 @@ async fn control_read(
 }
 
 async fn control_write(
-    State(ctx): State<Context>,
+    Extension(ctx): Extension<Context>,
     headers: HeaderMap,
     uri: axum::http::Uri,
     body: Bytes,
@@ -348,7 +404,7 @@ async fn control_write(
 }
 
 async fn settings_read(
-    State(ctx): State<Context>,
+    Extension(ctx): Extension<Context>,
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Api<Json<Value>> {
@@ -413,7 +469,7 @@ fn reject_setting(code: u16, reason: &str) -> Response {
 }
 
 async fn settings_write(
-    State(ctx): State<Context>,
+    Extension(ctx): Extension<Context>,
     headers: HeaderMap,
     uri: axum::http::Uri,
     body: Bytes,
@@ -558,16 +614,7 @@ async fn refresh_usage(ctx: Context, device: String, provider: String) {
         let Some(source) = h.task_source.upgrade() else {
             return;
         };
-        let authorized = h.epoch == ctx.epoch
-            && h.stop.is_some()
-            && h.id
-                .as_ref()
-                .and_then(|i| i.device.as_ref())
-                .is_some_and(|d| {
-                    d.id == device
-                        && d.expires > now()
-                        && d.permissions.iter().any(|s| s == "accounts")
-                });
+        let authorized = h.authorized_job(ctx.epoch, &device, "accounts");
         (source, h.accounts.clone(), h.save, authorized)
     };
     let success = if !authorized {
@@ -593,7 +640,7 @@ async fn refresh_usage(ctx: Context, device: String, provider: String) {
     let _ = save(&g.persisted);
 }
 
-async fn unlink(State(ctx): State<Context>, headers: HeaderMap) -> Api<Status> {
+async fn unlink(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Status> {
     let mut hub = ctx.lock()?;
     let device = hub.authorize(&headers, "view")?.id.clone();
     hub.change(&device, None)
@@ -601,7 +648,9 @@ async fn unlink(State(ctx): State<Context>, headers: HeaderMap) -> Api<Status> {
     Ok(Status::NO_CONTENT)
 }
 
-async fn limit(State(ctx): State<Context>, req: Request, next: Next) -> Response {
+type Limits = Arc<Mutex<(Instant, u32, u32)>>;
+
+async fn limit(State(limits): State<Limits>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if req.uri().query().is_some()
         && (req.method() != axum::http::Method::GET
@@ -610,7 +659,7 @@ async fn limit(State(ctx): State<Context>, req: Request, next: Next) -> Response
         return Status::BAD_REQUEST.into_response();
     }
     let limited = {
-        let Ok(mut count) = ctx.limits.lock() else {
+        let Ok(mut count) = limits.lock() else {
             return Status::SERVICE_UNAVAILABLE.into_response();
         };
         if count.0.elapsed() >= Duration::from_secs(60) {
@@ -644,12 +693,8 @@ async fn limit(State(ctx): State<Context>, req: Request, next: Next) -> Response
     result
 }
 
-fn routes(service: MobileAccess, epoch: u64) -> Router {
-    let ctx = Context {
-        service,
-        epoch,
-        limits: Arc::new(Mutex::new((Instant::now(), 0, 0))),
-    };
+fn routes() -> Router {
+    let limits: Limits = Arc::new(Mutex::new((Instant::now(), 0, 0)));
     Router::new()
         .route("/api/v1/pair", post(pair))
         .route("/api/v1/sessions/token", post(token))
@@ -677,27 +722,319 @@ fn routes(service: MobileAccess, epoch: u64) -> Router {
         .route("/api/v1/tasks/{id}/results", get(task_read))
         .route("/api/v1/devices/self", delete(unlink))
         .layer(DefaultBodyLimit::max(2048))
-        .layer(middleware::from_fn_with_state(ctx.clone(), limit))
-        .with_state(ctx)
+        .layer(middleware::from_fn_with_state(limits, limit))
+}
+
+#[derive(Default)]
+struct Flow {
+    received: u64,
+    sent: u64,
+    pending: std::collections::HashSet<String>,
+    buffered: usize,
+}
+
+struct InFlight<'a> {
+    ctx: &'a Context,
+    rid: String,
+    op: Op,
+    grant: Option<(String, Vec<String>)>,
+    buffered: usize,
+}
+
+fn response_limit(op: Op) -> usize {
+    match op {
+        Op::Meta | Op::Token | Op::Unlink => 8192,
+        _ => wire::MAX_BODY,
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        // Cancellation must release the slot, but never a new connection's slot.
+        if let Ok(mut hub) = self.ctx.lock() {
+            let flow = &mut hub.active.as_mut().unwrap().flow;
+            flow.pending.remove(&self.rid);
+            flow.buffered -= self.buffered;
+        }
+    }
+}
+
+// Keep the response accounted for until the transport sends or discards it.
+pub(super) struct Reply<'a> {
+    slot: InFlight<'a>,
+    frame: Vec<u8>,
+}
+
+impl Reply<'_> {
+    pub(super) fn bytes(&self) -> Api<&[u8]> {
+        let hub = self.slot.ctx.lock()?;
+        // Permissions or the paired identity may change after the handler
+        // finishes, while the encoded reply is still waiting for transmission.
+        if let Some((id, permissions)) = &self.slot.grant {
+            let device = hub
+                .id
+                .as_ref()
+                .and_then(|i| i.device.as_ref())
+                .filter(|d| d.id == *id && d.expires > now())
+                .ok_or(Status::UNAUTHORIZED)?;
+            if device.permissions != *permissions {
+                return Err(Status::FORBIDDEN);
+            }
+        }
+        Ok(&self.frame)
+    }
+}
+
+fn request_for(req: &wire::Request, body: &[u8]) -> Api<Request> {
+    use Op::*;
+    let p = &req.params;
+    let id = &p.id;
+    let task_read = matches!(req.op, Tasks | Detail | Results);
+    let needs_id = matches!(
+        req.op,
+        Detail | Results | Pause | Resume | Takeover | AccountChange
+    );
+    let valid_id = if needs_id { hex(id, 64) } else { id.is_empty() };
+    let valid_key = if req.op == Receipt {
+        hex(&p.key, 32)
+    } else {
+        p.key.is_empty()
+    };
+    let valid_agent = if req.op == ModelChange {
+        matches!(p.agent.as_str(), "GPT" | "Gemini" | "DeepSeek")
+    } else {
+        p.agent.is_empty()
+    };
+    let batch = if req.op == Results { id.as_str() } else { "" };
+    if !valid_id || !valid_key || !valid_agent || p.batch != batch {
+        return Err(Status::BAD_REQUEST);
+    }
+
+    let (method, mut path) = match req.op {
+        Token => (Method::POST, "sessions/token".into()),
+        Meta => (Method::GET, "meta".into()),
+        Unlink => (Method::DELETE, "devices/self".into()),
+        Tasks => (Method::GET, "tasks".into()),
+        Detail => (Method::GET, format!("tasks/{id}")),
+        Results => (Method::GET, format!("tasks/{id}/results")),
+        Catalog => (Method::GET, "catalog".into()),
+        Dispatch => (Method::POST, "tasks".into()),
+        Pause => (Method::POST, format!("tasks/{id}/pause")),
+        Resume => (Method::POST, format!("tasks/{id}/resume")),
+        Takeover => (Method::POST, format!("tasks/{id}/takeover")),
+        Receipt => (Method::GET, format!("operations/{}", p.key)),
+        Accounts => (Method::GET, "accounts".into()),
+        Models => (Method::GET, "models".into()),
+        AccountChange => (Method::PATCH, format!("accounts/codex/{id}")),
+        ModelChange => (Method::PATCH, format!("models/{}", p.agent)),
+        UsageRefresh => (Method::POST, "accounts/usage-refresh".into()),
+    };
+    let write = method != Method::GET && req.op != Token;
+    if write && req.protocol_major != Some(PROTOCOL_MAJOR) {
+        return Err(Status::UPGRADE_REQUIRED);
+    }
+    if (method == Method::GET || method == Method::DELETE) && !body.is_empty() {
+        return Err(Status::BAD_REQUEST);
+    }
+
+    let query = [
+        ("batch", &p.batch),
+        ("cursor", &p.cursor),
+        ("status", &p.status),
+        ("project", &p.project),
+        ("task", &p.task),
+    ];
+    if query.iter().any(|(_, v)| !v.is_empty()) {
+        if !task_read
+            || p.status.chars().count() > 24
+            || p.project.chars().count() > 96
+            || p.task.chars().count() > 96
+            || !(p.cursor.is_empty()
+                || hex(&p.cursor, 64)
+                || (p.cursor.len() <= 10 && p.cursor.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return Err(Status::BAD_REQUEST);
+        }
+        // Only use the form encoder. The router receives a relative URI.
+        let mut encoded = tauri::Url::parse("https://desktop.harness.invalid/").unwrap();
+        encoded
+            .query_pairs_mut()
+            .extend_pairs(query.iter().filter(|(_, v)| !v.is_empty()));
+        path.push('?');
+        path.push_str(encoded.query().unwrap());
+    }
+    let h = &req.headers;
+    if (!h.if_none_match.is_empty() && !task_read)
+        || (!h.if_match.is_empty()
+            && !matches!(
+                req.op,
+                Pause | Resume | Takeover | AccountChange | ModelChange
+            ))
+        || (!h.key.is_empty() && (!write || req.op == Unlink))
+        || (!h.authorization.is_empty() && req.op == Token)
+    {
+        return Err(Status::BAD_REQUEST);
+    }
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("/api/v1/{path}"));
+    for (name, value) in [
+        ("Authorization", &h.authorization),
+        ("If-None-Match", &h.if_none_match),
+        ("If-Match", &h.if_match),
+        ("Idempotency-Key", &h.key),
+    ] {
+        if !value.is_empty() {
+            request = request.header(name, value);
+        }
+    }
+    request
+        .body(Body::from(body.to_vec()))
+        .map_err(|_| Status::BAD_REQUEST)
+}
+
+// Internal adapter for complete decrypted messages. Nothing registers this
+// entry point with Tauri, opens a socket or accepts a caller-supplied HTTP URI.
+impl Channel {
+    pub(super) fn reconnect(&self) -> Api<Self> {
+        let mut hub = self.ctx.lock()?;
+        if hub.listener_stop.is_some() {
+            return Err(Status::CONFLICT);
+        }
+        let active = hub.active.as_mut().unwrap();
+        active.connection = active
+            .connection
+            .checked_add(1)
+            .ok_or(Status::SERVICE_UNAVAILABLE)?;
+        active.flow = Flow::default();
+        hub.pending = None;
+        hub.access.clear();
+        Ok(hub.channel(self.ctx.service.clone()))
+    }
+
+    async fn call(&self, mut req: Request) -> Api<Response> {
+        use hyper::service::Service;
+        drop(self.ctx.lock()?);
+        req.extensions_mut().insert(self.ctx.clone());
+        let result = TowerToHyperService::new(self.app.clone())
+            .call(req)
+            .await
+            .unwrap();
+        drop(self.ctx.lock()?);
+        Ok(result)
+    }
+
+    fn admit(&self, req: &wire::Request) -> Api<InFlight<'_>> {
+        let mut hub = self.ctx.lock()?;
+        if hub.listener_stop.is_some() {
+            return Err(Status::CONFLICT);
+        }
+        let grant = hub
+            .id
+            .as_ref()
+            .and_then(|i| i.device.as_ref())
+            .map(|d| (d.id.clone(), d.permissions.clone()));
+        let flow = &mut hub.active.as_mut().unwrap().flow;
+        if flow.received.checked_add(1) != Some(req.seq) || flow.pending.contains(&req.rid) {
+            return Err(Status::BAD_REQUEST);
+        }
+        // Reserve before entering the router. On backpressure no write has
+        // run and the transport can retry admission of this same sequence.
+        let buffered = 6 + wire::MAX_META + response_limit(req.op);
+        if flow.pending.len() >= wire::MAX_IN_FLIGHT || flow.buffered + buffered > wire::MAX_BUFFER
+        {
+            return Err(Status::TOO_MANY_REQUESTS);
+        }
+        flow.buffered += buffered;
+        flow.received = req.seq;
+        flow.pending.insert(req.rid.clone());
+        Ok(InFlight {
+            ctx: &self.ctx,
+            rid: req.rid.clone(),
+            op: req.op,
+            grant,
+            buffered,
+        })
+    }
+
+    pub(super) async fn dispatch(&self, bytes: &[u8]) -> Api<Reply<'_>> {
+        let (Message::Req(req), body) = Message::decode(bytes).map_err(|_| Status::BAD_REQUEST)?
+        else {
+            return Err(Status::BAD_REQUEST);
+        };
+        let slot = self.admit(&req)?;
+        let request = request_for(&req, body)?;
+        slot.finish(self.call(request).await?).await
+    }
+}
+
+impl<'a> InFlight<'a> {
+    async fn finish(mut self, response: Response) -> Api<Reply<'a>> {
+        let (parts, body) = response.into_parts();
+        let body = to_bytes(body, response_limit(self.op))
+            .await
+            .map_err(|_| Status::PAYLOAD_TOO_LARGE)?;
+        let etag = parts
+            .headers
+            .get(header::ETAG)
+            .and_then(|h| h.to_str().ok())
+            .map(str::to_owned);
+        let retry_after = parts
+            .headers
+            .get(header::RETRY_AFTER)
+            .and_then(|h| h.to_str().ok()?.parse().ok());
+        let mut hub = self.ctx.lock()?;
+        let flow = &mut hub.active.as_mut().unwrap().flow;
+        let seq = flow
+            .sent
+            .checked_add(1)
+            .ok_or(Status::SERVICE_UNAVAILABLE)?;
+        let reply = Message::Res(wire::Response {
+            v: wire::VERSION,
+            seq,
+            rid: self.rid.clone(),
+            status: parts.status.as_u16(),
+            etag,
+            retry_after,
+        })
+        .encode(&body)
+        .map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
+        // Unlink has just revoked its own grant. Empty denials carry no
+        // protected data and must retain their original 401/403 status.
+        if body.is_empty()
+            && matches!(
+                parts.status,
+                Status::NO_CONTENT | Status::UNAUTHORIZED | Status::FORBIDDEN
+            )
+        {
+            self.grant = None;
+        }
+        flow.sent = seq;
+        flow.buffered -= self.buffered - reply.len();
+        self.buffered = reply.len();
+        Ok(Reply {
+            slot: self,
+            frame: reply,
+        })
+    }
 }
 
 pub(super) async fn serve(
     listener: std::net::TcpListener,
     tls: tokio_rustls::TlsAcceptor,
-    service: MobileAccess,
-    epoch: u64,
+    channel: Channel,
     mut stop: oneshot::Receiver<()>,
 ) {
     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
-        if let Ok(mut hub) = service.0.lock() {
-            if hub.epoch == epoch {
-                hub.stop = None;
+        if let Ok(mut hub) = channel.ctx.service.0.lock() {
+            if channel.ctx.current(&hub) {
+                hub.deactivate();
                 hub.warning = Some("监听初始化失败".into())
             }
         }
         return;
     };
-    let app = routes(service, epoch);
+    let app = channel.app.layer(Extension(channel.ctx));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {

@@ -6,7 +6,8 @@ fn fixture() -> (Hub, oneshot::Receiver<()>) {
     let mut hub = Hub::new(Ok(storage::Store::Memory(Ok(()))));
     hub.id = Some(Identity::new(Ipv4Addr::LOCALHOST, "127.0.0.1".into()).unwrap());
     let (tx, rx) = oneshot::channel();
-    hub.stop = Some(tx);
+    hub.enable().unwrap();
+    hub.listener_stop = Some(tx);
     (hub, rx)
 }
 fn issue(hub: &mut Hub) -> Pair {
@@ -50,7 +51,8 @@ fn login(hub: &mut Hub, pair: &Value) -> HeaderMap {
 
 #[test]
 fn private_ranges_and_default_off() {
-    assert!(Hub::new(Ok(storage::Store::Memory(Ok(())))).stop.is_none());
+    let hub = Hub::new(Ok(storage::Store::Memory(Ok(()))));
+    assert!(hub.active.is_none() && hub.listener_stop.is_none());
     for ip in ["100.64.0.0", "100.127.255.255"] {
         assert!(tailscale(ip.parse().unwrap()))
     }
@@ -167,11 +169,7 @@ fn status_has_no_credential_and_previous_listener_loses_access() {
     assert!(!view.contains(cred["credential"].as_str().unwrap()));
     assert!(!view.contains("secret_hash") && !view.contains("fingerprint"));
     let service = MobileAccess(Arc::new(Mutex::new(hub)));
-    let ctx = Context {
-        service: service.clone(),
-        epoch: 0,
-        limits: Arc::new(Mutex::new((Instant::now(), 0, 0))),
-    };
+    let ctx = service.0.lock().unwrap().channel(service.clone()).ctx;
     assert!(ctx.lock().unwrap().authorize(&headers, "view").is_ok());
     service.0.lock().unwrap().stop().unwrap();
     assert!(ctx.lock().is_err());
@@ -410,7 +408,7 @@ mod management {
         let pair = {
             let mut hub = service.0.lock().unwrap();
             hub.id = Some(Identity::new(Ipv4Addr::LOCALHOST, "127.0.0.1".into()).unwrap());
-            hub.stop = Some(oneshot::channel().0);
+            hub.enable().unwrap();
             approve(&mut hub, true)
         };
         let device = exchange_data(&pair).device_id;
@@ -440,6 +438,602 @@ mod management {
         let hub = next.0.lock().unwrap();
         let id = hub.id.as_ref().unwrap();
         assert!(!id.enabled && id.device.is_none());
+    }
+}
+
+mod memory {
+    use super::*;
+    use crate::runner::{
+        mobile::{claim_queued, Job},
+        SharedInner,
+    };
+    use std::sync::mpsc;
+
+    struct Client {
+        channel: Channel,
+        seq: u64,
+        auth: String,
+    }
+
+    fn open() -> (
+        Client,
+        Arc<Mutex<SharedInner>>,
+        mpsc::Receiver<(Job, ServiceEpoch, String)>,
+    ) {
+        let mut hub = Hub::new(Ok(storage::Store::Memory(Ok(()))));
+        hub.id = Some(Identity::new(Ipv4Addr::LOCALHOST, "127.0.0.1".into()).unwrap());
+        let mut state = SharedInner::default();
+        state.persisted = tasks::tests::fixture();
+        state.persisted.projects[0].path = std::env::temp_dir().to_string_lossy().into();
+        state.capabilities = crate::capabilities::default_capabilities();
+        let source = Arc::new(Mutex::new(state));
+        hub.task_source = Arc::downgrade(&source);
+        hub.save = |_| Ok(());
+        let (tx, rx) = mpsc::channel();
+        hub.queue = Some(Arc::new(move |job, _, epoch, device| {
+            if let Some(job) = job {
+                tx.send((job, epoch, device)).unwrap();
+            }
+        }));
+        hub.enable().unwrap();
+        assert!(hub.listener_stop.is_none() && hub.qr().is_err());
+        assert!(hub.enable().is_err());
+        let service = MobileAccess(Arc::new(Mutex::new(hub)));
+        let channel = service.0.lock().unwrap().channel(service.clone());
+        (
+            Client {
+                channel,
+                seq: 0,
+                auth: String::new(),
+            },
+            source,
+            rx,
+        )
+    }
+
+    fn pair_request(body: String) -> Request {
+        Request::post("/api/v1/pair")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    fn pair_body(ctx: &Context) -> String {
+        let data = issue(&mut ctx.lock().unwrap());
+        json!({"token":data.token, "instance_id":data.instance_id, "nonce":data.nonce, "name":data.name}).to_string()
+    }
+
+    fn message(op: Op, seq: u64) -> wire::Request {
+        wire::Request {
+            v: wire::VERSION,
+            rid: format!("{seq:032x}"),
+            seq,
+            op,
+            params: wire::Params::default(),
+            headers: wire::Headers::default(),
+            protocol_major: Some(PROTOCOL_MAJOR),
+        }
+    }
+
+    impl Client {
+        async fn pair(&self) -> Value {
+            // Exercise the original approval flow without publishing /pair as a v2 REQ.
+            let ctx = &self.channel.ctx;
+            let body = pair_body(ctx);
+            let confirm = async {
+                loop {
+                    let mut hub = ctx.lock().unwrap();
+                    if let Some(p) = &hub.pending {
+                        let id = p.request_id.clone();
+                        hub.decide(&id, true, true, true).unwrap();
+                        return;
+                    }
+                    drop(hub);
+                    tokio::task::yield_now().await;
+                }
+            };
+            let (reply, _) = timeout(Duration::from_secs(5), async {
+                tokio::join!(self.channel.call(pair_request(body.clone())), confirm)
+            })
+            .await
+            .unwrap();
+            let response = reply.unwrap();
+            assert_eq!(response.status(), Status::OK);
+            let data: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap())
+                    .unwrap();
+            assert_eq!(
+                self.channel
+                    .call(pair_request(body))
+                    .await
+                    .unwrap()
+                    .status(),
+                Status::UNAUTHORIZED
+            );
+            json!({"device_id":data["device_id"],"credential":data["credential"]})
+        }
+
+        async fn send(
+            &mut self,
+            op: Op,
+            params: Value,
+            mut headers: Value,
+            body: &[u8],
+        ) -> (wire::Response, Value) {
+            self.seq += 1;
+            let mut req = message(op, self.seq);
+            if op != Op::Token && !self.auth.is_empty() {
+                headers["Authorization"] = json!(self.auth);
+            }
+            req.params = serde_json::from_value(params).unwrap();
+            req.headers = serde_json::from_value(headers).unwrap();
+            let frame = Message::Req(req).encode(body).unwrap();
+            let result = self.channel.dispatch(&frame).await.unwrap();
+            let (Message::Res(res), body) = Message::decode(result.bytes().unwrap()).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(res.rid, format!("{:032x}", self.seq));
+            assert_eq!(res.seq, self.seq);
+            (res, serde_json::from_slice(body).unwrap_or(Value::Null))
+        }
+
+        async fn simple(&mut self, op: Op, body: &[u8]) -> (wire::Response, Value) {
+            self.send(op, json!({}), json!({}), body).await
+        }
+
+        async fn login(&mut self, pair: &Value) {
+            let (res, token) = self.simple(Op::Token, pair.to_string().as_bytes()).await;
+            assert_eq!(res.status, 200);
+            self.auth = format!("Bearer {}", token["access_token"].as_str().unwrap());
+        }
+
+        async fn submit(&mut self, key: &str, body: &[u8]) -> (wire::Response, Value) {
+            self.send(
+                Op::Dispatch,
+                json!({}),
+                json!({"Idempotency-Key":key}),
+                body,
+            )
+            .await
+        }
+
+        async fn receipt(&mut self, key: &str) -> (wire::Response, Value) {
+            self.send(Op::Receipt, json!({"key":key}), json!({}), b"")
+                .await
+        }
+
+        fn reconnect(&mut self) -> Channel {
+            let next = self.channel.reconnect().unwrap();
+            self.seq = 0;
+            std::mem::replace(&mut self.channel, next)
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_requests_and_body_limits_fail_before_submission() {
+        let (mut client, source, jobs) = open();
+        let channel = &client.channel;
+        let mut bad = message(Op::Detail, 1);
+        for id in [
+            "..",
+            "/tasks",
+            "https://example.invalid",
+            "%2e%2e%2f",
+            "a?x=1",
+        ] {
+            bad.params.id = id.into();
+            assert_eq!(request_for(&bad, b"").unwrap_err(), 400);
+        }
+        let mut query = message(Op::Tasks, 1);
+        query.params.task = "中文&project=x?#".into();
+        let req = request_for(&query, b"").unwrap();
+        assert_eq!(req.uri().path(), "/api/v1/tasks");
+        assert_eq!(
+            req.uri().query().unwrap(),
+            "task=%E4%B8%AD%E6%96%87%26project%3Dx%3F%23"
+        );
+        query.headers.authorization = "Bearer abc\r\nX-Forwarded-For: x".into();
+        assert_eq!(request_for(&query, b"").unwrap_err(), 400);
+        let mut mismatch = message(Op::Dispatch, 1);
+        mismatch.protocol_major = Some(PROTOCOL_MAJOR + 1);
+        assert_eq!(request_for(&mismatch, b"{}").unwrap_err(), 426);
+        let skipped = Message::Req(message(Op::Meta, 2)).encode(b"").unwrap();
+        assert!(matches!(
+            channel.dispatch(&skipped).await,
+            Err(Status::BAD_REQUEST)
+        ));
+        assert!(matches!(
+            channel.dispatch(b"bad").await,
+            Err(Status::BAD_REQUEST)
+        ));
+
+        let key = json!({"Idempotency-Key":"a".repeat(32)});
+        for (op, params, headers, max) in [
+            (Op::Token, json!({}), json!({}), 2048),
+            (Op::Dispatch, json!({}), key.clone(), 65536),
+            (Op::Takeover, json!({"id":"b".repeat(64)}), key, 16384),
+        ] {
+            let (at, _) = client
+                .send(op, params.clone(), headers.clone(), &vec![b' '; max])
+                .await;
+            assert_eq!(at.status, if op == Op::Token { 400 } else { 401 });
+            let (over, _) = client.send(op, params, headers, &vec![b' '; max + 1]).await;
+            assert_eq!(over.status, 413);
+        }
+        let pair = client.pair().await;
+        client.login(&pair).await;
+        let res = client
+            .send(
+                Op::Pause,
+                json!({"id":"a".repeat(64)}),
+                json!({"Idempotency-Key":"b".repeat(32)}),
+                b"{}",
+            )
+            .await
+            .0;
+        assert_eq!(res.status, 412);
+        assert!(jobs.try_recv().is_err());
+        assert!(source.lock().unwrap().persisted.operations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn in_flight_and_send_limits_reject_overflow_and_stale_replies() {
+        let (client, _, _) = open();
+        let channel = client.channel;
+        let first = Message::Req(message(Op::Meta, 1)).encode(b"").unwrap();
+        let reply = channel.dispatch(&first).await.unwrap();
+        assert!(matches!(
+            channel.dispatch(&first).await,
+            Err(Status::BAD_REQUEST)
+        ));
+        let mut duplicate = message(Op::Meta, 2);
+        duplicate.rid = format!("{:032x}", 1);
+        assert!(matches!(
+            channel.admit(&duplicate),
+            Err(Status::BAD_REQUEST)
+        ));
+        let slots: Vec<_> = (2..=8)
+            .map(|seq| channel.admit(&message(Op::Meta, seq)).unwrap())
+            .collect();
+        assert!(matches!(
+            channel.admit(&message(Op::Meta, 9)),
+            Err(Status::TOO_MANY_REQUESTS)
+        ));
+        let next = channel.reconnect().unwrap();
+        assert_eq!(reply.bytes().unwrap_err(), 503);
+        let current = next.dispatch(&first).await.unwrap();
+        drop((reply, slots));
+        assert!(current.bytes().is_ok());
+        assert!(matches!(next.admit(&duplicate), Err(Status::BAD_REQUEST)));
+        drop(current);
+        let page = || vec![0; wire::MAX_BODY].into_response();
+        let full = next
+            .admit(&message(Op::Tasks, 2))
+            .unwrap()
+            .finish(page())
+            .await
+            .unwrap();
+        assert!(full.bytes().unwrap().len() > wire::MAX_BODY);
+        let paused = next.admit(&message(Op::Tasks, 3));
+        assert!(matches!(paused, Err(Status::TOO_MANY_REQUESTS)));
+        drop(full);
+        let resumed = next
+            .admit(&message(Op::Tasks, 3))
+            .unwrap()
+            .finish(page())
+            .await
+            .unwrap();
+        assert!(resumed.bytes().is_ok());
+        drop(resumed);
+        for (seq, op, n) in [(4, Op::Meta, 8193), (5, Op::Tasks, wire::MAX_BODY + 1)] {
+            let slot = next.admit(&message(op, seq)).unwrap();
+            assert!(matches!(
+                slot.finish(vec![0; n].into_response()).await,
+                Err(Status::PAYLOAD_TOO_LARGE)
+            ));
+        }
+        let last = next
+            .admit(&message(Op::Tasks, 6))
+            .unwrap()
+            .finish(page())
+            .await
+            .unwrap();
+        assert!(last.bytes().is_ok());
+    }
+
+    #[tokio::test]
+    async fn pending_approval_cannot_cross_connections() {
+        let (client, _, _) = open();
+        let channel = client.channel;
+        let request = pair_request(pair_body(&channel.ctx));
+        let reconnect = async {
+            loop {
+                let pending = channel
+                    .ctx
+                    .lock()
+                    .unwrap()
+                    .pending
+                    .as_ref()
+                    .map(|p| p.request_id.clone());
+                if let Some(id) = pending {
+                    let next = channel.reconnect().unwrap();
+                    let mut hub = next.ctx.lock().unwrap();
+                    assert!(hub.decide(&id, true, true, true).is_err());
+                    assert!(hub.id.as_ref().unwrap().device.is_none());
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let (old, _) = timeout(Duration::from_secs(5), async {
+            tokio::join!(channel.call(request), reconnect)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(old, Err(Status::SERVICE_UNAVAILABLE)));
+    }
+
+    #[tokio::test]
+    async fn unsent_replies_recheck_the_device_and_its_permissions() {
+        for event in ["downgrade", "revoke", "replace", "expire"] {
+            let (mut client, _source, _) = open();
+            let pool = crate::codex_accounts::tests::Fixture::new();
+            client.channel.ctx.lock().unwrap().accounts = pool.0.clone();
+            let pair = client.pair().await;
+            client.login(&pair).await;
+            let mut req = message(Op::Accounts, 2);
+            req.headers.authorization = client.auth;
+            let frame = Message::Req(req).encode(b"").unwrap();
+            let reply = client.channel.dispatch(&frame).await.unwrap();
+            let (Message::Res(res), _) = Message::decode(reply.bytes().unwrap()).unwrap() else {
+                panic!()
+            };
+            assert_eq!(res.status, 200);
+            let device = pair["device_id"].as_str().unwrap();
+            {
+                let mut hub = client.channel.ctx.lock().unwrap();
+                match event {
+                    "downgrade" => hub.change(device, Some("accounts")).unwrap(),
+                    "revoke" => hub.change(device, None).unwrap(),
+                    "replace" => {
+                        approve(&mut hub, true);
+                    }
+                    "expire" => hub.id.as_mut().unwrap().device.as_mut().unwrap().expires = now(),
+                    _ => unreachable!(),
+                }
+            }
+            let denied = if event == "downgrade" { 403 } else { 401 };
+            assert_eq!(reply.bytes().unwrap_err(), denied, "{event}");
+        }
+    }
+
+    fn payload() -> Vec<u8> {
+        serde_json::to_vec(&json!({"project":"p","allowed":["Gpt"],"title":"请求","requirements":"检查","files":[],
+            "steps":[{"agent":"Gpt","model":crate::models::DEFAULT_GPT_MODEL,"effort":"high","instruction":"检查"}]})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn auth_read_reconnect_exact_replay_and_claim_once() {
+        let (mut client, source, jobs) = open();
+        assert_eq!(client.simple(Op::Meta, b"").await.0.status, 401);
+        let pair = client.pair().await;
+        let mut invalid = pair.clone();
+        invalid["credential"] = json!("wrong");
+        assert_eq!(
+            client
+                .simple(Op::Token, invalid.to_string().as_bytes())
+                .await
+                .0
+                .status,
+            401
+        );
+        client.login(&pair).await;
+        let (info, meta) = client.simple(Op::Meta, b"").await;
+        assert_eq!(info.status, 200);
+        assert_eq!(meta["protocol_major"], 1);
+        let filter = json!({"status":"completed"});
+        let (list, data) = client.send(Op::Tasks, filter.clone(), json!({}), b"").await;
+        assert_eq!(list.status, 200);
+        assert!(data["items"][0]["id"].is_string());
+        let conditional = json!({"If-None-Match":list.etag.unwrap()});
+        assert_eq!(
+            client
+                .send(Op::Tasks, filter, conditional, b"")
+                .await
+                .0
+                .status,
+            304
+        );
+
+        let key = "a".repeat(32);
+        let mut bytes = payload();
+        let (result, accepted) = client.submit(&key, &bytes).await;
+        assert_eq!(result.status, 202);
+        let (job, epoch, device) = jobs.try_recv().unwrap();
+        let old = client.reconnect();
+        assert!(matches!(old.reconnect(), Err(Status::SERVICE_UNAVAILABLE)));
+        let stale = Message::Req(message(Op::Token, 1))
+            .encode(pair.to_string().as_bytes())
+            .unwrap();
+        assert!(matches!(
+            old.dispatch(&stale).await,
+            Err(Status::SERVICE_UNAVAILABLE)
+        ));
+        assert_eq!(client.simple(Op::Meta, b"").await.0.status, 401);
+        client.login(&pair).await;
+        assert_eq!(client.receipt(&key).await.1, accepted);
+        assert_eq!(client.submit(&key, &bytes).await.1, accepted);
+        bytes.push(b' ');
+        assert_eq!(client.submit(&key, &bytes).await.0.status, 409);
+        assert!(jobs.try_recv().is_err());
+        let claim = || claim_queued(&old.ctx.service, epoch, &device, &source, &job, |_| Ok(()));
+        assert!(claim().is_some());
+        assert!(claim().is_none());
+        assert_eq!(client.receipt(&key).await.1["state"], "done");
+        assert_eq!(client.simple(Op::Unlink, b"").await.0.status, 204);
+        assert_eq!(client.simple(Op::Meta, b"").await.0.status, 401);
+        assert_eq!(
+            client
+                .simple(Op::Token, pair.to_string().as_bytes())
+                .await
+                .0
+                .status,
+            401
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_claim_rechecks_device_permission_expiry_and_service_epoch() {
+        for event in ["downgrade", "revoke", "expire", "replace", "restart"] {
+            let (mut client, source, jobs) = open();
+            let pair = client.pair().await;
+            client.login(&pair).await;
+            let key = "f".repeat(32);
+            assert_eq!(client.submit(&key, &payload()).await.0.status, 202);
+            let (job, epoch, device) = jobs.try_recv().unwrap();
+            let service = client.channel.ctx.service.clone();
+            {
+                let mut hub = service.0.lock().unwrap();
+                match event {
+                    "downgrade" => hub.change(&device, Some("tasks")).unwrap(),
+                    "revoke" => hub.change(&device, None).unwrap(),
+                    "expire" => hub.id.as_mut().unwrap().device.as_mut().unwrap().expires = now(),
+                    "replace" => {
+                        approve(&mut hub, true);
+                    }
+                    "restart" => {
+                        hub.stop().unwrap();
+                        assert!(hub.active.is_none());
+                        hub.id.as_mut().unwrap().enabled = true;
+                        hub.enable().unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if event == "restart" {
+                let frame = Message::Req(message(Op::Token, 1))
+                    .encode(pair.to_string().as_bytes())
+                    .unwrap();
+                assert!(matches!(
+                    client.channel.dispatch(&frame).await,
+                    Err(Status::SERVICE_UNAVAILABLE)
+                ));
+                client.channel = service.0.lock().unwrap().channel(service.clone());
+                client.seq = 0;
+                client.login(&pair).await;
+                assert_eq!(client.simple(Op::Meta, b"").await.0.status, 200);
+            } else {
+                let expected = if event == "downgrade" { 403 } else { 401 };
+                assert_eq!(client.submit(&key, &payload()).await.0.status, expected);
+            }
+            assert!(
+                claim_queued(&service, epoch, &device, &source, &job, |_| Ok(())).is_none(),
+                "{event}"
+            );
+            let state = source.lock().unwrap();
+            assert_eq!(
+                state.persisted.operations[&format!("{device}:{key}")].state,
+                "rejected",
+                "{event}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_window_survives_reconnect_and_counts_pairing() {
+        let (mut client, _, _) = open();
+        for _ in 0..6 {
+            assert_eq!(
+                client
+                    .channel
+                    .call(pair_request("{}".into()))
+                    .await
+                    .unwrap()
+                    .status(),
+                400
+            );
+        }
+        client.reconnect();
+        let limited = client
+            .channel
+            .call(pair_request("{}".into()))
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), 429);
+        assert_eq!(limited.headers()[header::RETRY_AFTER], "60");
+        for _ in 7..90 {
+            assert_eq!(client.simple(Op::Meta, b"").await.0.status, 401);
+        }
+        client.reconnect();
+        let res = client.simple(Op::Meta, b"").await.0;
+        assert_eq!(res.status, 429);
+        assert_eq!(res.retry_after, Some(60));
+    }
+
+    #[tokio::test]
+    async fn usage_refresh_and_settings_receipts_use_service_permissions() {
+        let (mut client, source, _) = open();
+        let pool = crate::codex_accounts::tests::Fixture::new();
+        client.channel.ctx.lock().unwrap().accounts = pool.0.clone();
+        let pair = client.pair().await;
+        client.login(&pair).await;
+        let key = "d".repeat(32);
+        let headers = json!({"Idempotency-Key":key});
+        let body = br#"{"provider":"codex"}"#;
+        let (res, _) = client
+            .send(Op::UsageRefresh, json!({}), headers.clone(), body)
+            .await;
+        assert_eq!(res.status, 202);
+        client.reconnect();
+        client.login(&pair).await;
+        timeout(Duration::from_secs(5), async {
+            while source
+                .lock()
+                .unwrap()
+                .persisted
+                .operations
+                .values()
+                .any(|r| r.state == "accepted")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_, receipt) = client.receipt(&key).await;
+        assert_eq!(receipt["state"], "done");
+        assert_eq!(
+            client
+                .send(Op::UsageRefresh, json!({}), headers.clone(), body)
+                .await
+                .1,
+            receipt
+        );
+        assert_eq!(
+            client
+                .send(
+                    Op::UsageRefresh,
+                    json!({}),
+                    headers,
+                    br#"{ "provider":"codex"}"#
+                )
+                .await
+                .0
+                .status,
+            409
+        );
+        let next = json!({"Idempotency-Key":"e".repeat(32)});
+        let res = client.send(Op::UsageRefresh, json!({}), next, body).await.0;
+        assert_eq!((res.status, res.retry_after), (429, Some(15)));
+        client
+            .channel
+            .ctx
+            .lock()
+            .unwrap()
+            .change(pair["device_id"].as_str().unwrap(), Some("accounts"))
+            .unwrap();
+        assert_eq!(client.receipt(&key).await.0.status, 403);
+        assert_eq!(client.simple(Op::Accounts, b"").await.0.status, 403);
     }
 }
 
@@ -512,7 +1106,9 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
     let service = MobileAccess(Arc::new(Mutex::new(h)));
-    let task = tokio::spawn(serve(listener, tls, service.clone(), 0, rx));
+    let channel = service.0.lock().unwrap().channel(service.clone());
+    let epoch = channel.ctx.epoch;
+    let task = tokio::spawn(serve(listener, tls, channel, rx));
     let host = "127.0.0.1";
     let other = Identity::new(Ipv4Addr::LOCALHOST, host.into()).unwrap();
     assert!(https(addr, &other.cert, host, "GET", "meta", "", "")
@@ -780,7 +1376,7 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
             .0,
         412
     );
-    assert!(service.with_control(0, &device, |v| v));
+    assert!(service.with_control(epoch, &device, |v| v));
     for (method, path) in [
         ("GET", "accounts"),
         ("GET", "models"),
@@ -995,7 +1591,7 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
         .unwrap()
         .change(&device, Some("tasks"))
         .unwrap();
-    assert!(!service.with_control(0, &device, |v| v));
+    assert!(!service.with_control(epoch, &device, |v| v));
     assert_eq!(submit().await.unwrap().0, 403);
     for path in ["tasks", "tasks/abc", "tasks/abc/results?batch=abc"] {
         assert_eq!(

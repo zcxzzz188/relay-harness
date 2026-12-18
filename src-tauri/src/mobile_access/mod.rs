@@ -106,8 +106,13 @@ struct Access {
     expires: i64,
 }
 
-type QueueCommand =
-    Arc<dyn Fn(Option<crate::runner::mobile::Job>, MobileAccess, u64, String) + Send + Sync>;
+// An accepted job belongs to the enabled service, never to a transport connection.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ServiceEpoch(u64);
+
+type QueueCommand = Arc<
+    dyn Fn(Option<crate::runner::mobile::Job>, MobileAccess, ServiceEpoch, String) + Send + Sync,
+>;
 struct Hub {
     accounts: crate::codex_accounts::AccountStore,
     queue: Option<QueueCommand>,
@@ -116,8 +121,9 @@ struct Hub {
     id: Option<Identity>,
     storage: Result<storage::Store, String>,
     warning: Option<String>,
-    stop: Option<oneshot::Sender<()>>,
-    epoch: u64,
+    listener_stop: Option<oneshot::Sender<()>>,
+    epoch: ServiceEpoch,
+    active: Option<server::Active>,
     ticket: Option<Ticket>,
     pending: Option<Pending>,
     access: Vec<Access>,
@@ -149,7 +155,7 @@ impl MobileAccess {
                 let Ok(mut hub) = restore.0.lock() else {
                     return;
                 };
-                if hub.epoch == 0 {
+                if hub.epoch == ServiceEpoch::default() {
                     if let Err(error) = hub.start(id.ip, &id.host, restore.clone()) {
                         hub.warning = Some(error)
                     }
@@ -175,8 +181,9 @@ impl Hub {
             id,
             storage,
             warning: None,
-            stop: None,
-            epoch: 0,
+            listener_stop: None,
+            epoch: ServiceEpoch::default(),
+            active: None,
             ticket: None,
             pending: None,
             access: vec![],
@@ -189,7 +196,7 @@ impl Hub {
     }
     fn start(&mut self, ip: Ipv4Addr, host: &str, service: MobileAccess) -> Result<(), String> {
         self.storage.as_ref().map_err(Clone::clone)?;
-        if self.stop.is_some() {
+        if self.active.is_some() {
             return Err("请先关闭手机访问".into());
         }
         let host = endpoint(ip, host)?;
@@ -211,20 +218,34 @@ impl Hub {
             std::net::TcpListener::bind((ip, PORT)).map_err(|_| "所选地址或端口无法监听")?;
         listener.set_nonblocking(true).map_err(|_| "无法启动监听")?;
         self.store(id)?;
-        self.warning = None;
+        self.enable()?;
+        let channel = self.channel(service);
         storage::audit("enable", None, 200);
         let (tx, rx) = oneshot::channel();
-        self.stop = Some(tx);
-        self.epoch += 1;
-        tauri::async_runtime::spawn(server::serve(listener, tls, service, self.epoch, rx));
+        self.listener_stop = Some(tx);
+        tauri::async_runtime::spawn(server::serve(listener, tls, channel, rx));
         Ok(())
     }
-    fn stop(&mut self) -> Result<(), String> {
-        self.stop.take();
-        self.epoch += 1;
+    fn enable(&mut self) -> Result<(), String> {
+        self.storage.as_ref().map_err(Clone::clone)?;
+        if self.active.is_some() || !self.id.as_ref().is_some_and(|id| id.enabled) {
+            return Err("手机访问状态无效".into());
+        }
+        self.epoch.0 += 1;
+        self.active = Some(server::Active::new());
+        self.warning = None;
+        Ok(())
+    }
+    fn deactivate(&mut self) {
+        self.listener_stop.take();
+        self.active = None;
+        self.epoch.0 += 1;
         self.ticket = None;
         self.pending = None;
         self.access.clear();
+    }
+    fn stop(&mut self) -> Result<(), String> {
+        self.deactivate();
         if let Some(mut id) = self.id.clone() {
             id.enabled = false;
             if let Err(e) = self.store(id) {
@@ -259,7 +280,7 @@ impl Hub {
         let id = self
             .id
             .as_ref()
-            .filter(|_| self.stop.is_some())
+            .filter(|_| self.listener_stop.is_some())
             .ok_or("请先开启手机访问")?;
         if id.cert_expires <= now() {
             return Err("证书已过期，请关闭访问并重新配对".into());
@@ -367,7 +388,7 @@ impl Hub {
     fn view(&mut self) -> Value {
         self.expire();
         json!({"can_manage":self.storage.is_ok(),"addresses":addresses(),"port":PORT,
-            "running":self.stop.is_some(),"error":self.storage.as_ref().err().or(self.warning.as_ref()),
+            "running":self.active.is_some(),"error":self.storage.as_ref().err().or(self.warning.as_ref()),
             "ip":self.id.as_ref().map(|id|id.ip),"host":self.id.as_ref().map(|id|&id.host),
             "ticket":self.ticket.as_ref().map(|t|t.expires),
             "pending":self.pending.as_ref().map(|p|json!({"id":p.request_id,"name":p.name,"code":p.code})),
