@@ -34,6 +34,7 @@ internal class RelayLink(url: String, private val trustedHost: String) {
     data class Result(val stage: Stage, val elapsedMs: Long, val rttMs: Long? = null, val status: Int? = null)
 
     fun probe(routeTicket: String): Result {
+        val started = System.nanoTime()
         val uri = URI("https://$trustedHost/relay/v2")
         // Resolve once through the phone's own selector. A failed proxy must never
         // make OkHttp retry directly. Android's default socket factory retains VPN routing.
@@ -41,7 +42,7 @@ internal class RelayLink(url: String, private val trustedHost: String) {
             val selector = ProxySelector.getDefault()
             if (selector == null) Proxy.NO_PROXY else selector.select(uri).first()
         } catch (_: Exception) {
-            return Result(Stage.PROXY, 0)
+            return Result(Stage.PROXY, elapsed(started))
         }
         val client = OkHttpClient.Builder().proxy(proxy)
             .dns(object : Dns {
@@ -56,10 +57,12 @@ internal class RelayLink(url: String, private val trustedHost: String) {
         require(routeTicket.length <= 1017 && routeTicket.matches(
             Regex("""eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]{86}""")))
         val request = Request.Builder().url(uri.toString()).header("Authorization", "Bearer $routeTicket").build()
-        return Probe(proxy != Proxy.NO_PROXY).run(client, request)
+        return Probe(proxy != Proxy.NO_PROXY, started).run(client, request)
     }
 
     companion object {
+        private fun elapsed(since: Long) = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since)
+
         internal fun publicIp(address: InetAddress): Boolean {
             val bytes = address.address.map { it.toInt() and 255 }
             val (a, b, c, d) = bytes
@@ -77,14 +80,12 @@ internal class RelayLink(url: String, private val trustedHost: String) {
         }
     }
 
-    internal class Probe(private val proxied: Boolean) : WebSocketListener() {
-        private val started = System.nanoTime()
+    internal class Probe(private val proxied: Boolean, private val started: Long = System.nanoTime()) : WebSocketListener() {
         private val done = CountDownLatch(1)
         private val outcome = AtomicReference<Result>()
         private var sentAt = 0L
         private var expected: ByteString? = null
 
-        private fun elapsed(since: Long) = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since)
         private fun finish(stage: Stage, status: Int? = null) {
             val result = Result(stage, elapsed(started), if (stage == Stage.ECHO) elapsed(sentAt) else null, status)
             if (outcome.compareAndSet(null, result)) done.countDown()

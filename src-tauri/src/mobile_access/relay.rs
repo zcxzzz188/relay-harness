@@ -156,6 +156,129 @@ pub(super) enum Proxy {
     Connect(String, u16),
 }
 
+#[cfg(windows)]
+fn windows_proxy(uri: &hyper::Uri) -> Result<Option<(String, u16)>> {
+    // Keep HTTPS_PROXY > enabled ProxyServer > ALL_PROXY. Never let a bad
+    // entry fall through to a different proxy or to the destination.
+    fn env(name: &str) -> Result<Option<String>> {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.into_string().map_err(|_| Failure::Proxy))
+            .transpose()
+    }
+    let settings = windows_registry::CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .and_then(|key| key.get_u32("ProxyEnable").map(|enabled| (key, enabled)));
+    let manual = match settings {
+        Ok((key, enabled)) if enabled != 0 => Some(key),
+        Ok(_) => None,
+        // A missing key/value is normal on a machine without manual settings.
+        Err(e) if e.code().0 as u32 == 0x80070002 => None,
+        Err(_) => return Err(Failure::Proxy),
+    };
+    let server = if let Some(value) = env("HTTPS_PROXY")? {
+        value
+    } else if let Some(key) = &manual {
+        key.get_string("ProxyServer").map_err(|_| Failure::Proxy)?
+    } else if let Some(value) = env("ALL_PROXY")? {
+        value
+    } else {
+        return Ok(None);
+    };
+    let bypass = env("NO_PROXY")?;
+    if bypass.is_none() {
+        if let Some(rules) = manual.and_then(|key| key.get_string("ProxyOverride").ok()) {
+            if windows_bypass(uri.host().ok_or(Failure::Config)?, &rules) {
+                return Ok(None);
+            }
+        }
+    }
+    select_https_proxy(uri, &server, bypass.as_deref().unwrap_or_default())
+}
+
+// The relay host is always a validated, lowercase, multi-label DNS name.
+// Don't broaden a Windows wildcard to include the parent domain.
+#[cfg(any(windows, test))]
+fn windows_bypass(host: &str, rules: &str) -> bool {
+    rules.split(';').any(|rule| {
+        let rule = rule.trim().to_ascii_lowercase();
+        let rule = rule.strip_suffix(":443").unwrap_or(&rule);
+        rule == "*"
+            || rule == host
+            || rule.strip_prefix("*.").is_some_and(|domain| {
+                host.strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+    })
+}
+
+#[cfg(any(windows, test))]
+fn select_https_proxy(
+    uri: &hyper::Uri,
+    server: &str,
+    bypass: &str,
+) -> Result<Option<(String, u16)>> {
+    // Match exclusions independently, so an invalid proxy cannot look like a bypass.
+    if Matcher::builder()
+        .https("http://proxy.invalid")
+        .no(bypass)
+        .build()
+        .intercept(uri)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let mut address = server.trim().trim_end_matches(';').trim_end();
+    if address.contains(['=', ';']) {
+        let mut https = address
+            .split(';')
+            .filter_map(|entry| entry.split_once('='))
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case("https"));
+        address = https.next().ok_or(Failure::Proxy)?.1.trim();
+        if https.next().is_some() {
+            return Err(Failure::Proxy);
+        }
+    }
+    // HTTPS identifies the destination. The tunnel itself uses plain HTTP CONNECT.
+    if let Some((scheme, rest)) = address.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") {
+            return Err(Failure::Proxy);
+        }
+        address = rest.strip_suffix('/').unwrap_or(rest);
+    }
+    let authority: axum::http::uri::Authority = address.parse().map_err(|_| Failure::Proxy)?;
+    let host = authority.host();
+    if host.is_empty() || address.contains(['@', '=']) {
+        return Err(Failure::Proxy);
+    }
+    let port = if address == host {
+        80
+    } else {
+        if !address[host.len()..].starts_with(':') {
+            return Err(Failure::Proxy);
+        }
+        authority
+            .port_u16()
+            .filter(|p| *p != 0)
+            .ok_or(Failure::Proxy)?
+    };
+    let host = if host.starts_with('[') {
+        host[1..host.len() - 1]
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| Failure::Proxy)?
+            .to_string()
+    } else {
+        if !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        {
+            return Err(Failure::Proxy);
+        }
+        host.to_owned()
+    };
+    Ok(Some((host, port)))
+}
+
 fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -244,17 +367,22 @@ impl Endpoint {
                 let uri = format!("https://{}{PATH}", self.host)
                     .parse()
                     .map_err(|_| Failure::Config)?;
-                let Some(target) = Matcher::from_system().intercept(&uri) else {
-                    return Ok(None);
-                };
-                let u = target.uri();
-                if u.scheme_str() != Some("http") || target.basic_auth().is_some() {
-                    return Err(Failure::Proxy);
+                #[cfg(windows)]
+                return windows_proxy(&uri);
+                #[cfg(not(windows))]
+                {
+                    let Some(target) = Matcher::from_system().intercept(&uri) else {
+                        return Ok(None);
+                    };
+                    let u = target.uri();
+                    if u.scheme_str() != Some("http") || target.basic_auth().is_some() {
+                        return Err(Failure::Proxy);
+                    }
+                    Ok(Some((
+                        u.host().ok_or(Failure::Proxy)?.to_owned(),
+                        u.port_u16().unwrap_or(80),
+                    )))
                 }
-                Ok(Some((
-                    u.host().ok_or(Failure::Proxy)?.to_owned(),
-                    u.port_u16().unwrap_or(80),
-                )))
             }
         }
     }
@@ -383,15 +511,29 @@ pub(super) struct ProbeDesktop {
     pub(super) connected_in: Duration,
 }
 
+#[derive(Debug)]
+pub(super) struct ConnectFailure {
+    pub(super) stage: Failure,
+    pub(super) elapsed: Duration,
+}
+
 impl ProbeDesktop {
-    pub(super) async fn connect(endpoint: &Endpoint, ticket: &Ticket) -> Result<Self> {
-        if ticket.role != Role::Desktop {
-            return Err(Failure::Config);
-        }
+    pub(super) async fn connect(
+        endpoint: &Endpoint,
+        ticket: &Ticket,
+    ) -> std::result::Result<Self, ConnectFailure> {
         let start = Instant::now();
+        let failed = |stage| ConnectFailure {
+            stage,
+            elapsed: start.elapsed(),
+        };
+        if ticket.role != Role::Desktop {
+            return Err(failed(Failure::Config));
+        }
         let socket = timeout(DEADLINE, endpoint.upgrade(&ticket.token))
             .await
-            .map_err(|_| Failure::Timeout)??;
+            .unwrap_or(Err(Failure::Timeout))
+            .map_err(failed)?;
         Ok(Self {
             socket,
             generation: ticket.generation,

@@ -67,6 +67,163 @@ async fn listener() -> TcpListener {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
 }
 
+#[test]
+fn windows_https_proxy_selection() {
+    let uri = format!("https://{HOST}{PATH}").parse().unwrap();
+    assert!(windows_bypass(HOST, "<local>; RELAY.probe.invalid:443"));
+    assert!(windows_bypass(HOST, "other.invalid;*.probe.invalid"));
+    assert!(!windows_bypass(
+        HOST,
+        "<local>;*.relay.probe.invalid;probe.invalid"
+    ));
+    for value in [
+        "127.0.0.1:8123",
+        "http=127.0.0.1:8122;https=127.0.0.1:8123",
+        "https=127.0.0.1:8123",
+        " HTTPS = http://127.0.0.1:8123/ ; http=127.0.0.1:8122;",
+    ] {
+        assert_eq!(
+            select_https_proxy(&uri, value, "other.invalid"),
+            Ok(Some(("127.0.0.1".into(), 8123)))
+        );
+        assert_eq!(
+            select_https_proxy(&uri, value, "other.invalid,probe.invalid"),
+            Ok(None)
+        );
+    }
+    for value in [
+        "",
+        "https=",
+        "http=host:80;https=:8123",
+        "https=host:bad",
+        "https=host:65536",
+        "https=host:0",
+        "https=[::1]other:8123",
+        "https=*:8123",
+        "http=host:80",
+        "https=host:123;https=other:456",
+        "https=socks5://host:123",
+        "https=http://user:pass@host:123",
+    ] {
+        assert_eq!(
+            select_https_proxy(&uri, value, ""),
+            Err(Failure::Proxy),
+            "{value}"
+        );
+    }
+}
+
+// Run the real System branch with per-child settings, without mutating the
+// registry or sharing proxy variables with concurrently running LAN tests.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_system_proxy_dials_only_the_selected_listener() {
+    if let Ok(dest) = std::env::var("RELAY_TEST_DEST") {
+        let dest: SocketAddr = dest.parse().unwrap();
+        assert!(dest.ip().is_loopback());
+        let ep = Endpoint {
+            host: HOST.into(),
+            proxy: Proxy::System,
+            local: Some((dest, vec![].into())),
+        };
+        match std::env::var("RELAY_TEST_CASE").unwrap().as_str() {
+            "invalid" => assert_eq!(ep.dial().await.unwrap_err(), Failure::Proxy),
+            "bypass" => assert_eq!(ep.dial().await.unwrap().peer_addr().unwrap(), dest),
+            "407" => {
+                let ticket = Signer::ephemeral()
+                    .unwrap()
+                    .issue(
+                        HOST,
+                        &random_hex::<16>().unwrap(),
+                        Role::Desktop,
+                        1,
+                        now() + 60,
+                    )
+                    .unwrap();
+                let error = ProbeDesktop::connect(&ep, &ticket).await.err().unwrap();
+                assert_eq!(error.stage, Failure::ProxyAuth);
+                assert!(error.elapsed >= Duration::from_millis(10));
+            }
+            _ => {
+                let peer = ep.dial().await.unwrap().peer_addr().unwrap();
+                assert_eq!(peer.to_string(), std::env::var("RELAY_TEST_PEER").unwrap());
+            }
+        }
+        return;
+    }
+
+    let http = listener().await;
+    let https = listener().await;
+    let direct = listener().await;
+    let wrong = http.local_addr().unwrap();
+    let expected = https.local_addr().unwrap();
+    let dest = direct.local_addr().unwrap();
+    let split = format!("http={wrong};https={expected}");
+    for (case, server) in [
+        ("single", expected.to_string()),
+        ("split", split.clone()),
+        ("https", format!("https={expected}")),
+        ("407", split.clone()),
+        ("invalid", format!("http={wrong};https=127.0.0.1:bad")),
+        ("bypass", split),
+    ] {
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = child(exe.to_str().unwrap());
+        cmd.args([
+            "--exact",
+            "mobile_access::relay::tests::windows_system_proxy_dials_only_the_selected_listener",
+            "--nocapture",
+        ])
+        .env("RELAY_TEST_CASE", case)
+        .env("RELAY_TEST_DEST", dest.to_string())
+        .env("RELAY_TEST_PEER", expected.to_string())
+        .env("HTTPS_PROXY", server)
+        .env("ALL_PROXY", wrong.to_string())
+        .env(
+            "NO_PROXY",
+            if case == "bypass" {
+                HOST
+            } else {
+                "other.invalid"
+            },
+        );
+        let reply = async {
+            if case == "invalid" {
+                return;
+            }
+            if case == "bypass" {
+                direct.accept().await.unwrap();
+                return;
+            }
+            let (mut client, _) = https.accept().await.unwrap();
+            let connect = format!("CONNECT {HOST}:443 HTTP/1.1\r\nHost: {HOST}:443\r\n\r\n");
+            let mut buf = vec![0; connect.len()];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, connect.as_bytes());
+            if case == "407" {
+                sleep(Duration::from_millis(25)).await;
+                client
+                    .write_all(b"HTTP/1.1 407 Auth Required\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            }
+        };
+        timeout(DEADLINE, async {
+            tokio::select! {
+                _ = http.accept() => panic!("{case}: used HTTP proxy"),
+                _ = direct.accept(), if case != "bypass" => panic!("{case}: went direct"),
+                _ = https.accept(), if matches!(case, "invalid" | "bypass") => panic!("{case}: used HTTPS proxy"),
+                () = async {
+                    let (status, ()) = tokio::join!(cmd.status(), reply);
+                    assert!(status.unwrap().success(), "{case}");
+                } => {}
+            }
+        }).await.unwrap();
+    }
+}
+
 async fn proxy(target: Option<SocketAddr>) -> Proxy {
     let server = listener().await;
     let port = server.local_addr().unwrap().port();

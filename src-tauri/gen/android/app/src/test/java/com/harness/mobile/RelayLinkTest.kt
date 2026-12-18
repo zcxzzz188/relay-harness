@@ -9,6 +9,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
 import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
 import java.util.Base64
@@ -17,6 +20,25 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 class RelayLinkTest {
+    @Test fun proxySelectionFailureIncludesElapsedTime() {
+        val original = ProxySelector.getDefault()
+        try {
+            ProxySelector.setDefault(object : ProxySelector() {
+                override fun select(uri: URI): List<Proxy> {
+                    Thread.sleep(25)
+                    throw IllegalStateException()
+                }
+                override fun connectFailed(uri: URI, address: SocketAddress, error: java.io.IOException) = Unit
+            })
+            val link = RelayLink("wss://demo.workers.dev/relay/v2", "demo.workers.dev")
+            val result = link.probe("")
+            assertTrue(result.stage == RelayLink.Stage.PROXY)
+            assertTrue(result.elapsedMs >= 10)
+        } finally {
+            ProxySelector.setDefault(original)
+        }
+    }
+
     @Test fun exactOrigin() {
         RelayLink("wss://demo.workers.dev:443/relay/v2", "demo.workers.dev")
         for (url in listOf("ws://demo.workers.dev/relay/v2", "wss://demo.workers.dev/relay/v2?",
