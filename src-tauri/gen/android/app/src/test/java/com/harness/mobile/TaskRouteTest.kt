@@ -5,6 +5,10 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class TaskRouteTest {
+    @org.junit.Test fun desktopOperationsUseTheSamePairedEndpoint() {
+        org.junit.Assert.assertEquals("workspace", controlRoute("workspace","","a".repeat(32),""))
+        checkRemoteBody("workspace", "q".repeat(320000))
+    }
     private val id = "a".repeat(64)
 
     @Test fun listEncodesFilterValuesAndCursor() {
@@ -32,7 +36,7 @@ class TaskRouteTest {
         assertEquals("tasks", controlRoute("dispatch", "", key, ""))
         assertEquals("operations/$key", controlRoute("receipt", "", key, ""))
         assertEquals("catalog", controlRoute("catalog", "", "", ""))
-        for (op in listOf("pause", "resume", "takeover")) {
+        for (op in listOf("pause", "resume", "takeover", "message", "correct", "interrupt", "approval")) {
             assertEquals("tasks/$id/$op", controlRoute(op, id, key, id))
             assertThrows(IllegalArgumentException::class.java) { controlRoute(op, id, key, "") }
             assertThrows(IllegalArgumentException::class.java) { controlRoute(op, "../", key, id) }
@@ -43,7 +47,7 @@ class TaskRouteTest {
 
     @Test fun accountSettingsAreLimitedToApprovedPaths() {
         val key = "a".repeat(32)
-        for (page in listOf("accounts", "models")) assertEquals(page, controlRoute(page,"","",""))
+        for (page in listOf("accounts", "models", "overview")) assertEquals(page, controlRoute(page,"","",""))
         assertEquals("accounts/usage-refresh",controlRoute("usage-refresh","",key,""))
         assertEquals("accounts/codex/$id",controlRoute("account-change",id,key,id))
         for (name in listOf("Gemini","GPT","DeepSeek")) {

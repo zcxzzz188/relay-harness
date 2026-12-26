@@ -169,7 +169,7 @@ internal class DesktopLink(record: JSONObject, protocol: Int) {
                 413 -> throw LinkError("oversize")
                 200, 202, 409, 412 -> {
                     val source = response.body?.source() ?: throw IOException()
-                    val tasks = path.startsWith("tasks") || path == "catalog" || path.startsWith("operations/") ||
+                    val tasks = path == "workspace" || path.startsWith("tasks") || path == "catalog" || path == "overview" || path.startsWith("operations/") ||
                         path.startsWith("accounts") || path.startsWith("models")
                     if (source.request(if (tasks) 524289L else 8193L)) throw IOException()
                     val value = JSONObject(source.readUtf8())
@@ -197,8 +197,14 @@ internal class DesktopLink(record: JSONObject, protocol: Int) {
         if (op.isNotEmpty()) {
             val key = query.getString("key")
             val revision = query.getString("revision")
+            if (op == "file") {
+                val id = query.getString("id")
+                val cursor = query.getString("cursor").toLong()
+                require(id.matches(Regex("[0-9a-f]{64}")) && key.matches(Regex("[0-9a-f]{64}")) && cursor >= 0)
+                return request("tasks/$id/files/$key?cursor=$cursor", bearer = token)
+            }
             val route = controlRoute(op, query.getString("id"), key, revision)
-            if (op in listOf("catalog", "receipt", "accounts", "models")) return request(route, bearer = token)
+            if (op in listOf("catalog", "receipt", "accounts", "models", "overview")) return request(route, bearer = token)
             return request(route, JSONObject(query.getString("payload")), token, key = key, revision = revision)
         }
         val path = taskRoute(query.getString("id"), query.getString("batch"), query.getString("cursor"),

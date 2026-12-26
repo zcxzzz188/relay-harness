@@ -34,6 +34,9 @@ use crate::parser::{format_done_body, format_done_subject};
 use crate::router;
 use crate::quota;
 mod quota_recovery;
+mod mail_recovery;
+mod staging;
+mod correspondence;
 pub(crate) mod mobile;
 #[cfg(test)]
 pub(crate) use quota_recovery::claim_recovery;
@@ -49,7 +52,7 @@ pub const SESSION_BUSY_PREEMPT_HINT: &str = "发送将打断当前步骤并立�
 mod overhaul_tests {
     use super::*;
 
-    fn paused_record() -> TaskRecord {
+    pub(super) fn paused_record() -> TaskRecord {
         let task = crate::parser::parse_dispatch_body("任务编号：T103\n任务：检查\n执行方式：并发\n步骤：\n步骤 1：agent GPT；做什么：检查；模型：gpt-6.3-astra；推理强度：高\n步骤 2：agent Gemini；做什么：独立检查\n", Some("T103"), None, "original-id").unwrap();
         serde_json::from_value(serde_json::json!({
             "task_id":"T103", "description":"检查", "mode":"Parallel", "status":"Paused", "current_step":"已暂停", "logs":["original-log"],
@@ -57,6 +60,84 @@ mod overhaul_tests {
             "paused_state":{"task":task,"session_id":"session","session_title":"T103", "failed_step_pos":0,"failed_agent":"Gpt","failure_reason":"进程异常",
                 "completed_outputs":[{"step_index":2,"agent":"Gemini","output":"已完成报告"}],"partial_progress_summary":["GPT报告已写入磁盘"]}
         })).unwrap()
+    }
+
+
+    use dispatch_fallback::{MailDispatchCoordinator,SemanticMode,Outcome,Draft,Slot,MailBusinessAction};
+    fn incoming(id: u32,subject:&str,body:&str)->mail::RoutedDispatchEmail {
+        let raw=format!("From: user@example.org\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}");
+        let mut out=mail::PollOutcome::default();
+        mail::PollFilter::default().accept(1,id,raw.as_bytes(),&mut out).unwrap();
+        out.emails.remove(0)
+    }
+    async fn interpreted(input:mail::RoutedDispatchEmail,previous:Option<&Draft>,output:serde_json::Value)->Draft{
+        let result=MailDispatchCoordinator::interpret(input,previous,&[],"test",SemanticMode::Online,|_,_| async move{
+            Ok(semantic_router::SemanticOutput{actual_model:None,content:output.to_string(),finish_reason:Some("stop".into())})
+        }).await;
+        match result.outcome{Outcome::Work(d)=>d,_=>panic!("expected work")}
+    }
+    #[tokio::test]
+    async fn protocol_rejection_preserves_source_for_a_step_only_correction() {
+        let first=incoming(1,"[HARNESS] T103 DISPATCH","操作：接手\n接手步骤：3\n接手Agent：GPT\n发送方式：排队");
+        let mut old=interpreted(first,None,serde_json::Value::Null).await;
+        old.pending_slot=Some(Slot::TakeoverStep);
+        old.request.task.raw_attachments.push(IncomingEmailAttachment{source_email_id:"<1>".into(),part_index:0,file_name:"note.txt".into(),mime_type:"text/plain".into(),data:vec![42]});
+        let reply=incoming(2,"Re: [HARNESS] T103 DISPATCH","1");
+        let d=interpreted(reply,Some(&old),serde_json::json!({"action":"takeover","intent_note":"补答","prior_draft":"answer","ignored_lines":[],"steps":[],"takeover_step":1})).await;
+        let r=d.request.takeover_request.unwrap();
+        assert_eq!((r.agent,r.step_index),(Some(AgentKind::Gpt),Some(1)));
+        assert_eq!(d.request.task.send_mode,crate::models::MessageSendMode::Queue);
+        assert_eq!(d.request.chain_seen_ids,["<1>","uid:1:1","<2>","uid:1:2"]);
+        assert_eq!(d.request.task.raw_attachments,old.request.task.raw_attachments);
+    }
+    #[tokio::test]
+    async fn answer_only_mail_restores_original_handoff_and_deduplication_ids(){
+        let first=incoming(1,"交接","T103、T104 中有一单让 Gemini 顶上，保留注释\n发送方式：排队\n返回文件：无");
+        let old=interpreted(first,None,serde_json::json!({"action":"takeover","intent_note":"本信委托","task":"保留注释","target":{"pending":"sender_reserved"},"agent":"Gemini","steps":[],"ignored_lines":[]})).await;
+        assert_eq!(old.pending_slot,Some(Slot::TaskId));
+        let mut d=interpreted(incoming(2,"Re: 交接","T103"),Some(&old),serde_json::json!({"action":"takeover","intent_note":"补答","prior_draft":"answer","target":{"resolved":"T103"},"steps":[],"ignored_lines":[]})).await;
+        assert_eq!(d.request.task.email_id,"<2>");
+        assert_eq!(d.request.task.task_id,"T103");
+        assert!(d.request.task.description.contains("保留注释") && d.request.task.clear_return_files);
+        assert_eq!(d.request.task.send_mode,crate::models::MessageSendMode::Queue);
+        let mut caps=capabilities::default_capabilities();
+        let (_,model)=router::resolve_effort_and_model(AgentKind::Gemini,None);
+        caps.iter_mut().find(|c|c.agent==AgentKind::Gemini).unwrap().model_efforts.insert(model.unwrap(),vec!["medium".into(),"high".into()]);
+        let mut p=paused_record().paused_state.unwrap();
+        correspondence::extend_resume(&mut p,&mut d.request,&AgentKind::all(),&caps).unwrap();
+        assert_eq!(p.task.steps[0].agent,AgentKind::Gemini);
+        assert!(p.task.steps[0].instruction.contains("保留注释"));
+        assert_eq!(p.task.email_id,"original-id");
+    }
+
+    async fn resume_request(id:&str,body:&str,takeover:bool,step:usize)->dispatch_fallback::MailExecutionRequest{
+        let action=if takeover{"takeover"}else{"followup"};
+        let d=interpreted(incoming(2,"继续",body),None,serde_json::json!({"action":action,"intent_note":"本信委托","target":{"resolved":id},
+            "task":body.lines().next(),"takeover_step":step,"steps":[],"ignored_lines":[]})).await;
+        assert_eq!(d.request.action,if takeover{MailBusinessAction::Takeover}else{MailBusinessAction::Followup});
+        d.request
+    }
+
+    #[test]
+    fn rejected_followup_preserves_previous_logs_and_pause() {
+        let mut db = PersistedState::default();
+        db.tasks.push(paused_record());
+        db.sessions.push(serde_json::from_value(serde_json::json!({
+            "id":"session", "title":"T103", "allowed_agents":["Gpt"], "created_at":"a", "updated_at":"b",
+            "messages":[]
+        })).unwrap());
+        let raw = "Subject: [HARNESS] T103 DISPATCH\r\n\r\n接手第 9 步";
+        let mail::ParsedDispatchEmail::Failed(failed) = mail::parse_explicit_protocol_email_bytes(
+            raw.as_bytes(), "uid:1:9").unwrap() else { panic!() };
+        for _ in 0..2 {
+            let (sid, logs) = record_failed_dispatch_in_state(&mut db, &mut HashSet::new(), &failed, None);
+            assert_eq!(sid, "session");
+            assert_eq!(logs[0], "original-log");
+            assert_eq!(logs.iter().filter(|l| l.contains("失败原因")).count(), 1);
+            assert_eq!(db.tasks[0].status, TaskStatus::Paused);
+            assert_eq!(db.sessions[0].messages.len(), 1);
+            assert!(db.processed_email_ids.is_empty());
+        }
     }
 
     #[test]
@@ -361,6 +442,156 @@ mod overhaul_tests {
         .is_err());
     }
 
+    #[tokio::test]
+    async fn freeform_mail_without_model_or_with_error_keeps_original_unprocessed(){
+        for body in ["T305 请 GPT 接手","T305 请 GPT 马上帮忙接手","T305 请 GPT 酌情接手第二步","T309 抓紧时间接手第二步","T309 GPT酌情接管第２步"]{
+            for mode in [SemanticMode::Online, SemanticMode::Disabled,SemanticMode::Unavailable]{
+                let mut calls=0;
+                let result=MailDispatchCoordinator::interpret(incoming(2,"工作安排",body),None,&[],"test",mode,|_,_|{
+                    calls+=1;async{Err("模型繁忙".into())}
+                }).await;
+                assert_eq!(calls,usize::from(mode==SemanticMode::Online));
+                assert!(matches!(result.outcome,Outcome::TechnicalUnavailable(_)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inferred_takeover_new_return_path_reaches_ui_logs_resumed_step_and_done_attachments() {
+        check_resume_files("请 GPT 接手第二步", true).await;
+    }
+
+    #[tokio::test]
+    async fn failed_gemini_handoff_result_keeps_original_gpt_in_resume_logs_and_done() {
+        for body in ["Gemini 接手第一步，结果失败了，请接手第二步",
+            "Gemini 接手第一步，跑了三分钟，结果失败了两次（超时），请接手第二步",
+            "请 GPT 接手第二步，之前第一步失败了",
+            "Gemini 接手第一步最终失败了，请接手第二步", "Gemini 接手第二步最终失败了，请接手第二步"] {
+            check_resume_files(body, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unnamed_takeover_after_failed_background_keeps_the_paused_agent_and_model() {
+        let mut paused = paused_record().paused_state.unwrap();
+        paused.failed_step_pos = 1;
+        let body = "GPT 接手第一步没成功，请接手第二步";
+        let mut request=resume_request("T103",body,true,2).await;
+        assert_eq!(request.takeover_request.as_ref().unwrap().agent,None);
+        correspondence::extend_resume(&mut paused,&mut request,&AgentKind::all(),&[]).unwrap();
+        let req=request.task.takeover.unwrap();
+        assert_eq!((req.agent, req.step_index), (Some(AgentKind::Gemini), 2));
+        assert_eq!(req.model, paused.task.steps[1].model);
+        assert_eq!(req.effort, paused.task.steps[1].effective_effort);
+    }
+
+    #[test]
+    fn structured_ordinary_followup_maps_effort_on_the_resumed_model_and_displays_the_same_files() {
+        let mut paused = paused_record().paused_state.unwrap();
+        let mut caps = capabilities::default_capabilities();
+        let cap = caps.iter_mut().find(|c| c.agent == AgentKind::Gpt).unwrap();
+        cap.model_efforts.insert("limited".into(), vec!["low".into(), "high".into()]);
+        let mut task = crate::parser::parse_dispatch_body(
+            "任务：继续修正\n步骤：GPT：补测试，模型：limited，推理强度：xhigh\n返回文件：D:\\harness\\gpt.md",
+            Some("T103"), None, "followup").unwrap();
+        assert!(task.takeover.is_none());
+        correspondence::route_steps(&mut task,&[AgentKind::Gpt],&caps).unwrap();
+        let before=paused.task.steps.clone();
+        let mut req=dispatch_fallback::MailExecutionRequest{action:dispatch_fallback::MailBusinessAction::Followup,task,
+            independent_steps:true,chain_seen_ids:vec!["followup".into()],takeover_request:None,fallback_audit:None};
+        correspondence::extend_resume(&mut paused,&mut req,&[AgentKind::Gpt,AgentKind::Gemini],&caps).unwrap();
+        assert_eq!(&paused.task.steps[..2],&before);
+        let step=&paused.task.steps[2];
+        assert_eq!(step.model.as_deref(),Some("limited"));
+        assert_eq!(step.explicit_effort.as_deref(),Some("xhigh"));
+        assert_eq!(step.effective_effort.as_deref(),Some("high"));
+        assert_eq!(paused.task.return_files,req.task.return_files);
+        assert_eq!(paused.task.email_id,"original-id");
+        let (logs,ui)=build_dispatch_initial_logs_and_muse_text("now","会话",None,&req.task,None);
+        for value in ["模型 limited","强度 high",r"返回文件 D:\harness\gpt.md"] {
+            assert!(ui.contains(value) && logs.iter().any(|l|l.contains(value)),"{ui}");
+        }
+        let mut r=paused_record();
+        let mut batch=Batch::new("session","trigger","original-id",&before,false);
+        batch.sync_mail(&paused.task);
+        r.batches.push(batch);
+        Batch::index(&mut r,&paused.task,"session",step,"reply",None);
+        assert_eq!(serde_json::to_value(&r.batches[0]).unwrap()["steps"][2]["reply"],"reply");
+    }
+
+    #[tokio::test]
+    async fn ordinary_same_id_followup_uses_paused_configuration_for_ui_logs_and_done_attachments() {
+        check_resume_files("请 GPT 继续修复", false).await;
+        check_resume_files("麻烦帮我修一下遗漏的问题", false).await;
+        check_resume_files("请 GPT 接着修正遗漏的条目", false).await;
+    }
+
+    async fn check_resume_files(instruction: &str, explicit: bool) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let actual_file = dir.join("Cargo.toml");
+        for path in [r"D:\harness\result.md", actual_file.to_str().unwrap()] {
+            let mut paused = paused_record().paused_state.unwrap();
+            paused.task = crate::parser::parse_dispatch_body(
+                "任务：检查\n步骤：1. Gemini：准备\n2. GPT：检查，模型：gpt-6.3-astra，推理强度：high",
+                Some("T305"), None, "original-id").unwrap();
+            paused.failed_step_pos = 1;
+            paused.completed_outputs[0].step_index = 1;
+            assert!(paused.task.return_files.is_none());
+            let body = format!("{instruction}\n返回文件：{path}");
+            let mut request=resume_request("T305",&body,explicit,2).await;
+            correspondence::extend_resume(&mut paused,&mut request,&AgentKind::all(),&[]).unwrap();
+            let task=request.task;
+            let (logs,ui)=build_dispatch_initial_logs_and_muse_text("now","会话",None,&task,request.fallback_audit.as_ref());
+            assert!(ui.contains(path) && logs.iter().any(|l|l.contains(path)));
+            let resumed=&paused.task;
+            assert_eq!(task.takeover.is_some(),explicit);
+            assert_eq!(resumed.steps[1].model.as_deref(),Some("gpt-6.3-astra"));
+            assert_eq!(resumed.steps[1].effective_effort.as_deref(),Some("high"));
+            assert!(resumed.steps[1].instruction.contains(instruction));
+            assert_eq!(resumed.email_id, "original-id");
+            assert_eq!(resumed.return_files, task.return_files);
+            let Some(ReturnFilesSpec::Explicit(paths)) = &resumed.return_files else { panic!() };
+            assert_eq!(paths, &[path]);
+            if path == actual_file.to_str().unwrap() {
+                let bundle = done_bundle::prepare_done_attachments(&resumed.task_id, paths, dir);
+                assert_eq!(bundle.attachments.len(), 1);
+                assert_eq!(bundle.attachments[0].file_name, "Cargo.toml");
+                let done = format_done_body(&resumed.task_id, "完成", "", "", &bundle.attachments_line,
+                    &bundle.omitted_files, &paused.notes.join("\n"));
+                assert!(done.contains("Cargo.toml"));
+                if explicit {assert!(done.contains("gpt-6.3-astra") && done.contains("high"));}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn takeover_inherits_omitted_files_and_honors_explicit_none_or_replacement() {
+        check_resume_inheritance("请接手第一步",true).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_followup_inherits_omitted_files_and_honors_explicit_none_or_replacement() {
+        check_resume_inheritance("请 GPT 继续排查",false).await;
+    }
+
+    async fn check_resume_inheritance(instruction: &str,explicit:bool) {
+        for (field, expected, label) in [
+            ("", Some(ReturnFilesSpec::ReviewNeeded), "审查所需"),
+            ("\n返回文件：无", None, "无"),
+            ("\n返回文件：D:\\new.md", Some(ReturnFilesSpec::Explicit(vec![r"D:\new.md".into()])), r"D:\new.md"),
+        ] {
+            let mut paused = paused_record().paused_state.unwrap();
+            paused.task.return_files = Some(ReturnFilesSpec::ReviewNeeded);
+            let mut req=resume_request("T103",&format!("{instruction}{field}"),explicit,1).await;
+            correspondence::extend_resume(&mut paused,&mut req,&AgentKind::all(),&[]).unwrap();
+            let (logs,ui)=build_dispatch_initial_logs_and_muse_text("now","会话",None,&req.task,req.fallback_audit.as_ref());
+            let fact=format!("返回文件 {label}");
+            assert!(ui.contains(&fact) && logs.iter().any(|l|l.contains(&fact)));
+            let resumed=&paused.task;
+            assert_eq!(resumed.return_files, expected);
+        }
+    }
+
     #[test]
     fn dispatch_logs_requested_and_effective_model_efforts() {
         let mut task = crate::parser::parse_dispatch_body("任务编号：T107\n任务：检查\n步骤：\n1. GPT：检查，模型：limited，推理强度：ultra", Some("T107"), None, "test").unwrap();
@@ -553,7 +784,7 @@ impl SessionExecRegistry {
     pub fn try_acquire(self: &Arc<Self>, session_id: &str) -> Option<SessionExecGuard> {
         let mut map = self.slots.lock().unwrap();
         let slot = map.entry(session_id.to_string()).or_default();
-        if !slot.busy && slot.urgent_waiter.is_none() && slot.fifo_waiters.is_empty() {
+        if !slot.busy && slot.urgent_waiter.is_none() && slot.urgent_email_waiters.is_empty() && slot.fifo_waiters.is_empty() {
             slot.busy = true;
             Some(SessionExecGuard {
                 registry: self.clone(),
@@ -568,7 +799,7 @@ impl SessionExecRegistry {
     pub fn enqueue(self: &Arc<Self>, session_id: &str) -> SessionAcquireResult {
         let mut map = self.slots.lock().unwrap();
         let slot = map.entry(session_id.to_string()).or_default();
-        if !slot.busy && slot.urgent_waiter.is_none() && slot.fifo_waiters.is_empty() {
+        if !slot.busy && slot.urgent_waiter.is_none() && slot.urgent_email_waiters.is_empty() && slot.fifo_waiters.is_empty() {
             slot.busy = true;
             SessionAcquireResult::Immediate(SessionExecGuard {
                 registry: self.clone(),
@@ -592,7 +823,7 @@ impl SessionExecRegistry {
     pub fn acquire_urgent(self: &Arc<Self>, session_id: &str) -> SessionAcquireResult {
         let mut map = self.slots.lock().unwrap();
         let slot = map.entry(session_id.to_string()).or_default();
-        if !slot.busy && slot.urgent_waiter.is_none() && slot.fifo_waiters.is_empty() {
+        if !slot.busy && slot.urgent_waiter.is_none() && slot.urgent_email_waiters.is_empty() && slot.fifo_waiters.is_empty() {
             slot.busy = true;
             SessionAcquireResult::Immediate(SessionExecGuard {
                 registry: self.clone(),
@@ -738,6 +969,12 @@ pub struct SharedInner {
     /// Kept out of persisted `processed_email_ids` so failed emails are never permanently swallowed across restarts,
     /// while preventing 30s polling spam during the same run.
     pub reported_failed_email_ids: HashSet<String>,
+    suppressed_technical_email_ids:HashSet<String>,
+    blocked_mails: Vec<correspondence::BlockedMail>,
+    in_flight_email_ids:HashSet<String>,
+    pending_mail:Vec<correspondence::Pending>,
+    pub(crate) ephemeral_mail_notices:Vec<crate::models::MailNotice>,
+    pending_suspended_recovery:HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -962,6 +1199,7 @@ impl AppController {
                 live_runs: Vec::new(),
                 pending_approvals: HashMap::new(),
                 reported_failed_email_ids: HashSet::new(),
+                suppressed_technical_email_ids:HashSet::new(),blocked_mails:vec![],in_flight_email_ids:HashSet::new(),pending_mail:vec![],ephemeral_mail_notices:vec![],pending_suspended_recovery:HashSet::new(),
             })),
             session_locks: Arc::new(SessionExecRegistry::new()),
             notify_poll: Arc::new(Notify::new()),
@@ -1084,11 +1322,16 @@ impl AppController {
 
     fn build_snapshot(&self, include_live: bool) -> AppSnapshot {
         let guard = self.inner.lock().unwrap();
-        let mut sessions: Vec<_> = guard.persisted.sessions.iter().map(|s| {
+        Self::state_snapshot(&guard, include_live, |id| self.session_locks.queued_count(id))
+    }
+
+    pub(crate) fn state_snapshot(guard: &SharedInner, include_live: bool, queued: impl Fn(&str) -> usize) -> AppSnapshot {
+        let db = guard.notice_view();
+        let mut sessions: Vec<_> = db.sessions.iter().map(|s| {
             SessionSummary::new(
                 s,
                 guard.session_running_counts.get(&s.id).copied().unwrap_or(0),
-                self.session_locks.queued_count(&s.id),
+                queued(&s.id),
                 guard.message_edits.get(&s.id).copied().unwrap_or(0),
             )
         }).collect();
@@ -1103,7 +1346,7 @@ impl AppController {
             sessions,
             projects: guard.persisted.projects.clone(),
             live_runs: if include_live { guard.live_runs.clone() } else { Vec::new() },
-            poller_status: guard.poller_status.clone(),
+            poller_status: guard.ephemeral_mail_notices.last().map(|n|format!("写盘失败，{}",n.summary)).unwrap_or_else(||guard.poller_status.clone()),
             last_poll_at: guard.last_poll_at.clone(),
             config: guard.config.clone(),
         }
@@ -1238,17 +1481,22 @@ impl AppController {
     pub fn delete_session(&self, session_id: &str) -> Result<AppSnapshot, String> {
         let existed = {
             let mut guard = self.inner.lock().unwrap();
-            let before = guard.persisted.sessions.len();
-            guard.persisted.sessions.retain(|s| s.id != session_id);
-            let removed = guard.persisted.sessions.len() < before;
+            let mut db = guard.persisted.clone();
+            let removed = db.sessions.iter().any(|s| s.id == session_id)
+                || guard.ephemeral_mail_notices.iter().any(|n| n.session_id == session_id);
             if removed {
-                guard.message_edits.remove(session_id);
-                for record in &mut guard.persisted.tasks {
+                db.sessions.retain(|s|s.id != session_id);
+                db.mail_notices.retain(|n|n.session_id!=session_id);
+                for record in &mut db.tasks {
                     if record.session_id.as_deref() == Some(session_id) {
                         quota::stop(record, quota::Stop::Cancel);
                     }
                 }
-                let _ = config::save_state(&guard.persisted);
+                config::save_state(&db)?;
+                guard.persisted = db;
+                guard.message_edits.remove(session_id);
+                guard.ephemeral_mail_notices.retain(|n| n.session_id!=session_id);
+                guard.suspended_email_tasks.remove(session_id);
             }
             removed
         };
@@ -1481,14 +1729,6 @@ impl AppController {
             .entry(session_id.to_string()).or_default().push(suspended);
     }
 
-    fn take_suspended_email_task(&self, session_id: &str) -> Option<SuspendedEmailTask> {
-        let mut guard = self.inner.lock().unwrap();
-        let tasks = guard.suspended_email_tasks.get_mut(session_id)?;
-        let next = tasks.pop();
-        if tasks.is_empty() { guard.suspended_email_tasks.remove(session_id); }
-        next
-    }
-
     /// Manually interrupt the currently running step(s) in `session_id` without clearing queued email tasks.
     pub fn interrupt_session(&self, session_id: &str) -> Result<AppSnapshot, String> {
         let entries = {
@@ -1615,6 +1855,7 @@ impl AppController {
                     effort_clean,
                     extra_instruction,
                     None,
+                    None,
                     allowed_agents,
                     Some(target.revision.clone()),
                     Some(target),
@@ -1646,9 +1887,8 @@ impl AppController {
 
     pub fn get_session_messages_snapshot(&self, session_id: &str) -> Vec<ChatMessage> {
         let guard = self.inner.lock().unwrap();
-        guard
-            .persisted
-            .sessions
+        let db = guard.notice_view();
+        db.sessions
             .iter()
             .find(|s| s.id == session_id)
             .map(|s| s.messages.clone())
@@ -1750,7 +1990,7 @@ impl AppController {
     /// and execute immediately in the same session.
     /// If consecutive local messages are sent rapidly, each preempts the previous and only the latest runs.
     #[allow(clippy::too_many_arguments)]
-    pub fn send_user_chat(
+    pub(crate) fn send_user_chat(
         &self,
         session_id: Option<String>,
         new_session_title: Option<String>,
@@ -1759,6 +1999,7 @@ impl AppController {
         raw_content: String,
         selected_mode: Option<String>,
         uploads: Vec<AttachmentUpload>,
+        mut chat_options: Option<mobile::ChatOptions>,
     ) -> Result<SendMessageResult, String> {
         let content = raw_content.trim().to_string();
         if content.is_empty() && uploads.is_empty() {
@@ -1785,6 +2026,8 @@ impl AppController {
             } else {
                 sess.allowed_agents.clone()
             }
+        } else if chat_options.is_some() {
+            mobile::chat_roster(new_session_allowed_agents)?
         } else {
             normalize_allowed_agents(new_session_allowed_agents)
         };
@@ -1798,6 +2041,7 @@ impl AppController {
         // Validate explicit picker value upfront (before lazily creating any session)
         let is_auto_mode = match mode_owned.as_deref() {
             Some(m) if m.eq_ignore_ascii_case("auto") => true,
+            Some("All") if chat_options.is_some() => false,
             Some(m) => {
                 if parse_mode_agent(m).is_none() {
                     return Err(format!("未知的派发成员: {m}"));
@@ -1806,6 +2050,10 @@ impl AppController {
             }
             None => false,
         };
+        if let (Some(options), Some(target)) = (&mut chat_options, mode_owned.as_deref()) {
+            options.validate(&self.inner.lock().unwrap(), &allowed_agents, target)?;
+        }
+        let chat_options = chat_options.unwrap_or_default();
 
         // Validate optional project_id upfront if creating a new session
         let validated_project_id = if existing_sid.is_none() {
@@ -1902,6 +2150,7 @@ impl AppController {
                             content,
                             mode_owned,
                             is_auto_mode,
+                            chat_options,
                             allowed_agents,
                             user_msg_id,
                             saved_attachments,
@@ -1931,6 +2180,7 @@ impl AppController {
                             content,
                             mode_owned,
                             is_auto_mode,
+                            chat_options,
                             allowed_agents,
                             user_msg_id,
                             saved_attachments,
@@ -1956,6 +2206,7 @@ impl AppController {
         content: String,
         mode_owned: Option<String>,
         is_auto_mode: bool,
+        chat_options: mobile::ChatOptions,
         allowed_agents: Vec<AgentKind>,
         user_msg_id: String,
         saved_attachments: Vec<Attachment>,
@@ -1967,6 +2218,7 @@ impl AppController {
             content,
             mode_owned,
             is_auto_mode,
+            chat_options,
             allowed_agents,
             user_msg_id.clone(),
             saved_attachments,
@@ -1984,48 +2236,6 @@ impl AppController {
         self.resume_suspended_email_task(&session_id).await;
     }
 
-    async fn resume_suspended_email_task(&self, session_id: &str) {
-        loop {
-            if self.session_locks.queued_count(session_id) > 0 { return; }
-            let Some(suspended) = self.take_suspended_email_task(session_id) else { return; };
-            let resume_step_num = suspended
-                .task
-                .steps
-                .get(suspended.resume_step_pos)
-                .map(|s| s.index)
-                .unwrap_or(suspended.resume_step_pos + 1);
-            let resume_notice = format!(
-                "[{}] 跟进消息已执行完毕，自动恢复任务 {}（携带最新上下文重跑步骤 {} 并继续剩余步骤）",
-                suspended.task.task_id, suspended.task.task_id, resume_step_num
-            );
-            self.append_log(&suspended.task.task_id, format!("[自动恢复] {resume_notice}"));
-            self.append_session_message(
-                &session_id,
-                ChatSender::Muse,
-                resume_notice,
-                Some(suspended.task.task_id.clone()),
-                Vec::new(),
-                true,
-            );
-            self.execute_pipeline_from_step(
-                suspended.session_id,
-                suspended.session_title,
-                suspended.allowed_agents,
-                suspended.muse_msg_id,
-                suspended.project_note,
-                suspended.task,
-                suspended.resume_step_pos,
-                None,
-                suspended.completed_outputs,
-                suspended.notes,
-                suspended.collected_events,
-                suspended.review_step_indices,
-                true,
-            )
-            .await;
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_and_execute_local_message(
         &self,
@@ -2033,6 +2243,7 @@ impl AppController {
         content: String,
         mode_owned: Option<String>,
         is_auto_mode: bool,
+        chat_options: mobile::ChatOptions,
         allowed_agents: Vec<AgentKind>,
         user_msg_id: String,
         saved_attachments: Vec<Attachment>,
@@ -2056,7 +2267,8 @@ impl AppController {
                 &paused_state,
                 &caps,
             ) {
-                TakeoverDetection::Matched(intent) => {
+                TakeoverDetection::Matched(mut intent) => {
+                    chat_options.takeover(&mut intent);
                     Waiting::remove(self, &user_msg_id);
                     self.execute_paused_task_takeover(
                         session_id,
@@ -2065,6 +2277,7 @@ impl AppController {
                         intent.model_override,
                         intent.effort_override,
                         Some(content),
+                        None,
                         Some(user_msg_id),
                         allowed_agents,
                         Some(revision),
@@ -2102,6 +2315,7 @@ impl AppController {
                 session_id,
                 task_id,
                 content,
+                chat_options,
                 allowed_agents,
                 sr_cfg,
                 history_snapshot,
@@ -2113,6 +2327,11 @@ impl AppController {
             return;
         }
 
+        let allowed_agents = if mode_owned.as_deref() == Some("All") {
+            mobile::chat_participants(&allowed_agents)
+        } else {
+            allowed_agents
+        };
         let plan = match resolve_local_dispatch_plan_with_history(
             &content,
             mode_owned.as_deref(),
@@ -2160,6 +2379,7 @@ impl AppController {
             &content,
             &allowed_agents,
             &plan,
+            &chat_options,
             &saved_attachments,
             &route_source_note,
             &user_msg_id,
@@ -2182,6 +2402,7 @@ impl AppController {
         session_id: String,
         task_id: String,
         content: String,
+        chat_options: mobile::ChatOptions,
         allowed_agents: Vec<AgentKind>,
         sr_cfg: SemanticRouterConfig,
         history_snapshot: Vec<ChatMessage>,
@@ -2279,6 +2500,11 @@ impl AppController {
                     format!("语义路由 ({})", outcome.router_label),
                 )
             }
+            Err(reason) if semantic_router::pause_reason().is_some() => {
+                self.append_session_message(&session_id, ChatSender::Muse,
+                    format!("[{task_id}] {reason}，原消息已保留，未自动派发"), Some(task_id), Vec::new(), true);
+                return;
+            }
             Err(fallback_reason) => {
                 let rule_plan = resolve_local_dispatch_plan_with_history(
                     &content,
@@ -2322,6 +2548,7 @@ impl AppController {
             &content,
             &allowed_agents,
             &plan,
+            &chat_options,
             &saved_attachments,
             &route_source_note,
             &user_msg_id,
@@ -2346,6 +2573,7 @@ impl AppController {
         content: &str,
         allowed_agents: &[AgentKind],
         plan: &LocalDispatchPlan,
+        chat_options: &mobile::ChatOptions,
         saved_attachments: &[Attachment],
         route_source_note: &str,
         trigger: &str,
@@ -2361,12 +2589,7 @@ impl AppController {
             );
         }
 
-        let is_multi_parallel = plan.targets.len() >= 2;
-        let mode = if is_multi_parallel {
-            ExecutionMode::Parallel
-        } else {
-            ExecutionMode::Serial
-        };
+        let mode = chat_options.mode(plan.targets.len());
 
         let mut base_prompt = plan.prompt_text.clone();
         if base_prompt.trim().is_empty() && !saved_attachments.is_empty() {
@@ -2377,13 +2600,13 @@ impl AppController {
         let mut target_names = Vec::with_capacity(plan.targets.len());
         for (idx, target) in plan.targets.iter().enumerate() {
             // Identity & session roster header is injected uniformly in agent::run_step for every dispatch
-            let instruction = if is_multi_parallel && !content.trim().is_empty() {
+            let instruction = if plan.targets.len() >= 2 && !content.trim().is_empty() {
                 content.to_string()
             } else {
                 base_prompt.clone()
             };
             target_names.push(target.agent.display_name());
-            steps.push(TaskStep {
+            let mut step = TaskStep {
                 index: idx + 1,
                 agent: target.agent,
                 instruction,
@@ -2393,16 +2616,19 @@ impl AppController {
                 auto_routed: target.auto_routed,
                 explicit_model: None,
                 explicit_effort: None,
-            });
+            };
+            chat_options.apply(&mut step);
+            steps.push(step);
         }
 
         let now = now_str();
-        let mode_note = if is_multi_parallel {
-            format!("{}步并发，不发送邮件", plan.targets.len())
+        let mode_note = if plan.targets.len() >= 2 {
+            format!("{}步{}，不发送邮件", plan.targets.len(), mode.as_zh())
         } else {
             "单步串行，不发送邮件".to_string()
         };
         let record = TaskRecord {
+            delivered_attachments: vec![],
             legacy_generation: None,
             batches: vec![Batch::new(session_id, trigger, &format!("local:{task_id}"), &steps, true)],
             task_id: task_id.to_string(),
@@ -2448,6 +2674,7 @@ impl AppController {
             project_name: None,
             allowed_agents: Some(allowed_agents.to_vec()),
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -2555,38 +2782,41 @@ impl AppController {
             rec.current_step = "准备执行（本地派发）".to_string();
         });
 
-        let allowed_agents = self.get_session_allowed_agents(&session_id);
-
-        if task.steps.len() <= 1 {
-            let step = &task.steps[0];
-            match self
-                .execute_step_with_progress_and_fallback(
-                    &session_id,
-                    &task,
-                    step,
-                    1,
-                    1,
-                    &[],
-                    &history_snapshot,
-                    Some(&trigger_msg_id),
-                    &current_attachments,
-                    &allowed_agents,
-                    &config_snapshot,
-                    &workdir,
-                    false,
-                    false,
-                    Some(local_gen),
-                )
-                .await
-            {
-                Ok(_) => {
-                    self.update_task(&task_id, |rec| {
-                        rec.status = TaskStatus::Completed;
-                        Batch::finish(rec, "completed");
-                        rec.current_step = "已完成（本地对话）".to_string();
-                    });
-                }
-                Err(fail) if fail.preempted => {
+        let mut allowed_agents = self.get_session_allowed_agents(&session_id);
+        if let Some(roster) = &task.allowed_agents {
+            allowed_agents.retain(|agent| roster.contains(agent));
+        }
+        let total = task.steps.len();
+        if task.mode == ExecutionMode::Serial || total <= 1 {
+            let mut previous_outputs = Vec::new();
+            for (pos, step) in task.steps.iter().enumerate() {
+                let fail = match self
+                    .execute_step_with_progress_and_fallback(
+                        &session_id,
+                        &task,
+                        step,
+                        pos + 1,
+                        total,
+                        &previous_outputs,
+                        &history_snapshot,
+                        Some(&trigger_msg_id),
+                        &current_attachments,
+                        &allowed_agents,
+                        &config_snapshot,
+                        &workdir,
+                        false,
+                        false,
+                        Some(local_gen),
+                    )
+                    .await
+                {
+                    Ok((agent, result)) => {
+                        previous_outputs.push((step.index, agent, result.output));
+                        continue;
+                    }
+                    Err(fail) => fail,
+                };
+                if fail.preempted {
                     self.append_log(
                         &task_id,
                         format!(
@@ -2602,8 +2832,7 @@ impl AppController {
                         Batch::finish(rec, "interrupted");
                         rec.current_step = "被新消息打断".to_string();
                     });
-                }
-                Err(fail) if fail.interrupted => {
+                } else if fail.interrupted {
                     self.append_log(
                         &task_id,
                         format!(
@@ -2633,11 +2862,9 @@ impl AppController {
                         Batch::finish(rec, "interrupted");
                         rec.current_step = "用户中断".to_string();
                     });
-                }
-                Err(fail) if fail.quota_wait.is_some() => {
+                } else if fail.quota_wait.is_some() {
                     self.pause_local_quota(&session_id, &task, step, &trigger_msg_id, fail);
-                }
-                Err(fail) => {
+                } else {
                     self.append_log(&task_id, format!("本地任务执行失败: {}", fail.error));
                     let _ = self.flush_task_log_file(&task_id);
                     self.append_session_message_with_process(
@@ -2657,12 +2884,17 @@ impl AppController {
                             format!("执行失败: {}", truncate_single_line(&fail.error, 80));
                     });
                 }
+                return;
             }
+            self.update_task(&task_id, |rec| {
+                rec.status = TaskStatus::Completed;
+                Batch::finish(rec, "completed");
+                rec.current_step = "已完成（本地对话）".to_string();
+            });
             return;
         }
 
         // Multi-agent parallel local dispatch: reuse JoinSet parallel runner, allowing independent replies even if one fails
-        let total = task.steps.len();
         self.update_task(&task_id, |rec| {
             rec.current_step = format!("并发执行 {} 个 agent", total);
         });
@@ -2824,11 +3056,16 @@ impl AppController {
         let _ = self.app_handle.emit("harness:state-changed", snap);
     }
 
-    pub fn update_config(&self, mut new_cfg: AppConfig) -> Result<AppSnapshot, String> {
-        config::normalize_config(&mut new_cfg);
-        config::save_config(&new_cfg)?;
+    pub fn update_config(&self, new_cfg: AppConfig) -> Result<AppSnapshot, String> {
+        self.edit_config(|_| Ok(new_cfg))
+    }
+
+    pub(crate) fn edit_config(&self, edit: impl FnOnce(&AppConfig) -> Result<AppConfig, String>) -> Result<AppSnapshot, String> {
         {
             let mut guard = self.inner.lock().unwrap();
+            let mut new_cfg = edit(&guard.config)?;
+            config::normalize_config(&mut new_cfg);
+            config::save_config(&new_cfg)?;
             guard.config = new_cfg.clone();
             if new_cfg.gmail_account.trim().is_empty()
                 || new_cfg.gmail_app_password.trim().is_empty()
@@ -2963,12 +3200,27 @@ impl AppController {
             list
         };
 
+        // Old deliveries use a bounded lane. Fresh DONE sends never wait on this permit.
         for (task_id, pending) in to_resume {
-            self.spawn_done_sender(task_id, pending, true);
+            let controller = self.clone();
+            tauri::async_runtime::spawn(async move {
+                static RETRIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                let Ok(_permit) = RETRIES.acquire().await else { return };
+                let current = {
+                    let g = controller.inner.lock().unwrap();
+                    g.persisted.tasks.iter().find(|r| r.task_id == task_id)
+                        .and_then(|r| r.pending_done.as_ref())
+                        .is_some_and(|p| !p.permanent_failure && p.dispatch_email_id == pending.dispatch_email_id)
+                };
+                if current {
+                    controller.spawn_done_sender(task_id, pending, Some(_permit));
+                }
+            });
         }
     }
 
-    fn spawn_done_sender(&self, task_id: String, mut pending: PendingDoneEmail, is_resume: bool) {
+    fn spawn_done_sender(&self, task_id: String, mut pending: PendingDoneEmail,
+        permit: Option<tokio::sync::SemaphorePermit<'static>>) {
         let base_id = config::canonical_done_task_id(&task_id);
         // Fast disk-backed idempotency check by canonical base task ID BEFORE spawning any sender task
         if let Some(existing) = self.check_done_already_sent(&task_id, &pending) {
@@ -3000,6 +3252,18 @@ impl AppController {
             pending.message_id = Some(mail::make_done_message_id(&base_id));
         }
 
+        // Keep a generated DONE archive as a session delivery, without
+        // duplicating it. The mail transport still owns any unmoved temp file.
+        if let Some(sid) = pending.session_id.as_deref() {
+            for file in pending.attachments.iter_mut().filter(|a|a.is_temp) {
+                let dir=config::session_attachments_dir(sid).join("returns");
+                let path=dir.join(format!("{}.zip",next_attachment_id()));
+                if fs::create_dir_all(&dir).is_ok() && !path.exists() && fs::rename(&file.file_path,&path).is_ok(){
+                    file.file_path=path.to_string_lossy().into_owned();
+                    file.is_temp=false;
+                }
+            }
+        }
         self.update_task(&task_id, |rec| {
             Batch::delivery(rec, &pending, "sending");
             rec.pending_done = Some(pending.clone());
@@ -3013,6 +3277,8 @@ impl AppController {
         }
         let controller = self.clone();
         tauri::async_runtime::spawn(async move {
+            let is_resume = permit.is_some();
+            let _permit = permit;
             if is_resume {
                 controller.append_log(
                     &task_id,
@@ -3021,7 +3287,7 @@ impl AppController {
                 let _ = controller.flush_task_log_file(&task_id);
             }
             let dispatch_id = pending.dispatch_email_id.clone();
-            controller.send_done_with_retry(&task_id, pending).await;
+            controller.send_done_with_retry(&task_id, pending, is_resume).await;
             let next = {
                 let mut guard = controller.inner.lock().unwrap();
                 guard.active_sends.remove(&base_id);
@@ -3029,7 +3295,7 @@ impl AppController {
                     .and_then(|rec| rec.pending_done.clone())
                     .filter(|pending| pending.dispatch_email_id != dispatch_id)
             };
-            if let Some(next) = next { controller.spawn_done_sender(task_id, next, false); }
+            if let Some(next) = next { controller.spawn_done_sender(task_id, next, None); }
         });
     }
 
@@ -3037,6 +3303,7 @@ impl AppController {
         &self,
         task_id: &str,
         pending: &PendingDoneEmail,
+        recipients: &[String],
         via: &str,
         skipped_warnings: Vec<String>,
     ) {
@@ -3063,7 +3330,7 @@ impl AppController {
             format!(
                 "已发送完成邮件 \"{}\" 至 {}（通道：{}，附件：{} 个）",
                 pending.subject,
-                pending.reply_to,
+                if recipients.is_empty() { pending.reply_to.clone() } else { recipients.join(", ") },
                 via,
                 pending.attachments.len()
             ),
@@ -3133,7 +3400,7 @@ impl AppController {
         }
     }
 
-    async fn send_done_with_retry(&self, task_id: &str, mut pending: PendingDoneEmail) {
+    async fn send_done_with_retry(&self, task_id: &str, mut pending: PendingDoneEmail, is_resume: bool) {
         if let Some(existing) = self.check_done_already_sent(task_id, &pending) {
             self.update_task(task_id, |rec| Batch::delivery(rec, &pending, "sent"));
             self.append_log(
@@ -3176,11 +3443,12 @@ impl AppController {
                 return;
             }
 
-            let (gmail_account, gmail_password) = {
+            let (gmail_account, gmail_password, recipients) = {
                 let guard = self.inner.lock().unwrap();
                 (
                     guard.config.gmail_account.clone(),
                     guard.config.gmail_app_password.clone(),
+                    guard.config.done_recipients.clone().unwrap_or_default(),
                 )
             };
 
@@ -3189,14 +3457,16 @@ impl AppController {
                 break;
             }
 
-            // Before any retry attempt (attempt >= 2), check Gmail IMAP Sent/INBOX to verify
+            // Startup is also a retry: SMTP may have succeeded before a crash.
+            // Check Gmail IMAP Sent/INBOX to verify
             // the previous attempt did not already land (e.g. SMTP timeout after DATA).
-            if attempt > 1 {
+            if attempt > 1 || is_resume {
                 match mail::check_done_email_already_delivered(
                     gmail_account.clone(),
                     gmail_password.clone(),
                     pending.subject.clone(),
                     pending.message_id.clone(),
+                    pending.dispatch_email_id.is_some(),
                 )
                 .await
                 {
@@ -3211,6 +3481,7 @@ impl AppController {
                         self.finalize_done_sent_success(
                             task_id,
                             &pending,
+                            &recipients,
                             &format!("IMAP 核查已送达 ({folder})"),
                             Vec::new(),
                         );
@@ -3244,6 +3515,7 @@ impl AppController {
                 &gmail_account,
                 &gmail_password,
                 &pending.reply_to,
+                &recipients,
                 &pending.subject,
                 &pending.body,
                 &pending.attachments,
@@ -3252,7 +3524,7 @@ impl AppController {
             .await
             {
                 Ok((via, skipped_warnings)) => {
-                    self.finalize_done_sent_success(task_id, &pending, &via, skipped_warnings);
+                    self.finalize_done_sent_success(task_id, &pending, &recipients, &via, skipped_warnings);
                     return;
                 }
                 Err(send_err) => {
@@ -3286,6 +3558,7 @@ impl AppController {
                                 gmail_password.clone(),
                                 pending.subject.clone(),
                                 pending.message_id.clone(),
+                                pending.dispatch_email_id.is_some(),
                             )
                             .await
                             {
@@ -3299,6 +3572,7 @@ impl AppController {
                                 self.finalize_done_sent_success(
                                     task_id,
                                     &pending,
+                                    &recipients,
                                     &format!("SMTP 超时后 IMAP 核查已送达 ({folder})"),
                                     Vec::new(),
                                 );
@@ -3353,13 +3627,29 @@ impl AppController {
     pub fn start_poller(&self) {
         let controller = self.clone();
         tauri::async_runtime::spawn(async move {
+            // Failed originals stay unread by the deduplicator. A restart
+            // reconstructs this conversation context in IMAP UID order.
+            let mut previous_config=None;
+            {
+                let g=controller.inner.lock().unwrap();
+                correspondence::cleanup(&g,&[]);
+            }
             loop {
-                let (cfg, skip_ids) = {
-                    let guard = controller.inner.lock().unwrap();
-                    let mut ids = guard.persisted.processed_email_ids.clone();
-                    ids.extend(guard.reported_failed_email_ids.iter().cloned());
-                    (guard.config.clone(), ids)
+                let (cfg,replay,mode)={
+                    let mut g=controller.inner.lock().unwrap();
+                    let mode=dispatch_fallback::SemanticMode::select(router::get_llm_parser_fallback_enabled());
+                    let replay = if previous_config == Some(dispatch_fallback::SemanticMode::Disabled)
+                        && mode == dispatch_fallback::SemanticMode::Online {
+                        semantic_router::resume_semantics();
+                        g.drain_blocked(None)
+                    } else {vec![]};
+                    previous_config=Some(mode);
+                    (g.config.clone(),replay,mode)
                 };
+                if let Err(e)=controller.replay_mail(replay,mode).await {
+                    append_poller_log_lines(&[e]);
+                }
+                let skip_ids=controller.inner.lock().unwrap().filter();
 
                 let interval_secs = cfg.poll_interval_secs.max(5);
 
@@ -3388,97 +3678,27 @@ impl AppController {
                     .await
                     {
                         Ok(outcome) => {
-                            let mut new_task_count = outcome.tasks.len();
+                            let mut new_task_count = 0usize;
                             let mut failed_count = 0usize;
                             let mut warnings_to_log = outcome.warnings.clone();
 
-                            if !outcome.newly_seen_ids.is_empty() {
-                                controller.record_seen_ids(&outcome.newly_seen_ids);
-                            }
-                            for task in outcome.tasks {
-                                let email_id = task.email_id.clone();
-                                let rejected = task.clone();
-                                match controller.enqueue_task(task) {
-                                    Ok(()) => controller.record_seen_ids(&[email_id]),
-                                    Err(error) => {
-                                        controller.report_rejected_control_email(&rejected, &error);
-                                        warnings_to_log.push(error);
-                                        failed_count += 1;
-                                    }
+                            for email in outcome.emails {
+                                match controller.receive_mail(email,mode).await{
+                                    Ok(true)=>new_task_count+=1,
+                                    Ok(false)=>(),
+                                    Err(e)=>{failed_count+=1;warnings_to_log.push(e)}
                                 }
                             }
-
-                            // Tier 2 LLM fallback: triggered ONLY for emails where Tier 1 rule parsing returned Err.
-                            for mut failed in outcome.failed_dispatches {
-                                let fallback_enabled = router::get_llm_parser_fallback_enabled();
-                                let sr_cfg = router::get_semantic_router_config();
-                                let fallback_model =
-                                    dispatch_fallback::resolve_fallback_model(&sr_cfg);
-                                let api_key = cfg.deepseek_api_key.clone();
-                                let model_for_call = fallback_model.clone();
-
-                                match dispatch_fallback::run_fallback_after_rule_error(
-                                    &failed.raw_body,
-                                    &failed.task_id,
-                                    failed.reply_to.as_deref(),
-                                    &failed.email_id,
-                                    &failed.error,
-                                    &fallback_model,
-                                    fallback_enabled,
-                                    move |sys, usr| async move {
-                                        dispatch_fallback::call_deepseek_fallback_raw(
-                                            &api_key,
-                                            &model_for_call,
-                                            &sys,
-                                            &usr,
-                                        )
-                                        .await
-                                    },
-                                )
-                                .await
-                                {
-                                    Ok((mut task, audit)) => {
-                                        task.raw_attachments =
-                                            std::mem::take(&mut failed.raw_attachments);
-                                        let mut seen = vec![failed.uid_key.clone()];
-                                        if let Some(ref mid) = failed.message_id {
-                                            seen.push(mid.clone());
-                                        }
-                                        let rejected = task.clone();
-                                        match controller.enqueue_task_with_fallback(task, Some(audit)) {
-                                            Ok(()) => {
-                                                controller.record_seen_ids(&seen);
-                                                new_task_count += 1;
-                                            }
-                                            Err(error) => {
-                                                controller.report_rejected_control_email(&rejected, &error);
-                                                warnings_to_log.push(error);
-                                                failed_count += 1;
-                                            }
-                                        }
-                                    }
-                                    Err(failure) => {
-                                        failed.error = failure.error;
-                                        warnings_to_log.push(format!(
-                                            "邮件 \"{}\" 派发失败: {}",
-                                            failed.subject, failed.error
-                                        ));
-                                        controller.report_failed_dispatch_email(
-                                            failed,
-                                            failure.fallback_audit.as_ref(),
-                                        );
-                                        failed_count += 1;
-                                    }
-                                }
+                            if let Err(e)=controller.inner.lock().unwrap().aliases(outcome.aliases,outcome.newly_seen_ids,config::save_state){
+                                warnings_to_log.push(e);
                             }
-
                             if !warnings_to_log.is_empty() {
                                 append_poller_log_lines(&warnings_to_log);
                             }
                             let status = if failed_count > 0 {
                                 format!(
-                                    "监听中（每 {} 秒）| {} 封邮件派发失败（已在会话中记录）",
-                                    interval_secs, failed_count
+                                    "监听中（每 {} 秒）| {} 封邮件未受理，{}",
+                                    interval_secs, failed_count, warnings_to_log.join("；")
                                 )
                             } else if !outcome.warnings.is_empty() {
                                 format!(
@@ -3488,7 +3708,7 @@ impl AppController {
                                 )
                             } else if new_task_count > 0 {
                                 format!(
-                                    "监听中（每 {} 秒）| 刚收到 {} 个新任务",
+                                    "监听中（每 {} 秒）| 已接收 {} 封任务邮件",
                                     interval_secs, new_task_count
                                 )
                             } else {
@@ -3528,302 +3748,6 @@ impl AppController {
             (guard.poller_status.clone(), guard.last_poll_at.clone())
         };
         let _ = self.app_handle.emit("harness:poller-status", update);
-    }
-
-    fn record_seen_ids(&self, ids: &[String]) {
-        let mut guard = self.inner.lock().unwrap();
-        for id in ids {
-            guard.persisted.processed_email_ids.insert(id.clone());
-        }
-        let _ = config::save_state(&guard.persisted);
-    }
-
-    fn report_failed_dispatch_email(
-        &self,
-        failed: mail::FailedDispatchEmail,
-        fallback_audit: Option<&FallbackAudit>,
-    ) {
-        let log_lines = {
-            let mut guard = self.inner.lock().unwrap();
-            let SharedInner {
-                persisted,
-                reported_failed_email_ids,
-                ..
-            } = &mut *guard;
-            let (_, lines) = record_failed_dispatch_in_state(
-                persisted,
-                reported_failed_email_ids,
-                &failed,
-                fallback_audit,
-            );
-            let _ = config::save_state(persisted);
-            lines
-        };
-        let _ = config::write_task_log_file(&failed.task_id, &log_lines);
-        self.emit_snapshot();
-    }
-
-    pub fn enqueue_task(&self, task: DispatchTask) -> Result<(), String> {
-        self.enqueue_task_with_fallback(task, None)
-    }
-
-    fn report_rejected_control_email(&self, task: &DispatchTask, error: &str) {
-        let session_name = {
-            let guard = self.inner.lock().unwrap();
-            guard.persisted.tasks.iter().find(|t| t.task_id == task.task_id)
-                .and_then(|t| t.session_id.as_ref())
-                .and_then(|sid| guard.persisted.sessions.iter().find(|s| &s.id == sid))
-                .map(|s| s.title.clone()).or_else(|| task.session_name.clone())
-        };
-        self.report_failed_dispatch_email(mail::FailedDispatchEmail {
-            task_id: task.task_id.clone(), subject: format!("[HARNESS] {} DISPATCH", task.task_id),
-            error: error.into(), session_name, uid_key: task.email_id.clone(),
-            message_id: Some(task.email_id.clone()), reply_to: Some(task.reply_to.clone()),
-            email_id: task.email_id.clone(), raw_body: String::new(),
-            body_preview: task.description.clone(), raw_attachments: Vec::new(),
-        }, None);
-    }
-
-    pub fn enqueue_task_with_fallback(
-        &self,
-        mut task: DispatchTask,
-        fallback_audit: Option<FallbackAudit>,
-    ) -> Result<(), String> {
-        let existing_session = {
-            let guard = self.inner.lock().unwrap();
-            let existing = guard.persisted.tasks.iter().find(|t| t.task_id == task.task_id)
-                .and_then(|t| t.session_id.as_ref())
-                .and_then(|sid| guard.persisted.sessions.iter().find(|s| &s.id == sid))
-                .or_else(|| task.session_name.as_deref().and_then(|name|
-                    guard.persisted.sessions.iter().find(|s| s.title.trim() == name.trim())));
-            let allowed = validate_dispatch_admission(&task, existing)?;
-            existing.map(|s| (s.id.clone(), s.title.clone(), allowed, true, None))
-        };
-        if task.takeover.is_some() && existing_session.is_none() {
-            return Err("邮件接手失败：任务不存在；未新建任务".into());
-        }
-        let (session_id, session_title, allowed_agents, was_existing, project_note) =
-            existing_session.unwrap_or_else(|| self.resolve_or_create_session_for_dispatch(&task));
-        let mut expected_revision = self.paused_revision(&session_id, &task.task_id);
-        if let Some(request) = &task.takeover {
-            let guard = self.inner.lock().unwrap();
-            let paused = paused_task_for_takeover(&guard.persisted, &session_id, &task.task_id)?;
-            let original = &paused.task.steps[paused.failed_step_pos];
-            if request.step_index != original.index { return Err(format!("接手步骤应为 {}", original.index)); }
-            let agent = request.agent.unwrap_or(original.agent);
-            if !allowed_agents.contains(&agent) { return Err(format!("{} 未准入当前会话", agent.display_name())); }
-            resolve_takeover_configuration(original, agent, request.model.clone(), request.effort.clone(), &guard.capabilities)?;
-        }
-
-        if let Some(revision) = expected_revision {
-            expected_revision = Some(self.disable_queued_recovery(&session_id, &task.task_id, revision)?);
-        } else if task.takeover.is_some() {
-            return Err("暂停任务已变化".into());
-        }
-
-        // Save any incoming DISPATCH MIME attachments to project dir (or session task input dir)
-        if !task.raw_attachments.is_empty() {
-            let target_dir = {
-                let guard = self.inner.lock().unwrap();
-                resolve_dispatch_attachment_dir_in_state(&guard.persisted, &session_id, &task)
-            };
-            let raw = std::mem::take(&mut task.raw_attachments);
-            let save_res = save_dispatch_attachments_with_limit(
-                &raw,
-                &target_dir,
-                done_bundle::MAX_DONE_ATTACH_BYTES,
-            );
-            task.dispatch_attachments = save_res.saved;
-            task.dispatch_attachment_notes = save_res.notes;
-            task.dispatch_attachment_total_count = save_res.total_count;
-        }
-
-        // Re-evaluate auto-routed steps strictly against the target session's effective allowed_agents
-        let is_single_step = task.steps.len() == 1;
-        let desc_ctx = if is_single_step {
-            task.description.as_str()
-        } else {
-            ""
-        };
-        let caps = self.inner.lock().unwrap().capabilities.clone();
-        for step in &mut task.steps {
-            if step.auto_routed {
-                let decision = router::route_dispatch_with_allowed(
-                    None,
-                    &step.instruction,
-                    desc_ctx,
-                    step.explicit_model.as_deref(),
-                    step.explicit_effort.as_deref(),
-                    Some(&allowed_agents),
-                );
-                step.agent = decision.agent;
-                step.model = decision.model;
-                step.effective_effort = decision.effective_effort;
-            }
-            if let Some(requested) = step.explicit_effort.as_deref() {
-                step.effective_effort = Some(router::resolve_dispatch_effort(
-                    step.agent, step.model.as_deref(), requested, &caps,
-                ));
-            }
-        }
-
-        let now = now_str();
-        let session_note = if was_existing {
-            format!("加入已有会话「{session_title}」（沿用原准入）")
-        } else {
-            format!(
-                "新建会话「{session_title}」（准入：{}）",
-                format_allowed_agents_zh(&allowed_agents)
-            )
-        };
-        let (initial_logs, muse_msg_text) = build_dispatch_initial_logs_and_muse_text(
-            &now,
-            &session_note,
-            project_note.as_deref(),
-            &task,
-            fallback_audit.as_ref(),
-        );
-        let record = TaskRecord {
-            legacy_generation: None,
-            batches: Vec::new(),
-            task_id: task.task_id.clone(),
-            description: task.description.clone(),
-            mode: task.mode,
-            status: TaskStatus::Pending,
-            current_step: "等待执行".to_string(),
-            logs: initial_logs,
-            created_at: now.clone(),
-            updated_at: now,
-            pending_done: None,
-            session_id: Some(session_id.clone()),
-            paused_state: None,
-        };
-
-        {
-            let mut guard = self.inner.lock().unwrap();
-            if let Some(existing) = guard.persisted.tasks.iter_mut().find(|t| t.task_id == task.task_id) {
-                existing.logs.extend(record.logs);
-                existing.updated_at = record.updated_at;
-            } else {
-                guard.persisted.tasks.insert(0, record);
-            }
-            let _ = config::save_state(&guard.persisted);
-        }
-        if fallback_audit.is_some() {
-            let _ = self.flush_task_log_file(&task.task_id);
-        }
-        self.emit_snapshot();
-
-        // Synchronously acquire execution slot or enqueue FIFO behind running/queued work
-        let acquire = if task.send_mode == crate::models::MessageSendMode::Immediate {
-            self.preempt_session_for_local_message(&session_id);
-            self.session_locks.enqueue_immediate(&session_id)
-        } else {
-            self.session_locks.enqueue(&session_id)
-        };
-        let is_queued = matches!(acquire, SessionAcquireResult::Queued(_));
-        if is_queued && task.send_mode == crate::models::MessageSendMode::Queue {
-            *self.inner.lock().unwrap().yield_after_step.entry(session_id.clone()).or_default() += 1;
-        }
-
-        let muse_msg_id = self.append_session_message_queued(
-            &session_id,
-            ChatSender::Muse,
-            muse_msg_text,
-            Some(task.task_id.clone()),
-            Vec::new(),
-            false,
-            is_queued,
-        );
-
-        let reserved=is_queued && self.reserve_mail(&session_id,&task,&muse_msg_id,project_note.clone());
-        let queued = (is_queued && !reserved).then(|| Waiting::track(self, &session_id, &muse_msg_id, Some(&task.task_id), "邮件"));
-        let queue_msg_id = if is_queued {
-            self.append_log(
-                &task.task_id,
-                "当前会话已有步骤正在运行，已加入队列等待前序步骤结束后再执行".to_string(),
-            );
-            self.update_task(&task.task_id, |rec| {
-                if rec.status != TaskStatus::Running && rec.status != TaskStatus::Paused {
-                    rec.status = TaskStatus::Pending;
-                    rec.current_step = "排队等待当前会话空闲".to_string();
-                }
-            });
-            Some(self.append_session_message(
-                &session_id,
-                ChatSender::Muse,
-                format!("[{}] 排队等待当前会话空闲…", task.task_id),
-                Some(task.task_id.clone()),
-                Vec::new(),
-                true,
-            ))
-        } else {
-            None
-        };
-
-        let controller = self.clone();
-        match acquire {
-            SessionAcquireResult::Immediate(exec_guard) => {
-                let running_guard =
-                    SessionRunningGuard::acquire(self.clone(), session_id.clone());
-                tauri::async_runtime::spawn(async move {
-                    let _exec_guard = exec_guard;
-                    let _running_guard = running_guard;
-                    controller
-                        .execute_task(
-                            session_id,
-                            session_title,
-                            allowed_agents,
-                            muse_msg_id,
-                            project_note,
-                            task,
-                            expected_revision,
-                        )
-                        .await;
-                });
-            }
-            SessionAcquireResult::Queued(waiter) => {
-                tauri::async_runtime::spawn(async move {
-                    let exec_guard = waiter.wait().await;
-                    if task.send_mode == crate::models::MessageSendMode::Queue {
-                        let mut guard = controller.inner.lock().unwrap();
-                        if let Some(count) = guard.yield_after_step.get_mut(&session_id) {
-                            *count = count.saturating_sub(1);
-                            if *count == 0 { guard.yield_after_step.remove(&session_id); }
-                        }
-                    }
-                    let _queued = queued;
-                    if reserved && !controller.dequeue_mail(&task,&session_id){
-                        controller.resume_suspended_email_task(&session_id).await;
-                        return
-                    }
-                    Waiting::routing(&controller, &muse_msg_id);
-                    controller.set_message_queued(&session_id, &muse_msg_id, false);
-                    if let Some(ref qid) = queue_msg_id {
-                        controller.update_session_message(
-                            &session_id,
-                            qid,
-                            format!("[{}] 当前会话已空闲，开始执行", task.task_id),
-                        );
-                    }
-                    let _exec_guard = exec_guard;
-                    let _running_guard =
-                        SessionRunningGuard::acquire(controller.clone(), session_id.clone());
-                    controller
-                        .execute_task(
-                            session_id,
-                            session_title,
-                            allowed_agents,
-                            muse_msg_id,
-                            project_note,
-                            task,
-                            expected_revision,
-                        )
-                        .await;
-                });
-            }
-        }
-        Ok(())
     }
 
     fn update_task<F>(&self, task_id: &str, updater: F)
@@ -3887,69 +3811,6 @@ impl AppController {
             return;
         }
 
-        let paused = {
-            let guard = self.inner.lock().unwrap();
-            paused_task_for_takeover(&guard.persisted, &session_id, &task_id).ok().cloned().map(|p| (task_id.clone(), p))
-        };
-        if let Some((_, state)) = paused {
-            Waiting::remove(self, &muse_msg_id);
-            let request = task.takeover.as_ref();
-            let original = &state.task.steps[state.failed_step_pos];
-            if request.is_some_and(|r| r.step_index != original.index) {
-                self.append_session_message(&session_id, ChatSender::Muse,
-                    format!("[{task_id}] 邮件接手失败：指定步骤不是当前暂停步骤 {}", original.index),
-                    Some(task_id), Vec::new(), true);
-                return;
-            }
-            let agent = request.and_then(|r| r.agent)
-                .or_else(|| task.steps.first().filter(|s| !s.auto_routed).map(|s| s.agent))
-                .unwrap_or(original.agent);
-            if !allowed_agents.contains(&agent) {
-                self.append_session_message(&session_id, ChatSender::Muse,
-                    format!("[{task_id}] 邮件接手失败：{} 未准入当前会话", agent.display_name()),
-                    Some(task_id), Vec::new(), true);
-                return;
-            }
-            self.execute_paused_task_takeover(session_id.clone(), task_id, agent,
-                request.and_then(|r| r.model.clone()).or_else(|| task.steps.first().and_then(|s| s.explicit_model.clone())),
-                request.and_then(|r| r.effort.clone()).or_else(|| task.steps.first().filter(|s| s.explicit_effort.is_some()).and_then(|s| s.effective_effort.clone())),
-                Some(format!("{}\n{}\n{}", task.description,
-                    task.steps.iter().map(|s| s.instruction.as_str()).collect::<Vec<_>>().join("\n"), task.requirements)),
-                Some(muse_msg_id), allowed_agents, expected_revision, None).await;
-            self.resume_suspended_email_task(&session_id).await;
-            return;
-        }
-        if task.takeover.is_some() || expected_revision.is_some() {
-            self.append_session_message(&session_id, ChatSender::Muse,
-                format!("[{task_id}] 邮件接手失败：任务当前不是已暂停状态"),
-                Some(task_id), Vec::new(), true);
-            return;
-        }
-        if let Some(mut suspended) = self.take_suspended_email_task(&session_id) {
-            if suspended.task.task_id == task_id {
-                Waiting::remove(self, &muse_msg_id);
-                if let Some(step) = suspended.task.steps.get_mut(suspended.resume_step_pos) {
-                    step.instruction.push_str(&format!("\n\n后续邮件：{}\n{}\n{}", task.description,
-                        task.steps.iter().map(|s| s.instruction.as_str()).collect::<Vec<_>>().join("\n"), task.requirements));
-                }
-                self.execute_pipeline_from_step(session_id, suspended.session_title, allowed_agents,
-                    suspended.muse_msg_id, suspended.project_note, suspended.task, suspended.resume_step_pos,
-                    Some(muse_msg_id), suspended.completed_outputs, suspended.notes,
-                    suspended.collected_events, suspended.review_step_indices, true).await;
-                return;
-            }
-            self.save_suspended_email_task(&session_id, suspended);
-        }
-
-        {
-            let mut guard = self.inner.lock().unwrap();
-            guard.mobile_queue.retain(|q| q.trigger != muse_msg_id);
-            if let Some(rec) = guard.persisted.tasks.iter_mut().find(|r| r.task_id == task_id) {
-                if !rec.batches.last().is_some_and(|b|b.matches(&session_id,&task)){
-                    rec.batches.push(Batch::new(&session_id, &muse_msg_id, &task.email_id, &task.steps, false));
-                }
-            }
-        }
         // Enforce session allow-list for explicitly specified steps
         for step in &task.steps {
             if !allowed_agents.contains(&step.agent) {
@@ -4008,6 +3869,7 @@ impl AppController {
         model_override: Option<String>,
         effort_override: Option<String>,
         extra_instruction: Option<String>,
+        email_takeover: Option<&DispatchTask>,
         trigger_msg_id: Option<String>,
         allowed_agents: Vec<AgentKind>,
         expected_revision: Option<String>,
@@ -4040,7 +3902,10 @@ impl AppController {
         }
         let orig_step = paused.task.steps[failed_pos].clone();
 
-        let configuration = {
+        let configuration = if email_takeover.is_some() {
+            // The email already carries the configuration resolved against this pause revision.
+            Ok((model_override, effort_override))
+        } else {
             let guard = self.inner.lock().unwrap();
             resolve_takeover_configuration(&orig_step, takeover_agent, model_override, effort_override, &guard.capabilities)
         };
@@ -4052,7 +3917,7 @@ impl AppController {
             }
         };
 
-        let (takeover_notice,resume_task) = prepare_takeover(&mut paused,takeover_agent,chosen_model,chosen_effort,extra_instruction.as_deref());
+        let (takeover_notice,resume_task) = prepare_takeover(&mut paused,takeover_agent,chosen_model,chosen_effort,extra_instruction.as_deref(),email_takeover);
 
         // Compare the original checkpoint under the session slot and persist before launch.
         {
@@ -4141,7 +4006,9 @@ impl AppController {
         };
 
         self.update_task(&task_id, |rec| {
-            Batch::resume(rec, &task, &session_id, start_pos);
+            if !rec.batches.last().is_some_and(|b| b.running(&session_id,&task)) {
+                Batch::resume(rec, &task, &session_id, start_pos);
+            }
             rec.status = TaskStatus::Running;
             if rec.pending_done.as_ref().is_some_and(|pending| pending.dispatch_email_id.as_deref() != Some(task.email_id.as_str())) {
                 rec.pending_done = None;
@@ -4191,10 +4058,9 @@ impl AppController {
             }
         };
 
-        if phone && matches!(outcome,PipelineOutcome::Completed{..}|PipelineOutcome::Interrupted{..}){
-            let interrupted=matches!(outcome,PipelineOutcome::Interrupted{..});
-            self.update_task(&task_id,|r|mobile::finish_phone(r,&task,interrupted));
-            return
+        if phone && matches!(outcome, PipelineOutcome::Interrupted { .. }) {
+            self.update_task(&task_id, |r| mobile::finish_phone(r, &task, true));
+            return;
         }
         match outcome {
             PipelineOutcome::Completed {
@@ -4212,13 +4078,10 @@ impl AppController {
                 let summary = summarize_outputs_preserving_review(&task, &outputs);
                 let artifact_location = extract_artifact_location(&legacy_tuples, &workdir);
 
-                // Prefer dedicated review step output for `返回文件：审查所需`
-                let review_or_gpt_output = outputs
-                    .iter()
-                    .rev()
-                    .find(|o| o.is_review_step)
-                    .or_else(|| outputs.iter().rev().find(|o| o.agent == AgentKind::Gpt));
-
+                if phone && !matches!(task.return_files, Some(ReturnFilesSpec::ReviewNeeded)) {
+                    self.update_task(&task_id, |r| mobile::finish_phone(r, &task, false));
+                    return;
+                }
                 let bundle = match &task.return_files {
                     None => done_bundle::DoneBundleResult {
                         attachments: Vec::new(),
@@ -4236,14 +4099,7 @@ impl AppController {
                         self.update_task(&task_id, |rec| {
                             rec.current_step = "正在确定评审所需返回文件".to_string();
                         });
-                        let mut selected_paths = review_or_gpt_output
-                            .map(|o| {
-                                done_bundle::filter_review_paths(
-                                    done_bundle::parse_gpt_selected_files(&o.output),
-                                    &workdir,
-                                )
-                            })
-                            .unwrap_or_default();
+                        let mut selected_paths = review_paths(&outputs, &workdir, phone);
 
                         if selected_paths.is_empty() && allowed_agents.contains(&AgentKind::Gpt) {
                             let ws_files =
@@ -4284,6 +4140,7 @@ impl AppController {
                                     project_name: None,
                                     allowed_agents: None,
                                     return_files: None,
+                                    clear_return_files: false,
                                     raw_attachments: Vec::new(),
                                     dispatch_attachments: Vec::new(),
                                     dispatch_attachment_notes: Vec::new(),
@@ -4313,10 +4170,7 @@ impl AppController {
                                 )
                                 .await
                                 {
-                                    selected_paths = done_bundle::filter_review_paths(
-                                        done_bundle::parse_gpt_selected_files(&pick_res.output),
-                                        &workdir,
-                                    );
+                                    selected_paths = selected_review_files(&pick_res.output, &workdir, phone);
                                 }
                             }
                         }
@@ -4334,6 +4188,14 @@ impl AppController {
                             }
                         }
 
+                        if phone {
+                            let mut delivery = task.clone();
+                            delivery.return_files = Some(ReturnFilesSpec::Explicit(selected_paths.iter()
+                                .map(|p| workdir.join(p).display().to_string().trim_start_matches(r"\\?\").to_owned())
+                                .collect()));
+                            self.update_task(&task_id, |r| mobile::finish_phone(r, &delivery, false));
+                            return;
+                        }
                         done_bundle::prepare_done_attachments(&task_id, &selected_paths, &workdir)
                     }
                 };
@@ -4383,7 +4245,7 @@ impl AppController {
                     permanent_failure: false,
                     dispatch_email_id: Some(task.email_id.clone()),
                 };
-                self.spawn_done_sender(task_id.clone(), pending, false);
+                self.spawn_done_sender(task_id.clone(), pending, None);
             }
             PipelineOutcome::Interrupted {
                 interrupted_step_index,
@@ -4482,7 +4344,7 @@ impl AppController {
                     permanent_failure: false,
                     dispatch_email_id: Some(task.email_id.clone()),
                 };
-                self.spawn_done_sender(task_id.clone(), pending, false);
+                self.spawn_done_sender(task_id.clone(), pending, None);
             }
             PipelineOutcome::PreemptedForAutoResume {
                 resume_step_pos,
@@ -4904,8 +4766,12 @@ impl AppController {
         collected.sort_by_key(|o| o.step_index);
 
         if let Some(pos) = first_preempted_pos {
+            // Concurrent workers can exit in any order. A phone checkpoint must
+            // include every unfinished position, including an earlier failed worker.
+            let resume_step_pos = (start_pos..total).find(|&i|
+                !collected.iter().any(|o|o.step_index==task.steps[i].index)).unwrap_or(pos);
             return PipelineOutcome::PreemptedForAutoResume {
-                resume_step_pos: pos,
+                resume_step_pos,
                 completed_outputs: collected,
                 notes: all_notes,
                 all_events,
@@ -4998,6 +4864,14 @@ impl AppController {
         prior_review_exists: bool,
         local_gen: Option<u64>,
     ) -> Result<(AgentKind, agent::AgentRunResult), StepFailure> {
+        #[cfg(test)]
+        if cfg.gmail_account == "dispatch-test@example.invalid" {
+            self.append_log(&task.task_id, format!("dispatch-smoke-start {}",step.index));
+            return Ok((step.agent, agent::AgentRunResult {
+                has_final_reply: true, output: "dispatch-smoke-ok".into(), used_fallback_model: false,
+                notes: vec![], native_session_id: None, resumed_native_session: false, process_events: vec![],
+            }));
+        }
         let mut bound_step = step.clone();
         bind_step_report_paths(task, step, &mut bound_step.instruction);
         let step = &bound_step;
@@ -5501,16 +5375,9 @@ impl AppController {
             Ok(())
         });
 
-        // Watchdog background judge callback (reuses semantic router's DeepSeek model regardless of router toggle)
         let wd_enabled = router::get_watchdog_enabled();
-        let wd_model = crate::watchdog::resolve_watchdog_model(&router::get_semantic_router_config());
-        let wd_api_key = cfg.deepseek_api_key.clone();
         let wd_judge: agent::WatchdogJudgeCallback = Arc::new(move |input| {
-            let key = wd_api_key.clone();
-            let model = wd_model.clone();
-            Box::pin(async move {
-                crate::watchdog::evaluate_with_deepseek(&key, &model, &input).await
-            })
+            Box::pin(async move { crate::watchdog::evaluate_with_gemini(&input).await })
         });
 
         let wd_log_ctrl = self.clone();
@@ -5538,6 +5405,7 @@ impl AppController {
         });
 
         let hooks = StepHooks {
+            codex_account: None,
             reported_model:Default::default(),
             quota_wait: Default::default(),
             quota_retry,
@@ -5808,7 +5676,79 @@ fn done_marker_covers_dispatch(sent: &DoneSentRecord, email_id: Option<&str>) ->
     email_id.is_none() || sent.dispatch_email_id.as_deref() == email_id
 }
 
-fn prepare_takeover(paused: &mut PausedTaskState,takeover_agent: AgentKind,chosen_model:Option<String>,chosen_effort:Option<String>,extra_instruction:Option<&str>) -> (String,DispatchTask) {
+fn mail_states(inner: &SharedInner, mail: &mail::FailedDispatchEmail) -> Vec<dispatch_fallback::MailState> {
+    let state = &inner.persisted;
+    let ids: Vec<_> = mail::candidate_ids(&mail.subject)
+        .chain(mail::candidate_ids(&mail.raw_body))
+        .chain(std::iter::once(mail.task_id.as_str()))
+        .collect();
+    state
+        .tasks
+        .iter()
+        .filter(|r| ids.iter().any(|id| r.task_id.eq_ignore_ascii_case(id)))
+        .map(|r| {
+            use dispatch_fallback::MailStatus::*;
+            let queued = mail_recovery::pending(r).is_some();
+            let suspended = r.session_id.as_ref().and_then(|sid| inner.suspended_email_tasks.get(sid))
+                .and_then(|list|list.iter().find(|s|s.task.task_id == r.task_id)).filter(|_| !queued);
+            let status = match r.status {
+                _ if queued => PendingQueued,
+                _ if suspended.is_some() => Suspended,
+                TaskStatus::Paused => Paused,
+                TaskStatus::Interrupted => Interrupted,
+                TaskStatus::Completed | TaskStatus::RetryingSend | TaskStatus::SendFailed => Completed,
+                _ => Running,
+            };
+            let current = suspended.map(|s|(&s.task,s.resume_step_pos))
+                .or_else(|| r.paused_state.as_ref().map(|p|(&p.task,p.failed_step_pos)));
+            let step = current.and_then(|(t,pos)|t.steps.get(pos)).filter(|_| matches!(status, Paused|Suspended));
+            dispatch_fallback::MailState {
+                status, has_return_files: current.map_or_else(||r.batches.last().is_some_and(|b|b.explicit_files),|(t,_)|t.return_files.is_some()),
+                id: r.task_id.clone(),
+                paused_step: step.map(|s| s.index),
+                agent: step.map(|s| s.agent.display_name().to_owned()),
+            }
+        })
+        .collect()
+}
+
+fn resolve_email_takeover(
+    task: &mut DispatchTask, paused: &PausedTaskState, allowed: &[AgentKind], caps: &[AgentCapability],
+) -> Result<(), String> {
+    let original = &paused.task.steps[paused.failed_step_pos];
+    let request=task.takeover.get_or_insert(crate::models::EmailTakeover{
+        step_index:original.index,agent:None,model:None,effort:None
+    });
+    if request.step_index != original.index {
+        return Err(format!("指定接手第 {} 步，当前暂停在第 {} 步，请回复正确的步骤编号", request.step_index, original.index));
+    }
+    let agent = request.agent.unwrap_or(original.agent);
+    if !allowed.contains(&agent) { return Err(format!("{} 未准入当前会话", agent.display_name())); }
+    let (model, effort) = resolve_takeover_configuration(
+        original, agent, request.model.clone(), request.effort.clone(), caps,
+    )?;
+    request.agent = Some(agent);
+    request.model = model;
+    request.effort = effort;
+    if task.return_files.is_none() && !task.clear_return_files {
+        task.return_files = paused.task.return_files.clone();
+    }
+    Ok(())
+}
+
+fn prepare_takeover(
+    paused: &mut PausedTaskState,
+    takeover_agent: AgentKind,
+    chosen_model: Option<String>,
+    chosen_effort: Option<String>,
+    extra_instruction: Option<&str>,
+    email_takeover: Option<&DispatchTask>,
+) -> (String, DispatchTask) {
+        // Use the same resolved files for step instructions, future pauses and DONE.
+        if let Some(mail) = email_takeover {
+            paused.task.return_files = mail.return_files.clone();
+            paused.task.clear_return_files = mail.clear_return_files;
+        }
         let task_id=&paused.task.task_id;
         let failed_pos=paused.failed_step_pos;
         let orig_step=paused.task.steps[failed_pos].clone();
@@ -5986,19 +5926,27 @@ pub fn build_dispatch_initial_logs_and_muse_text(
     task: &DispatchTask,
     fallback_audit: Option<&FallbackAudit>,
 ) -> (Vec<String>, String) {
-    let mut initial_logs = vec![format!(
-        "[{}] 收到 DISPATCH 邮件，{}，执行方式：{}，共 {} 步",
-        now,
-        session_note,
-        task.mode.as_zh(),
-        task.steps.len()
-    )];
+    let plan = match &task.takeover {
+        None if task.steps.is_empty()=> "补充当前恢复步骤".into(),
+        Some(request) => format!("接手第 {} 步，{}，模型 {}，强度 {}", request.step_index,
+            request.agent.map(|a| a.display_name()).unwrap_or("原执行方"),
+            request.model.as_deref().unwrap_or("沿用配置"), request.effort.as_deref().unwrap_or("沿用配置")),
+        None => format!("{}，共 {} 步", task.mode.as_zh(), task.steps.len()),
+    };
+    let mut initial_logs = vec![format!("[{now}] 收到 DISPATCH 邮件，{session_note}，执行方式：{plan}")];
     if let Some(pnote) = project_note {
         initial_logs.push(format!("[{now}] [项目匹配] {pnote}"));
     }
-    for step in &task.steps {
-        if let Some(requested) = &step.explicit_effort {
-            initial_logs.push(format!("[{now}] [推理强度] 步骤 {}（{}，模型 {}）请求 {}，映射为 {}", step.index, step.agent.display_name(), step.model.as_deref().unwrap_or("默认"), requested, step.effective_effort.as_deref().unwrap_or(requested)));
+    if let Some(request) = &task.takeover {
+        if let Some(requested) = task.steps.first().and_then(|s| s.explicit_effort.as_deref()) {
+            initial_logs.push(format!("[{now}] [推理强度] 接手第 {} 步请求 {}，映射为 {}",
+                request.step_index, requested, request.effort.as_deref().unwrap_or(requested)));
+        }
+    } else {
+        for step in &task.steps {
+            if let Some(requested) = &step.explicit_effort {
+                initial_logs.push(format!("[{now}] [推理强度] 步骤 {}（{}，模型 {}）请求 {}，映射为 {}", step.index, step.agent.display_name(), step.model.as_deref().unwrap_or("默认"), requested, step.effective_effort.as_deref().unwrap_or(requested)));
+            }
         }
     }
     if let Some(att_note) = format_dispatch_attachments_done_note(task) {
@@ -6015,17 +5963,36 @@ pub fn build_dispatch_initial_logs_and_muse_text(
     } else {
         truncate_single_line(&task.description, 300)
     };
-    let mut muse_text = format!(
-        "[{}] {}（{}，共 {} 步）",
-        task.task_id,
-        muse_summary,
-        task.mode.as_zh(),
-        task.steps.len()
-    );
-    muse_text.push_str(&format!("\n发送方式：{}{}", task.send_mode.as_zh(),
-        if task.takeover.is_some() { "；操作：接手" } else { "" }));
-    if fallback_audit.is_some() {
-        muse_text.push_str(dispatch_fallback::FALLBACK_SESSION_NOTICE);
+    let mut muse_text = format!("[{}] {}（{}）\n发送方式：{}",
+        task.task_id, muse_summary, plan, task.send_mode.as_zh());
+    if fallback_audit.is_some() || task.takeover.is_some() || task.return_files.is_some() || task.clear_return_files {
+        if let Some(audit) = fallback_audit {
+            muse_text.push_str(if audit.model_name.is_empty() {
+                "（已按邮件内容推断）"
+            } else { dispatch_fallback::FALLBACK_SESSION_NOTICE });
+            muse_text.push_str(&format!("\n{}", audit.validation_result));
+        }
+        let mut details = vec![format!("{session_note}，{plan}，{}", task.send_mode.as_zh())];
+        for step in task.steps.iter().filter(|_| task.takeover.is_none()) {
+            details.push(format!("第 {} 步由 {} 执行「{}」，模型 {}，强度 {}", step.index,
+                step.agent.display_name(), truncate_single_line(&step.instruction, 180),
+                step.model.as_deref().unwrap_or("默认"),
+                step.effective_effort.as_deref().unwrap_or(step.effort.as_cli_str())));
+        }
+        if let Some(project) = &task.project_name { details.push(format!("项目 {project}")); }
+        if let Some(files) = &task.return_files {
+            details.push(format!("返回文件 {}", match files {
+                ReturnFilesSpec::ReviewNeeded => "审查所需".into(),
+                ReturnFilesSpec::Explicit(paths) => paths.join("、"),
+            }));
+        } else if task.takeover.is_some() || task.clear_return_files {
+            details.push("返回文件 无".into());
+        }
+        for detail in details {
+            initial_logs.push(format!("[{now}] [邮件推断] {detail}"));
+            muse_text.push_str(&format!("\n{detail}"));
+        }
+        muse_text.push_str("\n如需纠正，可在本会话发送更正指令，或用同一任务编号发新邮件。");
     }
     if let Some(att_line) = agent::format_dispatch_attachments_line(&task.dispatch_attachments) {
         muse_text.push('\n');
@@ -6050,7 +6017,10 @@ pub fn record_failed_dispatch_in_state(
     }
 
     let ts = now_str();
-    let target_session_id = failed
+    let existing_session = persisted.tasks.iter().find(|t| t.task_id == failed.task_id)
+        .and_then(|t| t.session_id.as_ref())
+        .filter(|id| persisted.sessions.iter().any(|s| &s.id == *id)).cloned();
+    let target_session_id = existing_session.or_else(|| failed
         .session_name
         .as_deref()
         .map(|s| s.trim())
@@ -6061,6 +6031,12 @@ pub fn record_failed_dispatch_in_state(
                 .iter()
                 .find(|s| s.title.trim() == req_name)
                 .map(|s| s.id.clone())
+        }))
+        .or_else(|| {
+            let title = format!("{} 派发失败", failed.task_id.trim());
+            persisted.sessions.iter().find(|s| s.title == title
+                && s.messages.iter().any(|m| m.task_id.as_ref() == Some(&failed.task_id)
+                    && m.content.contains("DISPATCH 邮件解析/派发失败"))).map(|s| s.id.clone())
         })
         .unwrap_or_else(|| {
             let sid = next_session_id();
@@ -6086,8 +6062,13 @@ pub fn record_failed_dispatch_in_state(
         });
 
     let msg_content = format!(
-        "[{}] DISPATCH 邮件解析/派发失败，任务未执行\n邮件主题：{}\n失败原因：{}\n处理状态：未将该邮件标记为已处理（不会静默丢弃）；修正邮件格式重发或重启 Harness 后可重新处理。",
-        failed.task_id, failed.subject, failed.error
+        "[{}] DISPATCH 邮件解析/派发失败，任务未执行\n邮件主题：{}\n失败原因：{}\n邮件未标记为已处理。{}",
+        failed.task_id, failed.subject, failed.error,
+        if failed.sender.is_empty() { "" }
+        else if failed.error.contains("返回文件") { "请用同一发件人回复原邮件，补正所指文件的绝对路径。" }
+        else if failed.error.contains("接手人") || failed.error.contains("任务编号") || failed.error.contains("步骤编号") {
+            "请用同一发件人回复原邮件，只需说明所问的编号、人选或步号。"
+        } else { "" }
     );
     let msg = ChatMessage {
         id: next_message_id(),
@@ -6102,13 +6083,20 @@ pub fn record_failed_dispatch_in_state(
         is_queued: false,
     };
 
+    let mut new_notice = false;
     if let Some(sess) = persisted
         .sessions
         .iter_mut()
         .find(|s| s.id == target_session_id)
     {
-        sess.messages.push(msg);
-        sess.updated_at = ts.clone();
+        // Invalid mail stays retryable. Re-parsing it after restart should not duplicate
+        // the same failure notice or move the old session above new work.
+        if !sess.messages.iter().any(|m| m.sender == ChatSender::Muse
+            && m.task_id == msg.task_id && m.content == msg.content) {
+            new_notice = true;
+            sess.messages.push(msg);
+            sess.updated_at = ts.clone();
+        }
     }
 
     let mut log_lines = vec![
@@ -6129,6 +6117,14 @@ pub fn record_failed_dispatch_in_state(
         for line in audit.to_log_lines() {
             log_lines.push(format!("[{ts}] {line}"));
         }
+    }
+    // write_task_log_file replaces its file. Keep the running task's history
+    // when a follow-up cannot be parsed or the requested takeover is stale.
+    if let Some(record) = persisted.tasks.iter_mut().find(|r| r.task_id == failed.task_id) {
+        if new_notice {
+            record.logs.extend(log_lines);
+        }
+        return (target_session_id, record.logs.clone());
     }
     if !failed.body_preview.trim().is_empty() {
         log_lines.push(format!("[{ts}] 邮件正文预览:\n{}", failed.body_preview));
@@ -7619,6 +7615,23 @@ pub fn detect_local_takeover_intent(
     })
 }
 
+fn selected_review_files(output: &str, root: &Path, phone: bool) -> Vec<String> {
+    done_bundle::filter_review_paths(done_bundle::parse_gpt_selected_files(output), root)
+        .into_iter()
+        .filter(|p| {
+            let path = root.join(p);
+            path.is_file() && (!phone || path.canonicalize().is_ok_and(|p| p.starts_with(root)))
+        })
+        .collect()
+}
+
+fn review_paths(outputs: &[CompletedStepOutput], root: &Path, phone: bool) -> Vec<String> {
+    outputs.iter().rev().filter(|o| o.is_review_step)
+        .chain(outputs.iter().rev().filter(|o| !o.is_review_step && o.agent == AgentKind::Gpt))
+        .map(|o| selected_review_files(&o.output, root, phone))
+        .find(|paths| !paths.is_empty()).unwrap_or_default()
+}
+
 /// Build the full step output summary for the DONE email body without truncating content.
 /// Preserves complete step outputs (including multi-line structure) and guarantees that a
 /// dedicated review step's full verbatim conclusion line is always present.
@@ -8085,12 +8098,21 @@ pub fn resolve_local_dispatch_plan_with_history(
     history: &[ChatMessage],
     exclude_msg_id: Option<&str>,
 ) -> Result<LocalDispatchPlan, String> {
+    let broadcast = |participants: &[AgentKind], auto_routed| LocalDispatchPlan {
+        targets: participants.iter().map(|&agent| {
+            let (effective_effort, model) = router::resolve_effort_and_model(agent, None);
+            LocalTargetDecision { agent, model, effective_effort, auto_routed }
+        }).collect(),
+        disallowed_agents: Vec::new(),
+        prompt_text: content.to_string(),
+    };
     match mode_str {
         None => Ok(LocalDispatchPlan {
             targets: Vec::new(),
             disallowed_agents: Vec::new(),
             prompt_text: content.to_string(),
         }),
+        Some("All") => Ok(broadcast(&mobile::chat_participants(allowed_agents), false)),
         Some(m) if !m.eq_ignore_ascii_case("auto") => {
             let explicit =
                 parse_mode_agent(m).ok_or_else(|| format!("未知的派发成员: {m}"))?;
@@ -8163,33 +8185,9 @@ pub fn resolve_local_dispatch_plan_with_history(
                 });
             }
 
-            // 2. Collective addressing -> broadcast to all allowed agents in parallel
+            // 2. Collective addressing -> broadcast to all allowed agents.
             if has_collective_mention(content) {
-                let targets = allowed_agents
-                    .iter()
-                    .copied()
-                    .map(|agent| {
-                        let d = router::route_with_allowed(
-                            Some(agent),
-                            content,
-                            content,
-                            None,
-                            None,
-                            Some(allowed_agents),
-                        );
-                        LocalTargetDecision {
-                            agent: d.agent,
-                            model: d.model,
-                            effective_effort: d.effective_effort,
-                            auto_routed: true,
-                        }
-                    })
-                    .collect();
-                return Ok(LocalDispatchPlan {
-                    targets,
-                    disallowed_agents: Vec::new(),
-                    prompt_text: content.to_string(),
-                });
+                return Ok(broadcast(allowed_agents, true));
             }
 
             // 3. Short continuation ("继续" etc.) -> continue with the most recent allowed agent
@@ -8490,6 +8488,7 @@ mod tests {
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -8524,6 +8523,7 @@ mod tests {
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -8596,6 +8596,7 @@ mod tests {
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -8670,6 +8671,7 @@ mod tests {
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -8746,6 +8748,7 @@ mod tests {
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -8819,6 +8822,7 @@ mod tests {
             project_name: proj.map(|s| s.to_string()),
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -9117,6 +9121,7 @@ mod tests {
 
         // 1. Failed email with matching `会话：` routes directly into existing session
         let failed_match = mail::FailedDispatchEmail {
+            sender: String::new(), references: vec![], supplemented_ids: vec![], quotes: vec![],
             task_id: "T013".into(),
             subject: "[HARNESS] T013 DISPATCH".into(),
             error: "任务 T013 未解析到任何有效步骤".into(),
@@ -9155,11 +9160,13 @@ mod tests {
         assert!(reported.contains("uid:1:348"));
         assert!(reported.contains("<msg-t013@mail.gmail.com>"));
         assert!(logs.iter().any(|l| l.contains("T013")));
-        assert!(logs.iter().any(|l| l.contains("[解析兜底] 模型返回 JSON 摘要")));
+        assert!(logs.iter().any(|l| l.contains("[解析兜底] 调用记录") && l.contains("T013")));
+        assert!(logs.iter().any(|l| l.contains("[解析兜底] finish_reason=stop")));
         assert!(logs.iter().any(|l| l.contains("[解析兜底] 验证结果")));
 
         // 2. Failed email with unknown/no session creates `<task_id> 派发失败` session
         let failed_orphan = mail::FailedDispatchEmail {
+            sender: String::new(), references: vec![], supplemented_ids: vec![], quotes: vec![],
             task_id: "T099".into(),
             subject: "[HARNESS] T099 DISPATCH".into(),
             error: "无法解析步骤".into(),
@@ -9181,6 +9188,14 @@ mod tests {
         assert!(created.messages[0].content.contains("无法解析步骤"));
         assert!(!persisted.processed_email_ids.contains("uid:1:399"));
         assert!(!logs2.iter().any(|l| l.contains("[解析兜底]")));
+        reported.clear();
+        persisted.sessions.iter_mut().find(|s| s.id == sid).unwrap().updated_at = "unchanged".into();
+        record_failed_dispatch_in_state(&mut persisted, &mut reported, &failed_match, None);
+        record_failed_dispatch_in_state(&mut persisted, &mut reported, &failed_orphan, None);
+        assert_eq!(persisted.sessions.len(), 2);
+        assert!(persisted.sessions.iter().all(|s| s.messages.len() == 1));
+        assert_eq!(persisted.sessions.iter().find(|s| s.id == sid).unwrap().updated_at, "unchanged");
+        assert!(persisted.processed_email_ids.is_empty());
     }
 
     #[test]
@@ -9209,6 +9224,7 @@ mod tests {
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -9243,9 +9259,10 @@ mod tests {
             &task,
             Some(&audit),
         );
-        assert!(fb_msg.contains("（规则解析失败，已由模型兜底解析）"));
-        assert!(fb_logs.iter().any(|l| l.contains("[解析兜底] 规则解析错误")));
-        assert!(fb_logs.iter().any(|l| l.contains("[解析兜底] 模型返回 JSON 摘要")));
+        assert!(fb_msg.contains("（已使用邮件语义理解）"));
+        assert!(fb_logs.iter().any(|l| l.contains("[解析兜底] 解析背景")));
+        assert!(fb_logs.iter().any(|l| l.contains("[解析兜底] 调用记录") && l.contains("T301")));
+        assert!(fb_logs.iter().any(|l| l.contains("[解析兜底] finish_reason=stop")));
         assert!(fb_logs.iter().any(|l| l.contains("[解析兜底] 验证结果：验证通过")));
     }
 
@@ -10160,7 +10177,7 @@ mod tests {
             .unwrap()
             .formatted();
 
-        let parsed = mail::parse_dispatch_email_bytes(&raw_email, "uid:1:410").unwrap();
+        let parsed = mail::parse_explicit_protocol_email_bytes(&raw_email, "uid:1:410").unwrap();
         let mail::ParsedDispatchEmail::Task { mut task, .. } = parsed else {
             panic!("expected ParsedDispatchEmail::Task");
         };
@@ -10255,17 +10272,17 @@ mod tests {
         fs::write(temp_dir.join("data_1.csv"), b"original_1").unwrap();
         let conflict_res = save_dispatch_attachments_with_limit(
             &[
-                IncomingEmailAttachment {
+                IncomingEmailAttachment {source_email_id:"test".into(),part_index:0,
                     file_name: "data.csv".into(),
                     mime_type: "text/csv".into(),
                     data: b"incoming_2".to_vec(),
                 },
-                IncomingEmailAttachment {
+                IncomingEmailAttachment {source_email_id:"test".into(),part_index:0,
                     file_name: "run.ps1".into(),
                     mime_type: "text/plain".into(),
                     data: b"Write-Host 'ok'".to_vec(),
                 },
-                IncomingEmailAttachment {
+                IncomingEmailAttachment {source_email_id:"test".into(),part_index:0,
                     file_name: "tool.exe".into(),
                     mime_type: "application/octet-stream".into(),
                     data: b"MZtest".to_vec(),
@@ -10290,17 +10307,17 @@ mod tests {
         let cap_dir = temp_dir.join("cap_case");
         let cap_res = save_dispatch_attachments_with_limit(
             &[
-                IncomingEmailAttachment {
+                IncomingEmailAttachment {source_email_id:"test".into(),part_index:0,
                     file_name: "first.bin".into(),
                     mime_type: "application/octet-stream".into(),
                     data: vec![1u8; 60],
                 },
-                IncomingEmailAttachment {
+                IncomingEmailAttachment {source_email_id:"test".into(),part_index:0,
                     file_name: "second.bin".into(),
                     mime_type: "application/octet-stream".into(),
                     data: vec![2u8; 60],
                 },
-                IncomingEmailAttachment {
+                IncomingEmailAttachment {source_email_id:"test".into(),part_index:0,
                     file_name: "third.bin".into(),
                     mime_type: "application/octet-stream".into(),
                     data: vec![3u8; 20],
@@ -10348,6 +10365,7 @@ mod tests {
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -10409,6 +10427,7 @@ mod tests {
         let (msg, skipped) = mail::build_done_email_message_with_id(
             TEST_GMAIL_ACCOUNT,
             TEST_GMAIL_ACCOUNT,
+            &[],
             &subject,
             &body,
             &[],

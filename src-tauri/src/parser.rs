@@ -143,7 +143,7 @@ pub fn is_harness_subject(subject: &str) -> bool {
     normalize_reply_subject(subject).starts_with("[HARNESS]")
 }
 
-fn normalize_reply_subject(mut subject: &str) -> &str {
+pub(crate) fn normalize_reply_subject(mut subject: &str) -> &str {
     loop {
         subject = subject.trim();
         let Some((prefix, rest)) = subject.split_once([':', '：']) else { return subject; };
@@ -155,7 +155,7 @@ fn normalize_reply_subject(mut subject: &str) -> &str {
     }
 }
 
-fn split_key_value<'a>(line: &'a str) -> Option<(&'a str, &'a str)> {
+pub(crate) fn split_key_value<'a>(line: &'a str) -> Option<(&'a str, &'a str)> {
     let trimmed = line.trim();
     // Match known top-level field names followed by `：` or `:`
     // Note: longer prefixes like `返回文件` MUST come before `返回` and `任务编号` before `任务`.
@@ -238,12 +238,26 @@ pub(crate) fn parse_effort(raw: &str) -> Option<String> {
     }.to_owned())
 }
 
-fn strip_step_number_prefix(line: &str) -> Option<(usize, &str)> {
-    let mut s = line.trim();
-    if s.is_empty() {
-        return None;
+pub(crate) fn step_index(raw: &str) -> Option<usize> {
+    let digit = |word: &str| match word {
+        "一" => Some(1), "二" | "两" => Some(2), "三" => Some(3), "四" => Some(4),
+        "五" => Some(5), "六" => Some(6), "七" => Some(7), "八" => Some(8), "九" => Some(9),
+        _ => None,
+    };
+    if let Some((tens, ones)) = raw.split_once('十') {
+        let tens = if tens.is_empty() { 1 } else { digit(tens)? };
+        let ones = if ones.is_empty() { 0 } else { digit(ones)? };
+        return Some(10 * tens + ones);
     }
+    if raw.is_ascii() { return raw.parse().ok(); }
+    digit(raw).or_else(|| raw.chars().map(|c| match c {
+        '０'..='９' => char::from_digit(c as u32 - '０' as u32, 10).unwrap(),
+        _ => c,
+    }).collect::<String>().parse().ok())
+}
 
+fn strip_step_bullet(line: &str) -> &str {
+    let mut s = line.trim();
     // Strip optional leading markdown list bullet or bold wrapper (`- `, `* `, `• `, `**`)
     for bullet in ["- ", "* ", "• ", "· "] {
         if let Some(rest) = s.strip_prefix(bullet) {
@@ -251,7 +265,11 @@ fn strip_step_number_prefix(line: &str) -> Option<(usize, &str)> {
             break;
         }
     }
-    s = s.trim_start_matches('*').trim_start();
+    s.trim_start_matches('*').trim_start()
+}
+
+pub(crate) fn strip_step_number_prefix(line: &str) -> Option<(usize, &str)> {
+    let mut s = strip_step_bullet(line).trim_start_matches(['(', '（']).trim_start();
 
     // Strip optional Chinese/English step prefix: `步骤`, `第`, `Step` / `step`
     let mut had_word_prefix = false;
@@ -278,24 +296,26 @@ fn strip_step_number_prefix(line: &str) -> Option<(usize, &str)> {
         }
     }
 
-    let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let digit_len = s.chars().take_while(|c| c.is_ascii_digit() || ('０'..='９').contains(c)
+        || "一二三四五六七八九十两".contains(*c)).map(char::len_utf8).sum::<usize>();
     if digit_len == 0 {
         return None;
     }
-    let index = s[..digit_len].parse::<usize>().ok()?;
+    let index = step_index(&s[..digit_len])?;
+    if (line.trim_start().starts_with('第') || !had_word_prefix && "一二三四五六七八九十两".contains(s.chars().next()?))
+        && !s[digit_len..].starts_with([' ', '\t', '步', '.', '．', '、', ')', '）', ':', '：']) {
+        return None;
+    }
     let mut rest = s[digit_len..].trim_start();
     rest = rest.trim_start_matches('*').trim_start();
 
     // Strip optional trailing `步` (e.g. `第 1 步：`)
-    if had_word_prefix {
-        if let Some(after_bu) = rest.strip_prefix('步') {
-            rest = after_bu.trim_start();
-            rest = rest.trim_start_matches('*').trim_start();
-        }
+    if let Some(after_bu) = rest.strip_prefix('步') {
+        rest = after_bu.trim_start().trim_start_matches('*').trim_start();
     }
 
     // Strip separator after step number (`.`, `、`, `)`, `）`, `:`, `：`)
-    for sep in ['.', '、', ')', '）', ':', '：'] {
+    for sep in ['.', '．', '、', ')', '）', ':', '：'] {
         if let Some(stripped) = rest.strip_prefix(sep) {
             rest = stripped.trim_start();
             break;
@@ -348,30 +368,103 @@ fn strip_instruction_label<'a>(text: &'a str) -> Option<&'a str> {
     None
 }
 
-// A semicolon inside the instruction must not swallow a comma-delimited model or effort.
-fn step_segments(text: &str) -> (Vec<&str>, &'static str) {
-    let has_semicolon = text.contains(['；', ';']);
-    let mut parts = Vec::new();
-    let mut start = 0;
-    for (pos, sep) in text.match_indices(['；', ';', '，', ',']) {
-        let after = pos + sep.len();
-        let part = text[start..pos].trim();
-        if has_semicolon && matches!(sep, "，" | ",")
-            && !["模型", "推理强度"].iter().any(|label|
-                strip_label(&text[after..], label).is_some() || strip_label(part, label).is_some())
+// Byte ranges let us keep the original separators, spelling and line breaks.
+fn quote_ranges(text: &str) -> (Vec<std::ops::Range<usize>>, bool) {
+    let mut spans = Vec::new();
+    let mut open = None;
+    let mut escaped = false;
+    for (i, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if matches!(ch, '\'' | '’')
+            && text[..i].ends_with(|c: char| c.is_ascii_alphanumeric())
+            && text[i + ch.len_utf8()..].starts_with(|c: char| c.is_ascii_alphanumeric())
         {
             continue;
         }
-        if !part.is_empty() { parts.push(part); }
-        start = after;
+        if let Some((start, end)) = open {
+            if ch == end {
+                spans.push(start..i + ch.len_utf8());
+                open = None;
+            }
+            continue;
+        }
+        let end = match ch {
+            '“' => '”',
+            '‘' => '’',
+            '「' => '」',
+            '『' => '』',
+            '《' => '》',
+            '"' | '\'' | '＂' | '＇' | '`' => ch,
+            _ => continue,
+        };
+        open = Some((i, end));
     }
-    let last = text[start..].trim();
-    if !last.is_empty() { parts.push(last); }
-    (parts, if has_semicolon { "；" } else { "，" })
+    (spans, open.is_some())
 }
 
-fn parse_step_line(line: &str) -> Option<RawParsedStep> {
-    let (index, after_num) = strip_step_number_prefix(line)?;
+fn logical_lines(body: &str) -> impl Iterator<Item = &str> {
+    let mut spans = quote_ranges(body).0.into_iter().peekable();
+    let mut start = 0;
+    body.match_indices('\n').map(|(pos, _)| pos).chain(std::iter::once(body.len())).filter_map(move |pos| {
+        while spans.peek().is_some_and(|q| q.end <= pos) {
+            spans.next();
+        }
+        if spans.peek().is_some_and(|q| q.start < pos) {
+            return None;
+        }
+        let line = &body[start..pos];
+        start = pos + 1;
+        Some(line.trim())
+    })
+}
+
+// Only split at actual metadata boundaries. Punctuation inside the work stays verbatim.
+fn step_segments(text: &str) -> Vec<&str> {
+    let mut quotes = quote_ranges(text).0.into_iter().peekable();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let option = |s: &str| strip_label(s, "模型").is_some() || strip_label(s, "推理强度").is_some();
+    for (pos, sep) in text.match_indices(|c: char| c.is_whitespace() || "；;，,。．.、！？!?".contains(c)) {
+        while quotes.peek().is_some_and(|q| q.end <= pos) {
+            quotes.next();
+        }
+        if quotes.peek().is_some_and(|q| q.start <= pos) {
+            continue;
+        }
+        let after = pos + sep.len();
+        let part = text[start..pos].trim();
+        if part.is_empty() {
+            continue;
+        }
+        let delimiter = matches!(sep, "，" | "," | "；" | ";");
+        if option(&text[after..])
+            || (delimiter && option(part))
+            || ((delimiter || strip_instruction_label(&text[after..]).is_some())
+                && parse_agent_token_flexible(part).is_some())
+        {
+            parts.push(part);
+            start = after;
+        }
+    }
+    let last = text[start..].trim();
+    if !last.is_empty() {
+        parts.push(last);
+    }
+    parts
+}
+
+fn parse_step_line(line: &str, previous: usize) -> Option<RawParsedStep> {
+    let (index, after_num) = match strip_step_number_prefix(line) {
+        Some(numbered) => numbered,
+        None => (previous.checked_add(1)?, strip_step_bullet(line)),
+    };
     if index == 0 { return None; }
 
     // Format 1 (classic): `<Agent>：<instruction>，模型：...，推理强度：...`
@@ -384,7 +477,7 @@ fn parse_step_line(line: &str) -> Option<RawParsedStep> {
         let prefix = after_num[..colon_idx].trim();
         if let Some(agent_spec) = parse_agent_token_flexible(prefix) {
             let detail = after_num[colon_idx + colon_len..].trim();
-            let (parts, joiner) = step_segments(detail);
+            let parts = step_segments(detail);
 
             let mut instruction_parts = Vec::new();
             let mut model: Option<String> = None;
@@ -406,7 +499,7 @@ fn parse_step_line(line: &str) -> Option<RawParsedStep> {
                 }
             }
 
-            let instruction = instruction_parts.join(joiner).trim().to_string();
+            let instruction = instruction_parts.join("").trim().to_string();
             if !instruction.is_empty() {
                 return Some(RawParsedStep {
                     index,
@@ -421,7 +514,7 @@ fn parse_step_line(line: &str) -> Option<RawParsedStep> {
 
     // Format 2 (structured key-value, e.g. T012/T013):
     // `步骤 1：agent Gemini；做什么：盘点项目...；模型：gemini-4-neon；推理强度：高`
-    let (segments, joiner) = step_segments(after_num);
+    let segments = step_segments(after_num);
 
     let mut agent_spec: Option<ParsedStepAgent> = None;
     let mut instruction_parts: Vec<&str> = Vec::new();
@@ -451,7 +544,7 @@ fn parse_step_line(line: &str) -> Option<RawParsedStep> {
     }
 
     let agent_spec = agent_spec?;
-    let instruction = instruction_parts.join(joiner).trim().to_string();
+    let instruction = instruction_parts.join("").trim().to_string();
     if instruction.is_empty() {
         return None;
     }
@@ -468,7 +561,7 @@ fn parse_step_line(line: &str) -> Option<RawParsedStep> {
 /// Best-effort extraction of `会话：` field from a raw DISPATCH body, used to route visible error notices
 /// into the target session even when full step parsing fails.
 pub fn extract_session_name_hint(body: &str) -> Option<String> {
-    for raw_line in body.replace("\r\n", "\n").lines() {
+    for raw_line in logical_lines(body) {
         if let Some((field, value)) = split_key_value(raw_line) {
             if field == "会话" {
                 let v = value.trim();
@@ -561,42 +654,84 @@ pub(crate) fn checked_return_files(raw: &str) -> Result<Option<ReturnFilesSpec>,
     Ok(Some(ReturnFilesSpec::Explicit(paths)))
 }
 
-// A free-form dispatch can still have explicit constraints. Tier 2 must preserve them.
-#[derive(Default)]
-pub(crate) struct FallbackConstraints {
-    pub session: Option<String>,
-    pub project: Option<String>,
-    pub mode: Option<ExecutionMode>,
-    pub allowed: Option<Vec<AgentKind>>,
-    // Distinguish an omitted field from an explicit "无".
-    pub files: Option<Option<ReturnFilesSpec>>,
+// A line break immediately after an empty label does not end its value.
+// Keep quote ranges intact and number these same fragments for the model.
+pub(crate) fn mail_fragments(body: &str) -> Vec<String> {
+    let mut lines = Vec::<String>::new();
+    let mut waiting = false;
+    for line in logical_lines(body).filter(|s| !s.is_empty()) {
+        let pair = split_key_value(line);
+        if waiting && pair.is_none() && strip_step_number_prefix(line).is_none() {
+            lines.last_mut().unwrap().push_str(line);
+            waiting = false;
+            continue;
+        }
+        let value = pair.map_or(line, |(_, value)| value);
+        let step = strip_step_number_prefix(value).map_or(value, |(_, rest)| rest);
+        waiting = (value.is_empty() && !matches!(pair, Some(("步骤" | "返回文件", _))))
+            || step.split_once(['：', ':']).is_some_and(|(name, rest)| {
+                rest.trim().is_empty() && parse_agent_token_flexible(name).is_some()
+            });
+        lines.push(line.to_owned());
+    }
+    lines
 }
 
-pub(crate) fn fallback_constraints(body: &str) -> Result<FallbackConstraints, String> {
-    let mut constraints = FallbackConstraints::default();
-    let mut files = None;
-    let mut in_files = false;
-    for line in body.lines() {
-        if let Some((field, value)) = split_key_value(line) {
-            in_files = field == "返回文件";
-            match field {
-                "会话" if !value.is_empty() => constraints.session = Some(value.into()),
-                "项目" if !value.is_empty() => constraints.project = Some(value.into()),
-                "执行方式" => constraints.mode = Some(parse_execution_mode(value)?),
-                "准入" => constraints.allowed = Some(parse_allowed_agents(value).ok_or("DISPATCH 校验失败：准入列表无效")?),
-                _ => {}
-            }
-            if in_files { append_text(files.get_or_insert_with(String::new), value); }
-        } else if in_files {
-            append_text(files.get_or_insert_with(String::new), line.trim());
-        }
-    }
-    constraints.files = files.as_deref().map(checked_return_files).transpose()?;
-    Ok(constraints)
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExplicitFields {
+    pub lines: Vec<String>,
+    pub closed_control: bool,
+    pub balanced: bool,
+}
+
+pub(crate) fn extract_explicit_fields(subject: &str, body: &str) -> ExplicitFields {
+    let lines = mail_fragments(body);
+    let balanced = !quote_ranges(body).1;
+    let id = parse_dispatch_subject(subject);
+    let closed_control = balanced && id.as_ref().is_some_and(|id| subject == format!("[HARNESS] {id} DISPATCH"))
+        && lines.iter().any(|line| split_key_value(line) == Some(("操作","接手")))
+        && body.lines().map(str::trim).filter(|s| !s.is_empty()).all(|line| match split_key_value(line) {
+            Some(("返回文件", v)) => matches!(v.to_ascii_lowercase().as_str(),"无"|"none"|"审查所需"|"review"|"review_needed"),
+            Some(("任务编号",v)) => Some(v) == id.as_deref(),
+            Some(("接手步骤"|"操作"|"接手Agent"|"推理强度"|"发送方式"|"执行方式"|"准入",v)) => !v.is_empty(),
+            _ => false,
+        });
+    ExplicitFields { lines, balanced, closed_control }
+}
+
+pub(crate) fn explicit_step(line:&str)->Option<TaskStep>{
+    parse_step_line(line,0).map(|raw|resolve_step(raw,"",None))
+}
+
+fn resolve_step(raw:RawParsedStep,desc_ctx:&str,allowed:Option<&[AgentKind]>)->TaskStep{
+let explicit = match raw.agent_spec {
+    ParsedStepAgent::Explicit(kind) => Some(kind),
+    ParsedStepAgent::Auto => None,
+};
+let decision = router::route_dispatch_with_allowed(
+    explicit,
+    &raw.instruction,
+    desc_ctx,
+    raw.model.as_deref(),
+    raw.effort.as_deref(),
+    allowed,
+);
+TaskStep {
+    index: raw.index,
+    agent: decision.agent,
+    instruction: raw.instruction,
+    model: decision.model,
+    effort: raw.effort.as_deref().map(EffortLevel::from_protocol).unwrap_or(EffortLevel::Medium),
+    effective_effort: decision.effective_effort,
+    auto_routed: decision.auto_routed,
+    explicit_model: raw.model.as_deref().and_then(router::dispatch_model).map(str::to_owned),
+    explicit_effort: raw.effort,
+}
 }
 
 fn push_step(steps: &mut Vec<RawParsedStep>, line: &str) -> Result<(), String> {
-    let step = parse_step_line(line)
+    let step = parse_step_line(line, steps.last().map_or(0, |step| step.index))
         .ok_or_else(|| format!("DISPATCH 校验失败：步骤格式、Agent 或推理强度有误（{line}）"))?;
     if steps.last().is_some_and(|prev| prev.index >= step.index) {
         return Err("DISPATCH 校验失败：步骤编号必须为递增正整数，不能重复".into());
@@ -633,7 +768,7 @@ pub fn parse_dispatch_body(
     let mut active_field: Option<&str> = None;
     let mut seen = std::collections::HashSet::new();
 
-    for raw_line in body.replace("\r\n", "\n").lines() {
+    for raw_line in logical_lines(body) {
         let line = raw_line.trim_end();
         if line.trim().is_empty() {
             continue;
@@ -722,36 +857,7 @@ pub fn parse_dispatch_body(
     let steps: Vec<TaskStep> = raw_steps
         .into_iter()
         .map(|raw| {
-            let explicit = match raw.agent_spec {
-                ParsedStepAgent::Explicit(kind) => Some(kind),
-                ParsedStepAgent::Auto => None,
-            };
-            // For single-step tasks include task description; for multi-step tasks route each step by its own text
-            // so a combined description like "实现并验收" doesn't misroute coding steps to GPT.
-            let desc_ctx = if is_single_step {
-                description.as_str()
-            } else {
-                ""
-            };
-            let decision = router::route_dispatch_with_allowed(
-                explicit,
-                &raw.instruction,
-                desc_ctx,
-                raw.model.as_deref(),
-                raw.effort.as_deref(),
-                allowed_agents.as_deref(),
-            );
-            TaskStep {
-                index: raw.index,
-                agent: decision.agent,
-                instruction: raw.instruction,
-                model: decision.model,
-                effort: raw.effort.as_deref().map(EffortLevel::from_protocol).unwrap_or(EffortLevel::Medium),
-                effective_effort: decision.effective_effort,
-                auto_routed: decision.auto_routed,
-                explicit_model: raw.model,
-                explicit_effort: raw.effort,
-            }
+            resolve_step(raw, if is_single_step {&description} else {""}, allowed_agents.as_deref())
         })
         .collect();
 
@@ -774,7 +880,7 @@ pub fn parse_dispatch_body(
         if !steps.is_empty() { return Err("接手邮件不应包含普通步骤，请用接手步骤指定原步骤编号".into()); }
         Some(crate::models::EmailTakeover {
             step_index: takeover_step.ok_or("接手邮件缺少 接手步骤")?,
-            agent: takeover_agent, model: takeover_model, effort: takeover_effort,
+            agent: takeover_agent, model: takeover_model.as_deref().and_then(router::dispatch_model).map(str::to_owned), effort: takeover_effort,
         })
     } else { None };
 
@@ -797,6 +903,7 @@ pub fn parse_dispatch_body(
         session_name,
         project_name,
         allowed_agents,
+        clear_return_files: seen.contains("返回文件") && return_files.is_none(),
         return_files,
         raw_attachments: Vec::new(),
         dispatch_attachments: Vec::new(),

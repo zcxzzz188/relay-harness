@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as native } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 interface Account {
@@ -62,17 +62,20 @@ interface PoolView {
   gemini_usage: Usage | null;
 }
 
-interface RowResult { success?: boolean; detail: string }
+interface RowResult { success?: boolean; detail: string; code?: string }
 const STATUS = { not_logged_in: "未登录", available: "可用", exhausted: "额度耗尽", disabled: "已禁用" };
 
-export function CodexAccountsSettings() {
+export function CodexAccountsSettings({remoteInvoke}:{remoteInvoke?:typeof native}) {
+  const invoke=remoteInvoke??native;
   const [pool, setPool] = useState<PoolView | null>(null);
   const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [querying, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, RowResult>>({});
   const [message, setMessage] = useState("");
   const busyRef = useRef(false);
+  const savingRef = useRef(false);
   const mounted = useRef(true);
   const revision = useRef(0);
   const quotaDialog = useRef<HTMLDialogElement>(null);
@@ -84,8 +87,10 @@ export function CodexAccountsSettings() {
     quotaDialog.current?.showModal();
   }
 
+  const reading = useRef(false);
   const refresh = useCallback(async (official = false) => {
-    if (busyRef.current) return;
+    if (busyRef.current || savingRef.current || reading.current) return;
+    reading.current = true;
     if (official) { busyRef.current = true; setBusy(true); }
     const request = ++revision.current;
     try {
@@ -94,17 +99,18 @@ export function CodexAccountsSettings() {
     } catch (err) {
       if (mounted.current && request === revision.current) setMessage(String(err));
     } finally {
+      reading.current = false;
       if (official) { busyRef.current = false; if (mounted.current) setBusy(false); }
     }
   }, []);
 
   useEffect(() => {
-    mounted.current = true;
-    void refresh(true);
-    const timer = window.setInterval(() => void refresh(), 5000);
     let active = true;
+    mounted.current = true;
+    void refresh().then(() => { if (active) void refresh(true); });
+    const timer = window.setInterval(() => void refresh(), 5000);
     let stopFocus: (() => void) | undefined;
-    void getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+    if(!remoteInvoke) void getCurrentWindow().onFocusChanged(({ payload: focused }) => {
       if (focused) void refresh(true);
     }).then((stop) => { if (active) stopFocus = stop; else stop(); })
       .catch((err) => { if (active) setMessage(String(err)); });
@@ -118,10 +124,10 @@ export function CodexAccountsSettings() {
   }, [refresh]);
 
   async function change(action: Record<string, unknown>) {
-    if (busyRef.current) return;
-    busyRef.current = true;
+    if (savingRef.current || (busyRef.current && action.type !== "enable")) return;
+    savingRef.current = true;
     revision.current += 1;
-    setBusy(true);
+    setSaving(true);
     setMessage("");
     try {
       const view = await invoke<PoolView>("codex_account_pool", { action, revision: pool?.revision });
@@ -133,23 +139,26 @@ export function CodexAccountsSettings() {
     } catch (err) {
       if (mounted.current) setMessage(String(err));
     } finally {
-      busyRef.current = false;
-      if (mounted.current) setBusy(false);
+      savingRef.current = false;
+      if (mounted.current) setSaving(false);
     }
   }
 
-  async function accountAction(account: Account, action: "login" | "probe") {
-    if (busyRef.current) return;
+  async function accountAction(account: Account, action: "login" | "device" | "probe") {
+    if (busyRef.current || savingRef.current || !account.enabled) return;
     busyRef.current = true;
     revision.current += 1;
     setBusy(true);
     if (action === "probe") setProbing(account.name);
-    setResults((prev) => ({ ...prev, [account.name]: { detail: action === "probe" ? "正在验证…" : "正在打开登录终端…" } }));
+    setResults((prev) => ({ ...prev, [account.name]: { detail: action === "probe" ? "正在验证…" : action === "device" ? "正在申请设备码…" : "正在打开登录终端…" } }));
     try {
       let result: RowResult;
-      if (action === "login") {
+      if (action === "device") {
+        const code = await invoke<string>("start_codex_device_login", { name: account.name });
+        result = { code, detail:"请在手机浏览器输入下方一次性设备码，完成授权后返回。请勿转发设备码。" };
+      } else if (action === "login") {
         await invoke("start_codex_account_login", { name: account.name });
-        result = { detail: "已打开登录终端，请在浏览器完成授权；登录后状态会自动刷新。" };
+        result = { detail: "已在电脑打开登录终端，请在电脑浏览器完成授权；登录后状态会自动刷新。" };
       } else {
         result = await invoke<RowResult>("probe_codex_account", { name: account.name });
       }
@@ -162,13 +171,16 @@ export function CodexAccountsSettings() {
     }
   }
 
+  const busy = querying || saving;
   return (
     <section className="ag-card" aria-label="Codex 账号池" aria-busy={busy}>
       <div className="account-pool-header">
         <div><div className="section-title">Codex 账号池</div><p className="codex-account-summary" role="status">可用 {pool?.available_count ?? "…"} 个 / 共 {pool?.total_count ?? "…"} 个</p></div>
-        <div className="account-pool-toolbar"><button type="button" disabled={busy} onClick={() => void refresh(true)}>{busy ? "查询中…" : "刷新用量"}</button><button type="button" className="ag-btn-primary" disabled={busy} onClick={() => { setMessage(""); addDialog.current?.showModal(); }}>＋ 添加账号</button></div>
+        <div className="account-pool-toolbar"><button type="button" disabled={busy} onClick={() => void refresh(true)}>{querying ? "查询中…" : "刷新用量"}</button><button type="button" className="ag-btn-primary" disabled={busy} onClick={() => { setMessage(""); addDialog.current?.showModal(); }}>＋ 添加账号</button></div>
       </div>
       {pool?.next_session && <p className="settings-hint" role="status">新会话首选 {pool.next_session}</p>}
+      {pool && pool.accounts.length > 0 && pool.accounts.every(a => !a.enabled) &&
+        <p className="codex-account-error" role="alert">Codex 账号已全部禁用，请先解禁至少一个账号。</p>}
       <p className="settings-hint">新会话优先选择 5 小时和周额度均剩余 100% 的账号，其次选择 5 小时剩余 100% 且周额度剩余较多的账号。其余账号先比周额度，再比 5 小时额度，剩余多的优先。同级同额按列表顺序选择。验证可用会发起一次简短模型请求。</p>
       {pool === null ? <p>正在读取账号池…</p> : pool.accounts.length === 0 ? <p>尚未配置账号，请点击“添加账号”。</p> : null}
       <ul className="codex-account-list">
@@ -182,10 +194,19 @@ export function CodexAccountsSettings() {
             </button>
             <UsageDetails usage={account.official_usage} />
             <div className="form-actions">
-              <button type="button" className="ag-btn-primary" disabled={busy} onClick={() => void accountAction(account, "login")}>{account.logged_in ? "重新登录" : "登录"}</button>
-              <button type="button" disabled={busy || !account.logged_in} onClick={() => void accountAction(account, "probe")}>{probing === account.name ? "验证中…" : "验证可用"}</button>
+              <button type="button" disabled={saving} aria-label={`${account.enabled ? "禁用" : "解禁"} ${account.name}`}
+                onClick={() => void change({ type: "enable", name: account.name, enabled: !account.enabled })}>
+                {account.enabled ? "禁用" : "解禁"}
+              </button>
+              {remoteInvoke && <button type="button" className="ag-btn-primary" disabled={busy || !account.enabled} onClick={() => void accountAction(account, "device")}>手机授权</button>}
+              <button type="button" className="ag-btn-primary" disabled={busy || !account.enabled} onClick={() => void accountAction(account, "login")}>{remoteInvoke ? "电脑登录" : account.logged_in ? "重新登录" : "登录"}</button>
+              <button type="button" disabled={busy || !account.enabled || !account.logged_in} onClick={() => void accountAction(account, "probe")}>{probing === account.name ? "验证中…" : "验证可用"}</button>
             </div>
-            {results[account.name] && <p role="status" className={results[account.name].success === false ? "codex-account-error" : "settings-hint"}>{results[account.name].detail}</p>}
+            {account.enabled && results[account.name] && <p role="status" className={results[account.name].success === false ? "codex-account-error" : "settings-hint"}>{results[account.name].detail}</p>}
+            {account.enabled && results[account.name]?.code && <div className="form-actions">
+              <strong>{results[account.name].code}</strong>
+              <button type="button" onClick={()=>void native("open_device_login").catch(e=>setMessage(String(e)))}>打开 OpenAI 授权页</button>
+            </div>}
             <button type="button" className="account-manage-trigger" aria-label={`管理 ${account.name}`} onClick={() => showQuota(account.name, "Codex")}>管理账号 ↗</button>
           </li>
         ))}
@@ -206,7 +227,7 @@ export function CodexAccountsSettings() {
             <div key={account.name} className="account-management">
               <h3>账号操作</h3>
               <div className="account-actions">
-              <label><input type="checkbox" checked={account.enabled} disabled={busy}
+              <label><input type="checkbox" checked={account.enabled} disabled={saving}
                 onChange={(e) => void change({ type: "enable", name: account.name, enabled: e.target.checked })} /> 启用</label>
               <button type="button" disabled={busy || index === 0} onClick={() => void change({ type: "move", name: account.name, delta: -1 })} aria-label={`上移 ${account.name}`}>上移</button>
               <button type="button" disabled={busy || index === pool.accounts.length - 1} onClick={() => void change({ type: "move", name: account.name, delta: 1 })} aria-label={`下移 ${account.name}`}>下移</button>

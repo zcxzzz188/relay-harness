@@ -174,6 +174,12 @@ pub mod transport {
         Detail,
         Results,
         Catalog,
+        Overview,
+        File,
+        Message,
+        Correct,
+        Interrupt,
+        Approval,
         Dispatch,
         Pause,
         Resume,
@@ -184,6 +190,7 @@ pub mod transport {
         AccountChange,
         ModelChange,
         UsageRefresh,
+        Workspace,
     }
 
     #[derive(Serialize, Deserialize, Default)]
@@ -390,7 +397,16 @@ impl TaskQuery {
         let mut params = Params::default();
         let mut headers = Headers::default();
         let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
-        let op = if self.operation.is_empty() {
+        let op = if self.operation == "file" {
+            if !hex(&self.id, 64) || !hex(&self.key, 64) || self.cursor.parse::<u64>().is_err()
+                || [&self.batch,&self.status,&self.project,&self.task,&self.etag,&self.revision,&self.payload].iter().any(|s|!s.is_empty()) {
+                return None;
+            }
+            params.id = self.id;
+            params.key = self.key;
+            params.cursor = self.cursor;
+            Op::File
+        } else if self.operation.is_empty() {
             if !self.key.is_empty()
                 || !self.revision.is_empty()
                 || !self.payload.is_empty()
@@ -450,6 +466,7 @@ impl TaskQuery {
                 {
                     match name {
                         "catalog" => Op::Catalog,
+                        "overview" => Op::Overview,
                         "accounts" => Op::Accounts,
                         "models" => Op::Models,
                         _ => return None,
@@ -459,6 +476,7 @@ impl TaskQuery {
                     headers.key = self.key;
                     if self.id.is_empty() && self.revision.is_empty() {
                         match name {
+                            "workspace" => Op::Workspace,
                             "dispatch" => Op::Dispatch,
                             "usage-refresh" => Op::UsageRefresh,
                             _ => return None,
@@ -479,6 +497,10 @@ impl TaskQuery {
                             }
                             params.id = self.id;
                             match name {
+                                "message" => Op::Message,
+                                "correct" => Op::Correct,
+                                "interrupt" => Op::Interrupt,
+                                "approval" => Op::Approval,
                                 "pause" => Op::Pause,
                                 "resume" => Op::Resume,
                                 "takeover" => Op::Takeover,
@@ -505,9 +527,17 @@ pub struct TaskPage {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum TaskData {
+    Workspace { workspace: String, more: bool, waiting: bool, total: Option<u64> },
+    File {
+        chunk: String,
+        offset: u64,
+        total: u64,
+        key: String,
+    },
     Accounts {
         revision: String,
         accounts: Vec<Account>,
+        settings: Option<BasicSettings>,
         candidate: Option<String>,
         reason: String,
         gemini: Option<OfficialUsage>,
@@ -544,6 +574,18 @@ enum TaskData {
     },
 }
 
+#[derive(Serialize, Deserialize)]
+struct BasicSettings {
+    permission: String,
+    poll: u64,
+    messages: usize,
+    kb: usize,
+    percent: usize,
+    projects: usize,
+    sessions: usize,
+    mail: bool,
+    polling: String,
+}
 #[derive(Serialize, Deserialize)]
 struct Account {
     id: String,
@@ -594,6 +636,11 @@ struct TaskItem {
     at: i64,
     note: String,
     summary: Option<String>,
+    title: Option<String>,
+    mode: Option<String>,
+    live_key: Option<String>,
+    approvals: Option<Vec<Approval>>,
+    progress: Option<(usize,usize)> ,
     quota: Option<WaitTimes>,
     runs: Vec<Run>,
     delivery: Option<String>,
@@ -647,6 +694,25 @@ struct Run {
     agent: String,
     seconds: u64,
     approval: bool,
+    model: Option<String>,
+    effort: Option<String>,
+    events: Option<Vec<RunEvent>>,
+}
+#[derive(Serialize, Deserialize)]
+struct Approval {
+    key: String,
+    step: usize,
+    agent: String,
+    tool: String,
+    summary: String,
+    detail: String,
+}
+#[derive(Serialize, Deserialize)]
+struct RunEvent {
+    status: String,
+    title: String,
+    at: String,
+    duration: Option<u64>,
 }
 #[derive(Serialize, Deserialize)]
 struct Step {
@@ -668,12 +734,16 @@ struct TaskText {
 }
 #[derive(Serialize, Deserialize)]
 struct TaskFile {
+    key: Option<String>,
     name: String,
     size: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DesktopMeta {
+    // Task detail key, state and opaque transition key. Never send prompt text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<Vec<(String, String, String)>>,
     pub desktop_version: String,
     pub protocol_major: u16,
     pub instance_id: String,
@@ -890,6 +960,7 @@ mod tests {
     #[test]
     fn protocol_mismatch_takes_precedence_over_release_version() {
         let mut meta = DesktopMeta {
+            alerts: None,
             desktop_version: env!("CARGO_PKG_VERSION").into(),
             protocol_major: PROTOCOL_MAJOR,
             instance_id: "test".into(),

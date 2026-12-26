@@ -14,12 +14,12 @@ body {
   display: flex;
   flex-direction: column;
 }
-header, nav {
+.mobile-shell header, .mobile-shell nav {
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
-header { padding: 20px; font-size: 21px; }
+.mobile-shell header { padding: 20px; font-size: 21px; }
 .status {
   padding: 3px 12px;
   border-radius: 20px;
@@ -27,35 +27,47 @@ header { padding: 20px; font-size: 21px; }
   color: #485972;
   font-size: 14px;
 }
-main { margin: auto 0; text-align: center; padding: 24px 20px 48px; }
+.mobile-shell main { margin: auto 0; text-align: center; padding: 24px 20px 48px; }
 .devices {
   width: min(62%, 224px);
   stroke: #315d9f;
   stroke-width: 3;
   stroke-linecap: round;
 }
-h1 { font-size: 26px; margin: 20px 0 8px; }
-p { font-size: 15px; color: #54657e; margin: 0 0 28px; }
-button { border: 0; background: none; font: inherit; }
-main button {
+.mobile-shell h1 { font-size: 26px; margin: 20px 0 8px; }
+.mobile-shell p { font-size: 15px; color: #54657e; margin: 0 0 28px; }
+.mobile-shell button { border: 0; background: none; font: inherit; }
+.mobile-shell main button {
   border-radius: 12px;
   width: min(100%, 300px);
   min-height: 48px;
   background: #dde6f3;
   color: #536581;
 }
-main button:not(:disabled) { color: #fff; background: #23559f; }
-main button + button { margin-top: 10px; }
+.mobile-shell main button:not(:disabled) { color: #fff; background: #23559f; }
+.mobile-shell main button + button { margin-top: 10px; }
 .check-code { display: block; margin: 10px 0; font-size: 22px; letter-spacing: 2px; }
-small { display: block; margin-top: 14px; color: #62728b; }
-nav {
+.mobile-shell small { display: block; margin-top: 14px; color: #62728b; }
+.mobile-shell main button.check-update:not(:disabled) {
+  width: auto;
+  padding: 0 12px;
+  color: #23559f;
+  background: transparent;
+}
+.mobile-shell nav { position: sticky; bottom: 0; z-index: 2; }
+.mobile-shell nav button:not(:disabled) { color: #194f9b; }
+.mobile-shell nav button:disabled { opacity: .58; }
+.mobile-shell header .return-chat { font-size: 16px; color: #23559f; min-height: 44px; }
+#connect button.secondary:not(:disabled) { color:#23559f; background:transparent; width:auto; padding:0 12px; }
+#connect {padding: 12px 20px 22px;}
+.mobile-shell nav {
   background: white;
   border-top: 1px solid #dfe5ed;
   padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
   font-size: 14px;
 }
-nav > * { flex: 1; text-align: center; line-height: 44px; color: #718096; }
-nav a {
+.mobile-shell nav > * { flex: 1; text-align: center; line-height: 44px; color: #718096; }
+.mobile-shell nav a {
   background: #e6effe;
   color: #194f9b;
   font-weight: 600;

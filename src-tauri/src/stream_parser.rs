@@ -652,6 +652,7 @@ pub struct StreamParseState {
     pub final_response: Option<String>,
     pub last_assistant_text: Option<String>,
     pub saw_result_event: bool,
+    pub codex_turn_completed: bool,
     pub is_error_result: bool,
 }
 
@@ -682,7 +683,11 @@ pub fn handle_codex_exec_json_line<F>(
     }
 
     let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if ev_type == "turn.failed" || (state.codex_turn_completed && ev_type == "error") {
+        state.is_error_result = true;
+    }
     if ev_type == "turn.completed" {
+        state.codex_turn_completed = true;
         let reasoning_tokens = val
             .get("usage")
             .and_then(|u| u.get("reasoning_output_tokens"))

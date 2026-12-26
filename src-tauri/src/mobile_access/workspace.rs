@@ -1,0 +1,585 @@
+//! Desktop operations over the existing paired channel. A transfer is bound to
+//! one device and its grants. Data larger than a transport frame stays in memory.
+use super::*;
+use crate::{codex_accounts::PoolAction, desktop, models::*, runner::AppController};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use std::collections::HashMap;
+use tauri::Manager;
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "cmd",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub(super) enum Command {
+    GetSnapshot,
+    Dispatch { key: String, payload: String },
+    OpenAttachment { file_path: String },
+    TaskLogs {
+        batch: String,
+    },
+    GetSessionMessages {
+        session_id: String,
+    },
+    SaveSettings {
+        config: AppConfig,
+        fields: Option<Vec<String>>,
+    },
+    GetModelSettings {
+        refresh: bool,
+    },
+    SaveModelSettings {
+        revision: String,
+        selections: HashMap<String, AgentModelSelection>,
+        semantic_router: Option<SemanticRouterConfig>,
+        watchdog_enabled: Option<bool>,
+        llm_parser_fallback_enabled: Option<bool>,
+    },
+    CodexAccountPool {
+        action: Option<PoolAction>,
+        refresh: Option<bool>,
+        revision: Option<String>,
+    },
+    StartCodexDeviceLogin { name: String },
+    StartCodexAccountLogin {
+        name: String,
+    },
+    ProbeCodexAccount {
+        name: String,
+    },
+    AddProject {
+        path: String,
+        name: Option<String>,
+    },
+    RenameProject {
+        project_id: String,
+        name: String,
+    },
+    DeleteProject {
+        project_id: String,
+    },
+    SetSessionProject {
+        session_id: String,
+        project_id: Option<String>,
+    },
+    DeleteSession {
+        session_id: String,
+    },
+    ReadAttachmentDataUrl {
+        file_path: String,
+    },
+    SendChatMessage {
+        session_id: Option<String>,
+        new_session_title: Option<String>,
+        new_session_allowed_agents: Option<Vec<AgentKind>>,
+        new_session_project_id: Option<String>,
+        content: String,
+        selected_agent: Option<String>,
+        attachments: Option<Vec<AttachmentUpload>>,
+        chat_options: Option<crate::runner::mobile::ChatOptions>,
+    },
+    RespondApproval {
+        request_id: String,
+        approved: bool,
+    },
+    InterruptSession {
+        session_id: String,
+    },
+    StopQuotaRecovery {
+        session_id: String,
+        task_id: String,
+        cancel: bool,
+    },
+    TakeoverPausedTask {
+        session_id: String,
+        task_id: String,
+        target: PauseTarget,
+        agent: AgentKind,
+        model_override: Option<String>,
+        effort_override: Option<String>,
+        extra_instruction: Option<String>,
+    },
+    MobileAccess {
+        command: Manage,
+    },
+}
+
+const MASK: &str = "••••••••";
+fn protect(cfg: &mut AppConfig) {
+    for secret in [&mut cfg.gmail_app_password, &mut cfg.deepseek_api_key] {
+        if !secret.is_empty() {
+            *secret = MASK.into();
+        }
+    }
+}
+fn preserve(cfg: &mut AppConfig, old: &AppConfig) {
+    if cfg.gmail_app_password == MASK {
+        cfg.gmail_app_password.clone_from(&old.gmail_app_password)
+    }
+    if cfg.deepseek_api_key == MASK {
+        cfg.deepseek_api_key.clone_from(&old.deepseek_api_key)
+    }
+}
+
+fn merge_config(mut config: AppConfig, old: &AppConfig, fields: Option<Vec<String>>) -> Result<AppConfig, String> {
+    preserve(&mut config, old);
+    let Some(fields) = fields else { return Ok(config) };
+    let mut merged = json!(old);
+    let proposed = json!(config);
+    for key in fields {
+        if let Some(value) = proposed.get(&key) {
+            merged[key] = value.clone();
+        }
+    }
+    serde_json::from_value(merged).map_err(|_| "配置格式错误".into())
+}
+
+fn snapshot(mut snap: AppSnapshot, permissions: &[String]) -> Value {
+    // The desktop pause panel needs completed step numbers, not a second
+    // copy of every response, input attachment and accumulated process log.
+    for item in &mut snap.tasks {
+        let p = &mut item.paused_state;
+        p.collected_events.clear();
+        p.notes.clear();
+        p.task.reply_to.clear();
+        p.task.email_id.clear();
+        p.task.dispatch_attachments.clear();
+        p.task.requirements.clear();
+        p.task.expected_return.clear();
+        p.failure_reason = tasks::clean(&snap.config, &p.failure_reason);
+        for step in &mut p.task.steps {
+            step.instruction = tasks::clean(&snap.config, &step.instruction);
+        }
+        for output in &mut p.completed_outputs {
+            output.output.clear()
+        }
+    }
+    for run in &mut snap.live_runs {
+        for event in &mut run.events {
+            event.title = tasks::clean(&snap.config, &event.title);
+            event.detail = event.detail.as_ref().map(|d| tasks::clean(&snap.config, d));
+        }
+    }
+    if permissions.iter().any(|s| s == "accounts") {
+        protect(&mut snap.config);
+    } else {
+        snap.poller_status = tasks::clean(&snap.config, &snap.poller_status);
+        snap.config = AppConfig::default();
+    }
+    let mut value = json!(snap);
+    value["chat_options"] = json!(true);
+    value
+}
+
+impl Command {
+    pub(super) fn scopes(&self, permissions: &[String]) -> &'static [&'static str] {
+        use Command::*;
+        match self {
+            GetModelSettings { .. } if !permissions.iter().any(|s| s == "accounts") => &["tasks"],
+            MobileAccess {
+                command:
+                    Manage::Pair
+                    | Manage::Decide { .. }
+                    | Manage::RemotePair
+                    | Manage::RemoteDecide { .. },
+            } => &["tasks", "accounts"],
+            GetSnapshot | GetSessionMessages { .. } | ReadAttachmentDataUrl { .. } | OpenAttachment { .. } | TaskLogs { .. } => &["view"],
+            SaveSettings { .. }
+            | GetModelSettings { .. }
+            | SaveModelSettings { .. }
+            | CodexAccountPool { .. }
+            | StartCodexDeviceLogin { .. }
+            | StartCodexAccountLogin { .. }
+            | ProbeCodexAccount { .. }
+            | MobileAccess { .. } => &["accounts"],
+            _ => &["tasks"],
+        }
+    }
+
+    pub(super) async fn run(
+        self,
+        app: Option<tauri::AppHandle>,
+        source: std::sync::Weak<Mutex<crate::runner::SharedInner>>,
+        permissions: &[String],
+    ) -> Result<Value, String> {
+        use Command::*;
+        if let TaskLogs { batch } = &self {
+            let inner = source.upgrade().ok_or("任务列表不可用")?;
+            let g = inner.lock().map_err(|_| "无法读取任务")?;
+            let t = g
+                .persisted
+                .tasks
+                .iter()
+                .find(|t| t.batches.iter().any(|b| b.id == *batch))
+                .ok_or("任务不存在")?;
+            return Ok(json!(t
+                .logs
+                .iter()
+                .map(|s| tasks::clean(&g.config, s))
+                .collect::<Vec<_>>()));
+        }
+        if let GetSnapshot | GetSessionMessages { .. } = &self {
+            let state = source.upgrade().ok_or("工作区不可用")?;
+            let g = state.lock().map_err(|_| "工作区不可用")?;
+            if let GetSessionMessages { session_id } = &self {
+                let mut messages = g.notice_view().sessions.iter().find(|s| s.id == *session_id)
+                    .map(|s| s.messages.clone()).unwrap_or_default();
+                for message in &mut messages {
+                    message.content = tasks::clean(&g.config, &message.content);
+                    for event in &mut message.process_events {
+                        event.title = tasks::clean(&g.config, &event.title);
+                        event.detail = event.detail.as_ref().map(|d| tasks::clean(&g.config, d));
+                    }
+                }
+                return Ok(json!(messages));
+            }
+            let ctrl = app.as_ref().and_then(|app| app.try_state::<AppController>());
+            let mut value = snapshot(AppController::state_snapshot(&g, true, |id|
+                ctrl.as_ref().map_or(0, |c| c.session_locks.queued_count(id))), permissions);
+            value["alerts"] = json!(tasks::task_alerts(&g, 64));
+            return Ok(value);
+        }
+        let app = app.ok_or("桌面尚未启动")?;
+        let c = app.try_state::<AppController>().ok_or("桌面正在初始化")?;
+        c.require_task_writer()?;
+        let snap = |s| snapshot(s, permissions);
+        Ok(match self {
+            TaskLogs { .. } | GetSnapshot | GetSessionMessages { .. } | Dispatch { .. } | OpenAttachment { .. } => unreachable!(),
+            SaveSettings { config, fields } => snap(c.edit_config(|old| merge_config(config, old, fields))?),
+            GetModelSettings { refresh } => json!(c.get_model_settings(refresh).await),
+            SaveModelSettings {
+                revision,
+                selections,
+                semantic_router,
+                watchdog_enabled,
+                llm_parser_fallback_enabled,
+            } => json!(c.save_model_settings(
+                &revision,
+                selections,
+                semantic_router,
+                watchdog_enabled,
+                llm_parser_fallback_enabled
+            )?),
+            CodexAccountPool {
+                action,
+                refresh,
+                revision,
+            } => json!(desktop::codex_account_pool(c, action, refresh, revision).await?),
+            StartCodexDeviceLogin { name } => {
+                json!(crate::codex_accounts::AccountStore::current().device_login(&name).await?)
+            }
+            StartCodexAccountLogin { name } => {
+                desktop::start_codex_account_login(name).await?;
+                Value::Null
+            }
+            ProbeCodexAccount { name } => json!(desktop::probe_codex_account(c, name).await?),
+            AddProject { path, name } => snap(c.add_project(path, name)?),
+            RenameProject { project_id, name } => snap(c.rename_project(&project_id, name)?),
+            DeleteProject { project_id } => snap(c.delete_project(&project_id)?),
+            SetSessionProject {
+                session_id,
+                project_id,
+            } => snap(c.set_session_project(&session_id, project_id)?),
+            DeleteSession { session_id } => snap(c.delete_session(&session_id)?),
+            ReadAttachmentDataUrl { file_path } => {
+                json!(desktop::read_attachment_data_url(file_path)?)
+            }
+            SendChatMessage {
+                session_id,
+                new_session_title,
+                new_session_allowed_agents,
+                new_session_project_id,
+                content,
+                selected_agent,
+                attachments,
+                chat_options,
+            } => {
+                let r = c.send_user_chat(
+                    session_id,
+                    new_session_title,
+                    new_session_allowed_agents,
+                    new_session_project_id,
+                    content,
+                    selected_agent,
+                    attachments.unwrap_or_default(),
+                    Some(chat_options.unwrap_or_default()),
+                )?;
+                json!({"session_id":r.session_id,"snapshot":snap(r.snapshot)})
+            }
+            RespondApproval {
+                request_id,
+                approved,
+            } => {
+                c.respond_approval(&request_id, approved)?;
+                Value::Null
+            }
+            InterruptSession { session_id } => snap(c.interrupt_session(&session_id)?),
+            StopQuotaRecovery {
+                session_id,
+                task_id,
+                cancel,
+            } => snap(c.stop_quota_recovery(&session_id, &task_id, cancel)?),
+            TakeoverPausedTask {
+                session_id,
+                task_id,
+                target,
+                agent,
+                model_override,
+                effort_override,
+                extra_instruction,
+            } => snap(c.takeover_paused_task(
+                session_id,
+                task_id,
+                target,
+                agent,
+                model_override,
+                effort_override,
+                extra_instruction,
+            )?),
+            MobileAccess { command } => {
+                let service = app.state::<super::MobileAccess>();
+                if matches!(command, Manage::RemotePair) {
+                    let rx = service
+                        .0
+                        .lock()
+                        .map_err(|_| "手机访问不可用")?
+                        .remote_qr(Arc::new(|| {}))?;
+                    tokio::time::timeout(Duration::from_secs(9), rx)
+                        .await
+                        .map_err(|_| "登记超时，请重试")?
+                        .map_err(|_| "登记已中断，请重新生成")?
+                } else {
+                    service.manage(command)?
+                }
+            }
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Part {
+    pub offset: usize,
+    #[serde(default)]
+    pub data: String,
+    #[serde(default)]
+    pub more: bool,
+}
+#[derive(Default)]
+pub(super) struct Transfers(HashMap<String, Transfer>);
+struct Transfer {
+    key: String,
+    permissions: Vec<String>,
+    data: Vec<u8>,
+    result: Option<Arc<Mutex<Option<Vec<u8>>>>>,
+    file: Option<std::fs::File>,
+    touched: Instant,
+}
+pub(super) fn page(data: &[u8], more: bool, waiting: bool) -> Value {
+    json!({"workspace":STANDARD.encode(data),"more":more,"waiting":waiting})
+}
+fn file_page(file: &mut std::fs::File, offset: usize) -> Result<Value, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let size = file.metadata().map_err(|_| "附件已失效")?.len();
+    let left = size.checked_sub(offset as u64).ok_or("附件分段位置无效")?;
+    let mut block = vec![0; left.min(360000) as usize];
+    file.seek(SeekFrom::Start(offset as u64)).and_then(|_| file.read_exact(&mut block))
+        .map_err(|_| "读取附件失败")?;
+    let mut result = page(&block, left > block.len() as u64, false);
+    result["total"] = json!(size);
+    Ok(result)
+}
+
+impl Transfers {
+    pub(super) fn accept(
+        &mut self,
+        device: &str,
+        permissions: Vec<String>,
+        key: String,
+        part: Part,
+    ) -> Result<(Value, Option<(Command, Arc<Mutex<Option<Vec<u8>>>>)>), String> {
+        self.0
+            .retain(|_, v| v.touched.elapsed() < Duration::from_secs(300));
+        if part.offset == 0
+            && !part.data.is_empty()
+            && self.0.get(device).is_none_or(|v| v.key != key)
+        {
+            self.0.insert(
+                device.into(),
+                Transfer {
+                    key: key.clone(),
+                    permissions: permissions.clone(),
+                    data: vec![],
+                    result: None,
+                    file: None,
+                    touched: Instant::now(),
+                },
+            );
+        }
+        let t = self
+            .0
+            .get_mut(device)
+            .filter(|t| t.key == key && t.permissions == permissions)
+            .ok_or("传输已过期")?;
+        t.touched = Instant::now();
+        if let Some(file) = &mut t.file {
+            return Ok((file_page(file, part.offset)?, None));
+        }
+        if let Some(result) = &t.result {
+            let lock = result.lock().map_err(|_| "传输已结束")?;
+            let Some(bytes) = lock.as_ref() else {
+                return Ok((page(&[], false, true), None));
+            };
+            let rest = bytes.get(part.offset..).ok_or("分段位置无效")?;
+            let n = rest.len().min(360000);
+            return Ok((page(&rest[..n], n < rest.len(), false), None));
+        }
+        if part.offset != t.data.len() || part.data.is_empty() {
+            return Err("请求分段不连续".into());
+        }
+        t.data
+            .extend(STANDARD.decode(part.data.replace('_', "/")).map_err(|_| "请求编码错误")?);
+        if part.more {
+            return Ok((page(&[], true, false), None));
+        }
+        let cmd: Command =
+            serde_json::from_slice(&std::mem::take(&mut t.data)).map_err(|_| "无法解析桌面操作")?;
+        if let Command::OpenAttachment { file_path } = cmd {
+            let path = crate::runner::validate_attachment_path(&file_path)?;
+            let mut file = std::fs::File::open(path).map_err(|_| "无法读取附件")?;
+            let first = file_page(&mut file, 0)?;
+            t.file = Some(file);
+            return Ok((first, None));
+        }
+        let result = Arc::new(Mutex::new(None));
+        t.result = Some(result.clone());
+        Ok((page(&[], false, true), Some((cmd, result))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn secrets_are_write_only_and_done_list_round_trips() {
+        let old = AppConfig {
+            gmail_app_password: "password".into(),
+            deepseek_api_key: "key".into(),
+            ..Default::default()
+        };
+        let mut edit = old.clone();
+        protect(&mut edit);
+        assert_eq!(edit.gmail_app_password, MASK);
+        edit.deepseek_api_key.clear();
+        edit.done_recipients = Some(vec!["a@b.co".into(), "c@d.co".into()]);
+        preserve(&mut edit, &old);
+        assert_eq!(edit.gmail_app_password, "password");
+        assert!(edit.deepseek_api_key.is_empty());
+        assert_eq!(edit.done_recipients.unwrap().len(), 2);
+    }
+    #[test]
+    fn permission_save_keeps_concurrent_desktop_changes() {
+        let old = AppConfig { gmail_account: "new@example.org".into(), poll_interval_secs: 77, ..Default::default() };
+        let edit = AppConfig { permission_mode: PermissionMode::AskApproval, ..Default::default() };
+        let saved = merge_config(edit, &old, Some(vec!["permission_mode".into()])).unwrap();
+        assert_eq!(saved.gmail_account, old.gmail_account);
+        assert_eq!(saved.poll_interval_secs, 77);
+        assert_eq!(saved.permission_mode, PermissionMode::AskApproval);
+    }
+    #[test]
+    fn desktop_payloads_use_the_same_dtos_and_scopes() {
+        let commands = [
+            (
+                json!({"cmd":"save_settings","config":{"done_recipients":["x@a.co","y@b.co"]}}),
+                "accounts",
+            ),
+            (json!({"cmd":"get_model_settings","refresh":true}), "tasks"),
+            (
+                json!({"cmd":"save_model_settings","revision":"x","selections":{},"semanticRouter":{"agent":"GPT","enabled":true,"model":"gpt-6.3-astra"},"watchdogEnabled":true,"llmParserFallbackEnabled":false}),
+                "accounts",
+            ),
+            (
+                json!({"cmd":"stop_quota_recovery","sessionId":"s","taskId":"t","cancel":true}),
+                "tasks",
+            ),
+            (
+                json!({"cmd":"send_chat_message","newSessionAllowedAgents":["Gpt"],"selectedAgent":"Auto","content":"hello","attachments":[]}),
+                "tasks",
+            ),
+            (
+                json!({"cmd":"respond_approval","requestId":"req","approved":false}),
+                "tasks",
+            ),
+            (
+                json!({"cmd":"takeover_paused_task","sessionId":"s","taskId":"t","target":{"batch":"b","step":1,"revision":"r"},"agent":"Gpt","effortOverride":"high"}),
+                "tasks",
+            ),
+            (
+                json!({"cmd":"codex_account_pool","revision":"r","action":{"type":"move","name":"a","delta":1}}),
+                "accounts",
+            ),
+        ];
+        for (value, scope) in commands {
+            let cmd: Command = serde_json::from_value(value).unwrap();
+            assert_eq!(cmd.scopes(&[]), &[scope]);
+        }
+        let pair: Command = serde_json::from_value(
+            json!({"cmd":"mobile_access","command":{"action":"remote_pair"}}),
+        )
+        .unwrap();
+        assert_eq!(pair.scopes(&[]), &["tasks", "accounts"]);
+    }
+    #[test]
+    fn chat_options_survive_snapshot_refresh_and_require_task_control() {
+        let state = crate::runner::SharedInner::default();
+        let snap = AppController::state_snapshot(&state, true, |_| 0);
+        assert_eq!(snapshot(snap, &["view".into()])["chat_options"], true);
+        let command: Command = serde_json::from_value(json!({
+            "cmd":"send_chat_message", "content":"整理测试结果", "selectedAgent":"All",
+            "newSessionAllowedAgents":["Gpt","Gemini"], "newSessionProjectId":"p",
+            "chatOptions":{"mode":"Parallel","selections":{"Gpt":{"effort":"high"}}}
+        })).unwrap();
+        assert!(matches!(&command, Command::SendChatMessage { chat_options: Some(_), .. }));
+        assert_eq!(command.scopes(&["view".into()]), &["tasks"]);
+    }
+
+    #[test]
+    fn android_solidus_free_frames_reassemble() {
+        let mut transfers = Transfers::default();
+        let data = STANDARD.encode(br#"{"cmd":"task_logs","batch":"????????????"}"#);
+        assert!(data.contains('/'));
+        let (_, job) = transfers.accept("phone", vec!["view".into()], "key".into(), Part {
+            offset: 0, data: data.replace('/', "_"), more: false,
+        }).unwrap();
+        assert!(matches!(job, Some((Command::TaskLogs { batch }, _)) if batch == "????????????"));
+    }
+
+    #[test]
+    fn frames_are_bound_to_the_device_and_do_not_repeat_writes() {
+        let mut transfers = Transfers::default();
+        let mut submit = |device: &str, offset, bytes: &[u8], more| {
+            transfers.accept(
+                device,
+                vec!["tasks".into()],
+                "K".into(),
+                Part {
+                    offset,
+                    data: STANDARD.encode(bytes),
+                    more,
+                },
+            )
+        };
+        let prefix = br#"{"cmd":"delete_session","#;
+        assert!(submit("A", 0, prefix, true).unwrap().1.is_none());
+        assert!(submit("B", prefix.len(), b"}", false).is_err());
+        let (cmd, out) = submit("A", prefix.len(), br#""sessionId":"s"}"#, false)
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(cmd.scopes(&[]), &["tasks"]);
+        assert!(submit("A", 0, prefix, true).unwrap().1.is_none());
+        *out.lock().unwrap() = Some(vec![5; 360010]);
+        assert_eq!(submit("A", 0, b"", false).unwrap().0["more"], true);
+        assert_eq!(submit("A", 360000, b"", false).unwrap().0["more"], false);
+    }
+}

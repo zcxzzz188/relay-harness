@@ -129,6 +129,36 @@ fn scopes_and_immediate_revocation() {
     );
 }
 #[test]
+fn desktop_task_grant_is_device_bound_and_never_available_over_workspace() {
+    let (mut h, _rx) = fixture();
+    let pair = approve(&mut h, false);
+    let headers = login(&mut h, &pair);
+    let id = pair["device_id"].as_str().unwrap();
+    for request in [
+        json!({"cmd":"grant_mobile_tasks","device":id,"remote":false}),
+        json!({"cmd":"mobile_access","command":{"action":"grant_tasks","device":id,"remote":false}}),
+    ] {
+        assert!(serde_json::from_value::<workspace::Command>(request).is_err());
+    }
+    assert!(h.grant_tasks("stale", false).is_err());
+    assert!(h.grant_tasks(id, true).is_err());
+    h.storage = Ok(storage::Store::Memory(Err("storage unavailable".into())));
+    assert!(h.grant_tasks(id, false).is_err());
+    assert_eq!(h.authorize(&headers, "tasks").err(), Some(Status::FORBIDDEN));
+    h.storage = Ok(storage::Store::Memory(Ok(())));
+    h.grant_tasks(id, false).unwrap();
+    h.grant_tasks(id, false).unwrap();
+    assert_eq!(h.authorize(&headers, "tasks").unwrap().permissions, ["view", "tasks"]);
+    assert_eq!(h.authorize(&headers, "accounts").err(), Some(Status::FORBIDDEN));
+    h.change(id, Some("tasks")).unwrap();
+    assert_eq!(h.authorize(&headers, "tasks").err(), Some(Status::FORBIDDEN));
+    h.id.as_mut().unwrap().device.as_mut().unwrap().expires = now();
+    assert!(h.grant_tasks(id, false).is_err());
+    h.change(id, None).unwrap();
+    assert!(h.grant_tasks(id, false).is_err());
+}
+
+#[test]
 fn expired_tokens_device_expiry_and_shutdown() {
     let (mut h, _rx) = fixture();
     let pair = approve(&mut h, false);
@@ -1211,7 +1241,7 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
         .await
         .unwrap();
     assert_eq!(code, 200);
-    assert!(info["permissions"] == json!(["view"]) && info.as_object().unwrap().len() == 5);
+    assert!(info["permissions"] == json!(["view"]) && info.as_object().unwrap().len() == 6);
     assert_eq!(
         info["features"],
         json!(["tasks", "task_control", "accounts"])
@@ -1229,6 +1259,7 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
     .unwrap();
     assert_eq!(code, 200);
     let id = list["items"][0]["id"].as_str().unwrap();
+    assert_eq!(info["alerts"], json!([[id, "completed", "0"]]));
     let conditional = format!("{token}\r\nIf-None-Match: \"{}\"", digest(list.to_string()));
     assert_eq!(
         https(
@@ -1310,12 +1341,11 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
             403
         );
     }
-    let device = {
-        let mut hub = service.0.lock().unwrap();
-        let d = hub.id.as_mut().unwrap().device.as_mut().unwrap();
-        d.permissions.push("tasks".into());
-        d.id.clone()
-    };
+    let device = pair["device_id"].as_str().unwrap().to_owned();
+    service.0.lock().unwrap().grant_tasks(&device, false).unwrap();
+    let (code, refreshed) = https(addr, &cert, host, "GET", "meta", token, "").await.unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(refreshed["permissions"], json!(["view", "tasks"]));
     let catalog = https(addr, &cert, host, "GET", "catalog", token, "")
         .await
         .unwrap();

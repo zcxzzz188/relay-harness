@@ -2553,6 +2553,7 @@ button { transition: background .15s, border-color .15s, box-shadow .15s; }
 .codex-account-status { flex-shrink: 0; padding: 3px 7px; font-size: 11px; border-radius: 6px; background: #f0f2f0; }
 .codex-account-status-available { color: #35745c; background: #edf5ef; }
 .codex-account-status-exhausted { color: var(--empty); background: #fbefed; }
+.codex-account-status-disabled { color: #fff; background: #555e68; }
 .codex-account-summary { color: var(--muted); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
 .quota-windows { display: flex; flex-direction: column; gap: 18px; }
 .quota-window + .quota-window { border-top: 1px solid #eef0ee; padding-top: 16px; }
@@ -2566,7 +2567,7 @@ button { transition: background .15s, border-color .15s, box-shadow .15s; }
 .quota-reset { color: var(--muted); text-align: right; font-size: 11px; font-variant-numeric: tabular-nums; margin-top: 6px; }
 .quota-unavailable { color: var(--muted); font-size: 12px; padding-block: 16px; }
 .codex-account > .form-actions { display: flex; gap: 8px; margin: 22px 0 14px; }
-.codex-account > .form-actions button { flex: 1; font-size: 12px; padding: 7px 9px; }
+.codex-account > .form-actions button { flex: 1; white-space: nowrap; font-size: 12px; padding: 7px 9px; }
 .account-management { color: var(--muted); font-size: 12px; border-top: 1px solid var(--line); padding-top: 12px; }
 .account-management summary { cursor: pointer; }
 .account-management .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }

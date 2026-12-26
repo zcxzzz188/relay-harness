@@ -23,8 +23,8 @@ pub(crate) struct Control {
     pub serial: bool,
     pub pause: bool,
     pub queued: bool,
-    root: Option<PathBuf>,
-    admission: Vec<AgentKind>,
+    pub(super) root: Option<PathBuf>,
+    pub(super) admission: Vec<AgentKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_takeover: Option<PendingTakeover>,
 }
@@ -42,6 +42,9 @@ impl Control {
             },
             ..Default::default()
         }
+    }
+    pub(super) fn mail(&self) -> bool {
+        matches!(self.origin, Origin::MailDone) && self.pending_takeover.is_none()
     }
     pub fn phone(&self) -> bool {
         matches!(self.origin, Origin::PhoneOnly)
@@ -98,11 +101,27 @@ impl Receipt {
 }
 pub(crate) fn on_restart(db: &mut PersistedState) {
     for record in &mut db.tasks {
+        let recover_mail = mail_recovery::pending(record).is_some();
         if let Some(b) = record.batches.last_mut() {
             if record.status == TaskStatus::Running {
                 // No executor survives a process restart. Never accept a stale pause.
                 b.control.serial = false;
                 b.control.generation += 1;
+                if b.control.mail() && record.pending_done.is_none() && record.paused_state.is_none() {
+                    // A started external command may already have changed files or sent mail.
+                    record.status = TaskStatus::Interrupted;
+                    record.current_step = "执行期间进程退出，进度待核实，未自动重放".into();
+                    record.logs.push(format!("[{}] {}", now_str(), record.current_step));
+                    if let Some(s) = db.sessions.iter_mut().find(|s| Some(&s.id) == record.session_id.as_ref()) {
+                        s.messages.push(ChatMessage {
+                            id: next_message_id(), sender: ChatSender::Muse,
+                            content: format!("[{}] {}。请核实已执行的操作，确认后重新派发。", record.task_id, record.current_step),
+                            timestamp: now_str(), task_id: Some(record.task_id.clone()),
+                            attachments: vec![], is_status: true, process_events: vec![],
+                            process_duration_secs: None, is_queued: false,
+                        });
+                    }
+                }
                 for receipt in db
                     .operations
                     .values_mut()
@@ -111,7 +130,7 @@ pub(crate) fn on_restart(db: &mut PersistedState) {
                     receipt.finish("uncertain", "执行中桌面重启，请回桌面核实实际进度");
                 }
             }
-            if b.control.queued && record.status == TaskStatus::Pending {
+            if b.control.queued && record.status == TaskStatus::Pending && !recover_mail {
                 b.control.queued = false;
                 b.control.generation += 1;
                 record.status = TaskStatus::Paused;
@@ -226,12 +245,12 @@ fn actions(r: &TaskRecord, s: &Session) -> Vec<&'static str> {
     let Some(b) = r.batches.last() else {
         return vec![];
     };
-    if r.session_id.as_ref() != Some(&s.id) || s.project_id.is_none() || r.pending_done.is_some() {
+    if r.session_id.as_ref() != Some(&s.id) || r.pending_done.is_some() {
         return vec![];
     }
     match r.status {
         TaskStatus::Pending if b.control.queued => vec!["pause"],
-        TaskStatus::Running if b.control.serial && !b.control.pause && b.control.step > 0 => {
+        TaskStatus::Running if (b.control.serial || b.control.phone()) && !b.control.pause && b.control.step > 0 => {
             vec!["pause"]
         }
         TaskStatus::Paused => {
@@ -245,7 +264,7 @@ fn actions(r: &TaskRecord, s: &Session) -> Vec<&'static str> {
             };
             if p.quota_wait.is_some() {
                 vec!["pause", "takeover"]
-            } else if p.task.mode == ExecutionMode::Serial || b.control.pending_takeover.is_some() {
+            } else if p.task.mode == ExecutionMode::Serial || b.control.phone() || b.control.pending_takeover.is_some() {
                 vec!["resume", "takeover"]
             } else {
                 vec!["takeover"]
@@ -279,7 +298,7 @@ pub fn describe(data: &mut Value, r: &TaskRecord, s: &Session, cfg: &AppConfig) 
     }
 }
 
-fn project_root(p: &Project) -> Option<PathBuf> {
+pub(crate) fn project_root(p: &Project) -> Option<PathBuf> {
     let path = Path::new(&p.path);
     if !path.is_absolute() || !path.is_dir() {
         return None;
@@ -341,8 +360,8 @@ pub fn catalog(g: &SharedInner) -> Value {
         .filter(|p| project_root(p).is_some())
         .map(|p| json!({"id":p.id,"name":clean_mobile(&g.config,&p.name)}))
         .collect();
-    let sessions:Vec<_>=g.persisted.sessions.iter().filter(|s| s.project_id.as_ref().is_some_and(|id|projects.iter().any(|p|p["id"]==*id)))
-        .map(|s|json!({"id":s.id,"project":s.project_id,"name":s.mobile_title.as_ref().map(|t|clean_mobile(&g.config,t)).unwrap_or_else(||format!("会话 {}",&hash(&s.id)[..12])),
+    let sessions:Vec<_>=g.persisted.sessions.iter().filter(|s| s.project_id.as_ref().is_none_or(|id|projects.iter().any(|p|p["id"]==*id)))
+        .map(|s|json!({"id":s.id,"project":s.project_id.as_deref().unwrap_or_default(),"name":clean_mobile(&g.config,s.mobile_title.as_ref().unwrap_or(&s.title)),
             "allowed":normalize_allowed_agents(Some(s.allowed_agents.clone()))})).collect();
     let mut models = vec![];
     for cap in &g.capabilities {
@@ -365,7 +384,6 @@ pub fn catalog(g: &SharedInner) -> Value {
 }
 fn mapped(cap: &AgentCapability, m: &str, e: &str) -> Option<String> {
     if !crate::models::PROTOCOL_EFFORTS.contains(&e)
-        || !cap.models.iter().any(|v| v == m)
         || !model_allowed(m)
     {
         return None;
@@ -376,6 +394,95 @@ fn mapped(cap: &AgentCapability, m: &str, e: &str) -> Option<String> {
     }
     Some(a)
 }
+
+// Per-message overrides travel with the local run, never through shared model settings.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChatOptions {
+    mode: Option<ExecutionMode>,
+    #[serde(default)]
+    selections: HashMap<AgentKind, ChatSelection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatSelection {
+    model: Option<String>,
+    effort: Option<String>,
+    #[serde(skip)]
+    effective: Option<String>,
+}
+
+pub(super) fn chat_roster(input: Option<Vec<AgentKind>>) -> Result<Vec<AgentKind>, String> {
+    match input {
+        None => Ok(vec![AgentKind::Gpt, AgentKind::Gemini]),
+        Some(list) if list.is_empty() => Err("至少选择一个准入成员".into()),
+        Some(list) => Ok(normalize_allowed_agents(Some(list))),
+    }
+}
+
+pub(super) fn chat_participants(allowed: &[AgentKind]) -> Vec<AgentKind> {
+    [AgentKind::Gpt, AgentKind::Gemini].into_iter()
+        .filter(|a| allowed.contains(a)).collect()
+}
+
+impl ChatOptions {
+    pub(super) fn validate(&mut self, g: &SharedInner, allowed: &[AgentKind], target: &str) -> Result<(), String> {
+        if target == "All" && chat_participants(allowed).is_empty()
+            || parse_mode_agent(target).is_some_and(|a| !allowed.contains(&a))
+        {
+            return Err("所选成员未准入当前会话".into());
+        }
+        self.selections.retain(|a, _| allowed.contains(a));
+        for (&agent, item) in &mut self.selections {
+            let invalid = || format!("{} 模型或推理强度不可用", agent.display_name());
+            if let Some(model) = &item.model {
+                if !model_allowed(model) || clean_mobile(&g.config, model) != *model
+                    || agent == AgentKind::Gemini && !capabilities::safe_agy_option(&g.config, model)
+                {
+                    return Err(invalid());
+                }
+            }
+            let cap = g.capabilities.iter().find(|c| c.agent == agent).ok_or_else(invalid)?;
+            if let Some(requested) = &item.effort {
+                let model = item.model.clone().or_else(|| router::default_model_for(agent, None));
+                item.effective = Some(mapped(cap, model.as_deref().ok_or_else(invalid)?, requested).ok_or_else(invalid)?);
+            } else if let Some(model) = &item.model {
+                let (effort, current) = router::resolve_effort_and_model(agent, None);
+                if current.as_ref() != Some(model) {
+                    item.effective = capabilities::default_effort_for_model(cap, model).or(effort);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn mode(&self, count: usize) -> ExecutionMode {
+        if count > 1 { self.mode.unwrap_or(ExecutionMode::Parallel) } else { ExecutionMode::Serial }
+    }
+
+    pub(super) fn apply(&self, step: &mut TaskStep) {
+        if let Some(selection) = self.selections.get(&step.agent) {
+            if let Some(model) = &selection.model {
+                step.explicit_model = Some(model.clone());
+                step.model = Some(model.clone());
+            }
+            if let Some(mapped) = &selection.effective {
+                step.effort = EffortLevel::from_protocol(selection.effort.as_deref().unwrap_or(mapped));
+                step.explicit_effort = selection.effort.clone();
+                step.effective_effort = Some(mapped.clone());
+            }
+        }
+    }
+
+    pub(super) fn takeover(&self, intent: &mut TakeoverIntent) {
+        if let Some(selection) = self.selections.get(&intent.agent) {
+            if selection.model.is_some() { intent.model_override = selection.model.clone(); }
+            if selection.effective.is_some() { intent.effort_override = selection.effective.clone(); }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Line {
@@ -387,6 +494,13 @@ struct Line {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dispatch {
+    task_id: Option<String>,
+    session_name: Option<String>,
+    checkpoints: Option<String>,
+    expected_return: Option<String>,
+    mode: Option<ExecutionMode>,
+    #[serde(default)]
+    attachments: Vec<AttachmentUpload>,
     project: String,
     session: Option<String>,
     allowed: Option<Vec<AgentKind>>,
@@ -413,6 +527,7 @@ struct PendingTakeover {
     mapped: Option<String>,
 }
 pub struct Job {
+    immediate: bool,
     sid: String,
     tid: String,
     id: String,
@@ -425,17 +540,14 @@ fn prepare_dispatch(
     caps: &[AgentCapability],
     req: Dispatch,
 ) -> Result<(String, String), String> {
-    let project = db
-        .projects
-        .iter()
-        .find(|p| p.id == req.project)
-        .ok_or("项目已失效")?;
-    let root = project_root(project).ok_or("请选择可用的非 Harness 项目")?;
+    let mode = req.mode.unwrap_or(ExecutionMode::Serial);
+    let project_id = (!req.project.is_empty()).then_some(req.project);
+    let root = dispatch_root(db, project_id.as_deref())?;
     let session = match &req.session {
         Some(id) => Some(
             db.sessions
                 .iter()
-                .find(|s| s.id == *id && s.project_id.as_ref() == Some(&req.project))
+                .find(|s| s.id == *id && s.project_id == project_id)
                 .ok_or("会话或项目已变化")?,
         ),
         None => None,
@@ -451,13 +563,17 @@ fn prepare_dispatch(
         || req.requirements.trim().is_empty()
         || req.steps.is_empty()
     {
-        return Err("请填写单行标题、要求和串行步骤".into());
+        return Err("请填写单行标题、要求和步骤".into());
     }
     let mut steps = vec![];
     for (i, line) in req.steps.into_iter().enumerate() {
         let index = i + 1;
         if !allowed.contains(&line.agent) || line.instruction.trim().is_empty() {
             return Err(format!("第 {index} 步未准入或缺少指令"));
+        }
+        if clean_mobile(cfg, &line.model) != line.model ||
+            (line.agent == AgentKind::Gemini && !capabilities::safe_agy_option(cfg, &line.model)) {
+            return Err(format!("第 {index} 步模型不可用"));
         }
         let effort = caps
             .iter()
@@ -476,15 +592,21 @@ fn prepare_dispatch(
             explicit_effort: Some(line.effort),
         });
     }
+    let review_files=req.files==["审查所需"];
     for (i, file) in req.files.iter().enumerate() {
-        if !valid_file(&root, file) {
+        if !review_files && !valid_file(&root, file) {
             return Err(format!(
                 "返回文件第 {} 行须为项目内绝对文件路径，不含通配符",
                 i + 1
             ));
         }
     }
-    let tid = format!(
+    let tid = if let Some(id) = req.task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if db.tasks.iter().any(|r| r.task_id.eq_ignore_ascii_case(id)) {
+            return Err("任务编号已存在，请使用新编号".into());
+        }
+        id.to_string()
+    } else { format!(
         "M{:03}",
         db.tasks
             .iter()
@@ -493,26 +615,35 @@ fn prepare_dispatch(
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("无法分配任务号")?
-    );
+    ) };
+    let title = req.session_name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| req.title.clone());
     let sid = session
         .map(|s| s.id.clone())
         .unwrap_or_else(next_session_id);
     let trigger = next_message_id();
-    let task = DispatchTask {
+    use base64::Engine;
+    let raw = req.attachments.into_iter().enumerate().map(|(part_index, a)| {
+        let data = base64::engine::general_purpose::STANDARD.decode(a.data_base64)
+            .map_err(|_| "附件编码错误")?;
+        Ok::<_, String>(IncomingEmailAttachment { source_email_id: trigger.clone(), part_index,
+            file_name: a.file_name, mime_type: a.mime_type, data })
+    }).collect::<Result<Vec<_>, _>>()?;
+    let mut task = DispatchTask {
         task_id: tid.clone(),
         description: req.title.clone(),
-        mode: ExecutionMode::Serial,
+        mode,
         steps,
         requirements: req.requirements,
-        expected_return: req.files.join("\n"),
-        checkpoints: String::new(),
+        expected_return: req.expected_return.filter(|s| !s.trim().is_empty()).unwrap_or_else(||req.files.join("\n")),
+        checkpoints: req.checkpoints.unwrap_or_default(),
         reply_to: String::new(),
         email_id: trigger.clone(),
-        session_name: None,
+        session_name: Some(session.map(|s| s.title.clone()).unwrap_or_else(|| title.clone())),
         project_name: None,
         allowed_agents: Some(allowed.clone()),
-        return_files: (!req.files.is_empty()).then_some(ReturnFilesSpec::Explicit(req.files)),
-        raw_attachments: vec![],
+        return_files: if review_files {Some(ReturnFilesSpec::ReviewNeeded)} else {(!req.files.is_empty()).then_some(ReturnFilesSpec::Explicit(req.files))},
+        clear_return_files: false,
+        raw_attachments: raw,
         dispatch_attachments: vec![],
         dispatch_attachment_notes: vec![],
         dispatch_attachment_total_count: 0,
@@ -526,10 +657,10 @@ fn prepare_dispatch(
             0,
             Session {
                 id: sid.clone(),
-                title: req.title.clone(),
-                mobile_title: Some(clean_mobile(cfg, &req.title)),
+                title: title.clone(),
+                mobile_title: Some(clean_mobile(cfg, &title)),
                 allowed_agents: allowed.clone(),
-                project_id: Some(req.project),
+                project_id,
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 messages: vec![],
@@ -539,6 +670,10 @@ fn prepare_dispatch(
                 queued_count: 0,
             },
         );
+    }
+    apply_dispatch_attachments_in_state(db, &sid, &mut task);
+    if task.dispatch_attachment_total_count != task.dispatch_attachments.len() {
+        return Err(task.dispatch_attachment_notes.join("，"));
     }
     let s = db.sessions.iter_mut().find(|s| s.id == sid).unwrap();
     s.messages.push(ChatMessage {
@@ -564,12 +699,13 @@ fn prepare_dispatch(
     });
     s.updated_at = now.clone();
     let mut batch = Batch::new(&sid, &trigger, &task.email_id, &task.steps, false);
+    batch.phone_title = Some(clean_mobile(cfg, &req.title));
     batch.control = Control {
         origin: Origin::PhoneOnly,
         root: Some(root),
         admission: allowed,
         queued: true,
-        serial: true,
+        serial: mode == ExecutionMode::Serial,
         step: 1,
         ..Default::default()
     };
@@ -577,9 +713,10 @@ fn prepare_dispatch(
     db.tasks.insert(
         0,
         TaskRecord {
+            delivered_attachments: vec![],
             task_id: tid.clone(),
             description: req.title,
-            mode: ExecutionMode::Serial,
+            mode,
             status: TaskStatus::Pending,
             current_step: "手机派发排队中".into(),
             logs: vec![],
@@ -595,7 +732,7 @@ fn prepare_dispatch(
     Ok((sid, tid))
 }
 
-fn checkpoint(
+pub(super) fn checkpoint(
     task: DispatchTask,
     s: &Session,
     trigger: &str,
@@ -622,15 +759,20 @@ fn checkpoint(
 
 const STALE: &str = "任务状态或步骤已变化，请刷新后重新确认";
 const SAVE: &str = "未能保存任务状态，未启动操作，请回桌面核实";
-fn validate_target(db: &PersistedState, s: &Session, r: &TaskRecord) -> Result<PathBuf, String> {
-    let root = db
-        .projects
-        .iter()
-        .find(|p| Some(&p.id) == s.project_id.as_ref())
-        .and_then(project_root)
-        .ok_or("项目无效或不允许远程操作")?;
+fn dispatch_root(db: &PersistedState, id: Option<&str>) -> Result<PathBuf, String> {
+    match id {
+        None => default_workdir().canonicalize().map_err(|_| "默认工作目录不可用".into()),
+        Some(id) => db.projects.iter().find(|p| p.id == id).and_then(project_root)
+            .ok_or_else(|| "项目无效或不允许远程操作".into()),
+    }
+}
+
+pub(crate) fn validate_target(db: &PersistedState, s: &Session, r: &TaskRecord) -> Result<PathBuf, String> {
+    let root = dispatch_root(db, s.project_id.as_deref())?;
     let b = r.batches.last().ok_or(STALE)?;
-    if b.control.root.as_ref().is_some_and(|path| path != &root) {
+    // Mail checkpoints may have the original drive path while phones store
+    // a Windows canonical path (including its extended-length prefix).
+    if b.control.root.as_ref().is_some_and(|path| path != &root && path.canonicalize().ok().as_ref()!=Some(&root)) {
         return Err("项目已变更，请回桌面核实".into());
     }
     if let Some(p) = &r.paused_state {
@@ -738,6 +880,58 @@ fn validate_claim(
     Ok((allowed, takeover))
 }
 
+pub(crate) fn live_key<'a>(runs: impl Iterator<Item=&'a LiveStepRun>) -> String {
+    hash(json!(runs.map(|r|(&r.run_id,r.step_index)).collect::<Vec<_>>()).to_string())
+}
+
+fn approvals<'a>(g:&'a SharedInner,id:&str)->Vec<(&'a LiveStepRun,&'a PendingApproval,String)>{
+    let Some(record)=g.persisted.tasks.iter().find(|r|r.batches.last().is_some_and(|b|b.id==id)) else {return vec![]};
+    g.live_runs.iter().filter(|r|Some(&r.session_id)==record.session_id.as_ref() && r.task_id==record.task_id)
+        .filter_map(|r| {
+            let p=r.pending_approval.as_ref()?;
+            let tx=g.pending_approvals.get(&p.request_id)?;
+            if tx.is_closed() || p.run_id!=r.run_id || p.session_id!=r.session_id {return None}
+            Some((r,p,hash(json!([id,r.run_id,p.request_id]).to_string())))
+        }).collect()
+}
+pub(crate) fn show_approvals(g:&SharedInner,id:&str,data:&mut Value){
+    let mut budget=32768;
+    let pending:Vec<_>=approvals(g,id).into_iter().filter_map(|(r,p,key)|{
+        let item=json!({"key":key,"step":r.step_index,"agent":r.agent.display_name(),
+            "tool":clean_mobile(&g.config,&p.tool_name),"summary":clean_mobile(&g.config,&p.summary),
+            "detail":clean_mobile(&g.config,&p.detail)});
+        // Never ask a user to approve a truncated command.
+        let size=item.to_string().len();
+        if size>budget {return None}
+        budget-=size;
+        Some(item)
+    }).collect();
+    if !pending.is_empty() {
+        data["approvals"]=json!(pending);
+        if let Some(actions)=data["actions"].as_array_mut(){actions.insert(0,json!("approval"))}
+    }
+}
+fn decision(g:&SharedInner,id:&str,body:&[u8])->Result<(String,bool),String>{
+    let a:Action=serde_json::from_slice(body).map_err(|_|"审批参数无效")?;
+    let allow=match a.kind.as_deref(){Some("allow")=>true,Some("deny")=>false,_=>return Err("请选择批准或拒绝".into())};
+    let (_,p,_)=approvals(g,id).into_iter().find(|(_,_,k)|Some(k)==a.extra.as_ref()).ok_or("该审批已失效或已处理")?;
+    Ok((p.request_id.clone(),allow))
+}
+
+// Resolve the exact runs before saving, signal them only after a successful save.
+fn active_tokens(g:&SharedInner,id:&str,body:&[u8],parallel_pause:bool)->Result<Vec<StepCancelToken>,String>{
+    let a:Action=serde_json::from_slice(body).map_err(|_|"操作参数无效")?;
+    let r=g.persisted.tasks.iter().find(|r|r.batches.last().is_some_and(|b|b.id==id)).ok_or(STALE)?;
+    let sid=r.session_id.as_ref().ok_or(STALE)?;
+    let runs:Vec<_>=g.live_runs.iter().filter(|run|run.session_id==*sid && run.task_id==r.task_id).collect();
+    if r.status!=TaskStatus::Running || runs.is_empty() || !parallel_pause && a.kind!=Some(live_key(runs.iter().copied())){
+        return Err(STALE.into());
+    }
+    let entries=g.active_cancels.get(sid).ok_or(STALE)?;
+    runs.into_iter().map(|run|entries.iter().find(|e|e.task_id==r.task_id && e.run_key==run.run_id &&
+        e.step_index==run.step_index && !e.token.is_cancelled()).map(|e|e.token.clone()).ok_or_else(||STALE.to_owned())).collect()
+}
+
 fn apply(
     db: &mut PersistedState,
     cfg: &AppConfig,
@@ -768,6 +962,26 @@ fn apply(
         if rev != revision(r, s) || a.batch != id || expected(r) != a.expected {
             return Err(STALE.into());
         }
+        if verb == "approval" {
+            return Ok((id.into(),r.task_id.clone(),None))
+        }
+        if verb == "interrupt" {
+            if a.agent.is_some() || a.model.is_some() || a.extra.is_some() || a.effort.is_some() {
+                return Err("打断不能修改配置".into());
+            }
+            return Ok((id.into(),r.task_id.clone(),None))
+        }
+        if matches!(verb,"message"|"correct") {
+            validate_target(db,s,r)?;
+            let instruction=a.extra.filter(|v|!v.trim().is_empty()).ok_or("请输入消息")?;
+            let line=Line{agent:a.agent.ok_or("请选择 Agent")?,model:a.model.ok_or("请选择模型")?,
+                effort:a.effort.ok_or("请选择档位")?,instruction};
+            let title=format!("{} · {}",if verb=="correct"{"更正指令"}else{"会话消息"},r.task_id);
+            let req=Dispatch{task_id:None,session_name:None,checkpoints:None,expected_return:None,attachments:vec![],project:s.project_id.clone().unwrap_or_default(),session:Some(s.id.clone()),allowed:None,
+                mode:None,requirements:format!("在本会话中回应对任务 {} 的{}。",r.task_id,if verb=="correct"{"最新更正，以本次指令为准"}else{"后续消息"}),
+                title,steps:vec![line],files:vec![]};
+            prepare_dispatch(db,cfg,caps,req)?
+        } else {
         if !actions(r, s).contains(&verb) {
             return Err("当前状态不支持此操作".into());
         }
@@ -827,11 +1041,13 @@ fn apply(
         r.current_step = "等待会话空闲后继续".into();
         r.updated_at = now_str();
         (s.id.clone(), r.task_id.clone())
+        }
     };
     let r = db.tasks.iter().find(|r| r.task_id == tid).ok_or(STALE)?;
     let s = db.sessions.iter().find(|s| s.id == sid).ok_or(STALE)?;
     let id = r.batches.last().unwrap().id.clone();
     let job = Job {
+        immediate: verb == "correct",
         revision: revision(r, s),
         sid,
         tid: tid.clone(),
@@ -872,7 +1088,16 @@ pub fn submit(
         code: 202,
     };
     next.operations.insert(key.clone(), receipt.clone());
-    let job = match apply(
+    let mut tokens = vec![];
+    let parallel_pause=verb=="pause" && g.persisted.tasks.iter().any(|r|r.status==TaskStatus::Running &&
+        r.mode==ExecutionMode::Parallel && r.batches.last().is_some_and(|b|b.id==id && b.control.phone()));
+    let mut approval=None;
+    let target = if verb=="approval" {
+        decision(g,id,body).map(|p|approval=Some(p))
+    } else if matches!(verb, "interrupt" | "correct") || parallel_pause {
+        active_tokens(g,id,body,parallel_pause).map(|active|tokens=active)
+    } else { Ok(()) };
+    let job = match target.and_then(|_| apply(
         &mut next,
         &g.config,
         &g.capabilities,
@@ -881,12 +1106,12 @@ pub fn submit(
         rev,
         body,
         &key,
-    ) {
+    )) {
         Ok((id, tid, job)) => {
             receipt.id = id;
             receipt.task = clean_mobile(&g.config, &tid);
             if job.is_none() {
-                receipt.finish("done", "已执行暂停请求，请查看任务当前状态");
+                receipt.finish("done", if verb=="approval" {"已提交审批决定"} else if verb=="interrupt" {"已向当前运行步骤发出打断信号"} else {"已执行暂停请求，请查看任务当前状态"});
             }
             job
         }
@@ -900,6 +1125,14 @@ pub fn submit(
     next.operations.insert(key, receipt.clone());
     save(&next).map_err(|_| SAVE)?;
     g.persisted = next;
+    if receipt.state != "rejected" {
+        if let Some((request,allow))=approval {
+            if let Some(tx)=g.pending_approvals.remove(&request){
+                let _=tx.send(allow);
+            }
+        }
+        for token in tokens { if parallel_pause {token.preempt()} else {token.cancel()} }
+    }
     Ok((receipt, job))
 }
 
@@ -947,7 +1180,7 @@ fn claim(
     {
         let a = t.request;
         let agent = a.agent.unwrap();
-        let (_, task) = prepare_takeover(&mut paused, agent, t.model, t.mapped, a.extra.as_deref());
+        let (_, task) = prepare_takeover(&mut paused, agent, t.model, t.mapped, a.extra.as_deref(), None);
         paused.task = task;
         let step = &mut paused.task.steps[paused.failed_step_pos];
         step.explicit_model = a.model.clone();
@@ -1048,7 +1281,11 @@ impl AppController {
         epoch: crate::mobile_access::ServiceEpoch,
         device: String,
     ) {
-        let slot = self.session_locks.enqueue(&job.sid);
+        let slot = if job.immediate {
+            self.session_locks.enqueue_immediate(&job.sid)
+        } else {
+            self.session_locks.enqueue(&job.sid)
+        };
         let controller = self.clone();
         tauri::async_runtime::spawn(async move {
             let _slot = match slot {
@@ -1134,16 +1371,15 @@ pub(super) fn finish_phone(r: &mut TaskRecord, task: &DispatchTask, interrupted:
         (r.batches.last_mut(), &task.return_files)
     {
         if let Some(root) = &b.control.root {
-            let entries = files
-                .iter()
+            let (paths,entries):(Vec<_>,Vec<_>) = files.iter()
                 .filter(|p| valid_file(root, p))
                 .filter_map(|p| {
                     let path = Path::new(p);
                     let m = path.metadata().ok()?;
-                    Some((path.file_name()?.to_string_lossy().to_string(), m.len()))
-                })
-                .collect();
+                    Some((p.clone(),(path.file_name()?.to_string_lossy().to_string(), m.len())))
+                }).unzip();
             b.set_files(entries);
+            b.remember_files(paths.into_iter());
         }
     }
     Batch::finish(
@@ -1191,74 +1427,6 @@ impl AppController {
         }
         Some(validate_target(db, s, r))
     }
-    pub(super) fn reserve_mail(
-        &self,
-        sid: &str,
-        task: &DispatchTask,
-        trigger: &str,
-        note: Option<String>,
-    ) -> bool {
-        if task.mode != ExecutionMode::Serial || task.takeover.is_some() || task.steps.is_empty() {
-            return false;
-        }
-        let mut g = self.inner.lock().unwrap();
-        let db = &mut g.persisted;
-        let Some(s) = db
-            .sessions
-            .iter()
-            .find(|s| s.id == sid && s.project_id.is_some())
-        else {
-            return false;
-        };
-        let Some(r) = db.tasks.iter_mut().find(|r| {
-            r.task_id == task.task_id && r.batches.is_empty() && r.status == TaskStatus::Pending
-        }) else {
-            return false;
-        };
-        let mut b = Batch::new(sid, trigger, &task.email_id, &task.steps, false);
-        b.control.queued = true;
-        b.control.serial = true;
-        b.control.step = task.steps[0].index;
-        r.batches.push(b);
-        r.paused_state = Some(checkpoint(task.clone(), s, trigger, note));
-        true
-    }
-    pub(super) fn dequeue_mail(&self, task: &DispatchTask, sid: &str) -> bool {
-        let mut g = self.inner.lock().unwrap();
-        let db = &mut g.persisted;
-        let Some(r) = db
-            .tasks
-            .iter_mut()
-            .find(|r| r.task_id == task.task_id && r.status == TaskStatus::Pending)
-        else {
-            return false;
-        };
-        let Some(b) = r
-            .batches
-            .last_mut()
-            .filter(|b| b.matches(sid, task) && b.control.queued && b.control.generation == 0)
-        else {
-            return false;
-        };
-        let allowed = db
-            .sessions
-            .iter()
-            .find(|s| s.id == sid)
-            .map(|s| normalize_allowed_agents(Some(s.allowed_agents.clone())));
-        if !allowed.is_some_and(|a| task.steps.iter().all(|s| a.contains(&s.agent))) {
-            b.control.queued = false;
-            r.status = TaskStatus::Paused;
-            r.current_step = "会话或准入变化，未启动".into();
-            if let Some(p) = &mut r.paused_state {
-                p.pause_reason = PauseReason::Unknown;
-            }
-            let _ = config::save_state(db);
-            return false;
-        }
-        b.control.queued = false;
-        r.paused_state = None;
-        true
-    }
     pub(super) fn paused_revision(&self, sid: &str, tid: &str) -> Option<String> {
         let g = self.inner.lock().unwrap();
         let s = g.persisted.sessions.iter().find(|s| s.id == sid)?;
@@ -1290,6 +1458,64 @@ mod tests {
         let line = json!({"agent":"Gpt","model":crate::models::DEFAULT_GPT_MODEL,"effort":"high","instruction":"执行"});
         json!({"title":"示例","project":"p","allowed":["Gpt"],"requirements":"测试","steps":[line,line],"files":[]})
     }
+
+    #[test]
+    fn chat_admission_and_order_are_bound_to_the_session() {
+        use AgentKind::{DeepSeek, Gemini, Gpt};
+        assert_eq!(chat_roster(None).unwrap(), [Gpt, Gemini]);
+        assert!(chat_roster(Some(vec![])).is_err());
+        assert_eq!(chat_roster(Some(vec![Gemini, Gemini])).unwrap(), [Gemini]);
+        let g = state();
+        let mut options = ChatOptions::default();
+        assert!(options.validate(&g, &[DeepSeek], "All").is_err());
+        assert!(options.validate(&g, &[Gemini], "GPT").is_err());
+        let plan = resolve_local_dispatch_plan("请 GPT 处理", Some("All"), &AgentKind::all()).unwrap();
+        assert_eq!(plan.targets.iter().map(|t| t.agent).collect::<Vec<_>>(), [Gpt, Gemini]);
+        assert!(plan.targets.iter().all(|t| !t.auto_routed));
+        let single = resolve_local_dispatch_plan("继续", Some("All"), &[Gemini]).unwrap();
+        assert_eq!(single.targets.len(), 1);
+        assert_eq!(single.targets[0].agent, Gemini);
+        assert_eq!(options.mode(2), ExecutionMode::Parallel);
+    }
+
+    #[test]
+    fn chat_overrides_keep_requested_and_effective_efforts_per_message() {
+        let mut g = state();
+        let cap = g.capabilities.iter_mut().find(|c| c.agent == AgentKind::Gpt).unwrap();
+        cap.model_efforts.insert("custom-gpt".into(), vec!["medium".into(), "high".into(), "max".into()]);
+        let mut options: ChatOptions = serde_json::from_value(json!({
+            "mode":"Serial", "selections":{"Gpt":{"model":"custom-gpt","effort":"xhigh"},
+                "Gemini":{"model":"gemini-4-neon","effort":"medium"}}
+        })).unwrap();
+        options.validate(&g, &AgentKind::all(), "All").unwrap();
+        assert_eq!(options.mode(2), ExecutionMode::Serial);
+        let mut steps = super::super::overhaul_tests::paused_record().paused_state.unwrap().task.steps;
+        let initial = steps.clone();
+        for step in &mut steps {
+            ChatOptions::default().apply(step);
+        }
+        assert_eq!(steps, initial);
+        for step in &mut steps { options.apply(step); }
+        assert_eq!(steps[0].model.as_deref(), Some("custom-gpt"));
+        assert_eq!(steps[0].explicit_effort.as_deref(), Some("xhigh"));
+        assert_eq!(steps[0].effective_effort.as_deref(), Some("high"));
+        assert_eq!(steps[1].model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(steps[1].explicit_effort.as_deref(), Some("medium"));
+        let mut intent = TakeoverIntent {agent:AgentKind::Gpt,model_override:None,effort_override:None};
+        options.takeover(&mut intent);
+        assert_eq!(intent.model_override, steps[0].model);
+        assert_eq!(intent.effort_override, steps[0].effective_effort);
+    }
+
+    #[test]
+    fn chat_invalid_overrides_are_rejected_before_preempting() {
+        let g = state();
+        for v in [json!({"model":"--unsafe"}), json!({"effort":"invalid"})] {
+            let mut options: ChatOptions = serde_json::from_value(json!({"selections":{"Gpt":v}})).unwrap();
+            assert!(options.validate(&g, &[AgentKind::Gpt], "Gpt").is_err());
+        }
+    }
+
     fn post(g: &mut SharedInner, k: &str, req: Value) -> (Receipt, Option<Job>) {
         submit(
             g,
@@ -1327,6 +1553,55 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn mobile_dispatch_named_session_and_task_end_to_end() {
+        let mut g = state();
+        let mut v = request();
+        v["task_id"] = json!("T901");
+        v["session_name"] = json!("验收会话");
+        v["checkpoints"] = json!("验收节点");
+        v["mode"] = json!("Parallel");
+        v["expected_return"]=json!("报告摘要");
+        v["files"]=json!(["审查所需"]);
+        let (_, job) = post(&mut g,"named",v.clone());
+        assert!(job.is_some());
+        assert_eq!(g.persisted.sessions[0].title,"验收会话");
+        let t = &g.persisted.tasks[0].paused_state.as_ref().unwrap().task;
+        assert_eq!(t.task_id, "T901");
+        assert_eq!(t.checkpoints, "验收节点");
+        assert_eq!(t.expected_return,"报告摘要");
+        assert_eq!(t.return_files,Some(ReturnFilesSpec::ReviewNeeded));
+        assert!(matches!(t.mode, ExecutionMode::Parallel));
+        assert_eq!(t.steps[0].explicit_effort.as_deref(),Some("high"));
+        assert!(post(&mut g,"other",v).1.is_none());
+        assert_eq!(g.persisted.tasks.len(),1);
+    }
+    #[test]
+    fn mobile_no_project_custom_model_and_review_delivery() {
+        let mut g = state();
+        let mut v = request();
+        v["project"] = json!("");
+        v["steps"][0]["model"] = json!("custom-gpt");
+        v["files"] = json!(["审查所需"]);
+        assert!(post(&mut g, "ordinary", v).1.is_some());
+        assert!(g.persisted.sessions[0].project_id.is_none());
+        let r = &mut g.persisted.tasks[0];
+        let mut task = r.paused_state.as_ref().unwrap().task.clone();
+        assert_eq!(task.steps[0].model.as_deref(), Some("custom-gpt"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        let outputs = [
+            CompletedStepOutput { step_index:1, agent:AgentKind::Gpt, output:"返回文件列表：\n- Cargo.toml".into(), is_review_step:false },
+            CompletedStepOutput { step_index:2, agent:AgentKind::Gemini, output:"审查完成".into(), is_review_step:true },
+        ];
+        let paths = review_paths(&outputs, &root, true);
+        assert_eq!(paths, ["Cargo.toml"]);
+        r.batches[0].control.root = Some(root.clone());
+        task.return_files = Some(ReturnFilesSpec::Explicit(paths.iter().map(|p|
+            root.join(p).display().to_string().trim_start_matches(r"\\?\").to_owned()).collect()));
+        finish_phone(r, &task, false);
+        assert!(serde_json::to_string(&r.batches[0]).unwrap().contains("Cargo.toml"));
+    }
+
     #[test]
     fn mobile_duplicate_lost_response_and_restart() {
         let mut g = state();

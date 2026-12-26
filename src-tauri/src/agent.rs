@@ -45,6 +45,7 @@ pub const DEFAULT_STEP_MAX_DURATION_SECS: u64 = 21_600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StepTimeoutPolicy {
+    pub codex_finish_timeout: Duration,
     pub idle_timeout: Duration,
     pub idle_extend: Duration,
     pub max_idle_extensions: usize,
@@ -56,6 +57,7 @@ pub struct StepTimeoutPolicy {
 impl Default for StepTimeoutPolicy {
     fn default() -> Self {
         Self {
+            codex_finish_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(DEFAULT_STEP_IDLE_TIMEOUT_SECS),
             idle_extend: Duration::from_secs(DEFAULT_STEP_IDLE_EXTEND_SECS),
             max_idle_extensions: DEFAULT_STEP_MAX_IDLE_EXTENSIONS,
@@ -187,6 +189,7 @@ pub type NativeSessionCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type LogCallback = Arc<dyn Fn(String) + Send + Sync>;
 const CODEX_QUOTA_ERROR_PREFIX: &str = "[Codex账号额度错误] ";
 const CODEX_SESSION_INVALID_PREFIX: &str = "[Codex会话失效] ";
+const CODEX_FINISH_ERROR_PREFIX: &str = "[Codex 收尾异常] ";
 pub type NativeSessionInvalidatedCallback = Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>;
 pub type ApprovalCallback =
     Arc<dyn Fn(ApprovalPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
@@ -198,6 +201,7 @@ pub type WatchdogJudgeCallback = Arc<
 
 #[derive(Clone, Default)]
 pub struct StepHooks {
+    pub(crate) codex_account: Option<(crate::codex_accounts::AccountStore, String)>,
     pub reported_model: Arc<std::sync::Mutex<Option<String>>>,
     pub quota_wait: Arc<std::sync::Mutex<Option<crate::quota::QuotaWait>>>,
     pub quota_retry: Option<crate::quota::QuotaWait>,
@@ -212,6 +216,13 @@ pub struct StepHooks {
 }
 
 impl StepHooks {
+    fn with_account_enabled<T>(&self, start: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        match &self.codex_account {
+            Some((store, name)) => store.with_enabled(name, start),
+            None => start(),
+        }
+    }
+
     pub fn cancel_reason(&self) -> Option<CancelReason> {
         self.cancel_token.as_ref().and_then(|t| t.cancel_reason())
     }
@@ -330,6 +341,15 @@ mod process_job {
             dw_process_id: DWORD,
         ) -> HANDLE;
         fn CloseHandle(h_object: HANDLE) -> BOOL;
+        fn CancelIoEx(file: HANDLE, overlapped: *mut c_void) -> BOOL;
+    }
+
+    // Tokio uses blocking reads on Windows pipes. Dropping the future alone
+    // leaves a worker waiting for the descendant, even at runtime shutdown.
+    pub fn cancel_pipe_read(pipe: &impl std::os::windows::io::AsRawHandle) {
+        // SAFETY: the borrowed handle is our own read end, valid for the call.
+        // No pending I/O is also a normal outcome.
+        unsafe { CancelIoEx(pipe.as_raw_handle(), null_mut()); }
     }
 
     /// Windows Job Object handle bound to a spawned child process tree.
@@ -546,7 +566,7 @@ async fn monitor_step_health(
     let mut check_seq: u64 = 0;
 
     enum InFlightTrigger {
-        Periodic,
+        Periodic { expected_seq: u64 },
         Idle { expected_seq: u64 },
     }
     let mut in_flight: Option<(
@@ -658,7 +678,7 @@ async fn monitor_step_health(
                     };
                     let fut = judge(input);
                     let handle = tokio::spawn(fut);
-                    in_flight = Some((InFlightTrigger::Periodic, handle));
+                    in_flight = Some((InFlightTrigger::Periodic { expected_seq: cur_seq }, handle));
                 }
             }
         }
@@ -698,9 +718,15 @@ async fn monitor_step_health(
                         Err(e) => Err(format!("watchdog 任务异常: {e}")),
                     };
                     match trigger {
-                        InFlightTrigger::Periodic => {
+                        InFlightTrigger::Periodic { expected_seq } => {
                             match res {
                                 Ok(decision) => {
+                                    if decision.is_high_confidence_loop() && tracker.activity_seq() != expected_seq {
+                                        hooks.emit_log(format!(
+                                            "[watchdog/定期] 判断期间已有新输出，忽略过期循环结论：{}", decision.reason
+                                        ));
+                                        continue;
+                                    }
                                     hooks.emit_log(format!(
                                         "[watchdog/定期] 结论：{}（置信度：{}）— {}",
                                         decision.verdict.as_str(),
@@ -1030,9 +1056,10 @@ pub fn build_dispatch_header(agent: AgentKind, allowed_agents: &[AgentKind]) -> 
         .collect::<Vec<_>>()
         .join("、");
     format!(
-        "你是本次任务的 {} agent\n本会话准入 agent：{}\n只回答你自己的事；不要主动判断或评论其他 agent 是否在线、是否收到，除非用户明确问起。",
+        "你是本次任务的 {} agent\n本会话准入 agent：{}\n当前任务由 harness.exe（PID {}）承载。不得停止、重启或覆盖此宿主，包括打包前结束旧版的操作。遇到冲突请说明并停止相关操作。\n只回答你自己的事；不要主动判断或评论其他 agent 是否在线、是否收到，除非用户明确问起。",
         agent.display_name(),
-        names
+        names,
+        std::process::id()
     )
 }
 
@@ -1081,6 +1108,9 @@ pub fn build_raw_prompt(
     sections.push(format!("步骤：{}", step.instruction.trim()));
     if !task.requirements.trim().is_empty() {
         sections.push(format!("要求：{}", task.requirements.trim()));
+    }
+    if task.reply_to.is_empty() && !task.checkpoints.trim().is_empty() {
+        sections.push(format!("检查点：{}", task.checkpoints.trim()));
     }
     if !task.expected_return.trim().is_empty() {
         sections.push(format!("返回：{}", task.expected_return.trim()));
@@ -1329,7 +1359,7 @@ struct InvocationSpec {
 
 fn model_source(step: &TaskStep) -> &'static str {
     if step.explicit_model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
-        "邮件明确指定"
+        "任务明确指定"
     } else {
         "路由配置默认值"
     }
@@ -1716,19 +1746,27 @@ async fn spawn_and_verify(
         policy,
     )
     .await;
-    if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
-        if let Ok(out) = &result {
-            if !out.success {
-                if crate::codex_accounts::classify_quota_error(&out.stderr, chrono::Utc::now().timestamp()).is_some() {
-                    return Err(format!("{CODEX_QUOTA_ERROR_PREFIX}{}", out.stderr));
-                }
-                if crate::codex_accounts::classify_session_invalid_error(&out.stderr).is_some() {
-                    return Err(format!("{CODEX_SESSION_INVALID_PREFIX}{}", out.stderr));
-                }
+    if let Ok(out) = &result {
+        if !out.success && agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
+            if let Some(error) = codex_account_error(&out.stderr) {
+                return Err(error);
             }
         }
+    } else if result.as_ref().is_err_and(|e| e.starts_with(CODEX_FINISH_ERROR_PREFIX)
+        || e.starts_with(CODEX_QUOTA_ERROR_PREFIX) || e.starts_with(CODEX_SESSION_INVALID_PREFIX)) {
+        // A forced stop or contradictory terminal events cannot certify a completed turn.
+        return result;
     }
     reconcile_step_artifacts(acceptance, result, hooks)
+}
+
+fn codex_account_error(stderr: &str) -> Option<String> {
+    if crate::codex_accounts::classify_quota_error(stderr, chrono::Utc::now().timestamp()).is_some() {
+        Some(format!("{CODEX_QUOTA_ERROR_PREFIX}{stderr}"))
+    } else {
+        crate::codex_accounts::classify_session_invalid_error(stderr)
+            .map(|_| format!("{CODEX_SESSION_INVALID_PREFIX}{stderr}"))
+    }
 }
 
 fn reconcile_step_artifacts(
@@ -1748,7 +1786,13 @@ fn reconcile_step_artifacts(
         return result;
     }
     let recovery = !result.as_ref().is_ok_and(|out| out.success);
-    match gate.verify(recovery) {
+    let final_reply = result
+        .as_ref()
+        .ok()
+        .filter(|out| out.success && out.has_final_reply)
+        .map(|out| out.text.as_str())
+        .unwrap_or_default();
+    match gate.verify_with_reply(recovery, final_reply) {
         Ok(note) => {
             hooks.emit_log(format!("[产出验收] {note}"));
             let mut output = result.unwrap_or_else(|error| SpawnOutput {
@@ -1780,6 +1824,58 @@ fn reconcile_step_artifacts(
             result
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn report_count_uses_final_reply_when_indexed_rows_are_absent() {
+    let fixture = crate::artifact_acceptance::tests::fixture();
+    let original = std::fs::read_to_string(&fixture.report).unwrap();
+    let report = format!(
+        "{original}\n### 4. 提前至 1 月 22 日白白丢弃 1 个完整权益交易日\n正文\n"
+    );
+    std::fs::write(&fixture.report, &report).unwrap();
+    let verify = |text: &str, has_final_reply| {
+        reconcile_step_artifacts(
+            Some(&fixture.gate),
+            Ok(SpawnOutput {
+                has_final_reply,
+                success: true,
+                text: text.into(),
+                stderr: String::new(),
+                native_session_id: None,
+                process_events: vec![],
+                watchdog_notes: vec![],
+            }),
+            &StepHooks::default(),
+        )
+        .map(|out| out.success)
+    };
+    let receipt = format!(
+        "路径：{}\n字节数：{}\nSHA-256：{:X}",
+        fixture.report.display(),
+        report.len(),
+        <sha2::Sha256 as sha2::Digest>::digest(&report)
+    );
+    for reply in ["1. 已完成", "1、已完成", "（1）已完成", &receipt] {
+        assert_eq!(verify(reply, true), Ok(true));
+    }
+    assert!(verify("1. 已完成", false).is_err());
+    assert!(verify("已完成", true).is_err());
+    assert!(verify("1.25 元", true).is_err());
+    assert!(verify(&receipt.replace("T-report-gpt.md", "other.md"), true).is_err());
+    let two = report.replace("1 个完整权益交易日", "2 个完整权益交易日");
+    std::fs::write(&fixture.report, two).unwrap();
+    assert_eq!(verify("1. 路径\n2. 结论", true), Ok(true));
+    assert!(verify("1. 路径\n1. 路径", true).is_err());
+    std::fs::write(
+        &fixture.report,
+        format!("{original}\n### 全部2条批注\n| C00 | 已登记 |\n"),
+    )
+    .unwrap();
+    assert!(verify("1. 路径\n2. 结论", true).is_err());
+    std::fs::remove_file(&fixture.report).unwrap();
+    assert!(verify(&receipt, true).is_err());
 }
 
 #[cfg(test)]
@@ -1898,6 +1994,9 @@ async fn spawn_and_capture(
     hooks: &StepHooks,
     policy: StepTimeoutPolicy,
 ) -> Result<SpawnOutput, String> {
+    if agent == AgentKind::DeepSeek {
+        return Err("DeepSeek 在线调用已停用".into());
+    }
     if let Some(reason) = hooks.cancel_reason() {
         return Err(match reason {
             CancelReason::ManualInterrupt => format!(
@@ -1933,6 +2032,63 @@ async fn spawn_and_capture(
     }
 }
 
+const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn drain_cli_stderr(
+    pipe: Option<tokio::process::ChildStderr>,
+    bytes: &mut Vec<u8>,
+    deadline: Option<tokio::time::Instant>,
+    hooks: &StepHooks,
+) {
+    let Some(mut pipe) = pipe else { return };
+    let until = tokio::time::Instant::now() + EXIT_DRAIN_TIMEOUT;
+    let deadline = deadline.map_or(until, |d| d.min(until));
+    if tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            _ = hooks.wait_cancelled() => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+            _ = pipe.read_to_end(bytes) => return,
+        }
+    }
+    #[cfg(windows)]
+    process_job::cancel_pipe_read(&pipe);
+}
+
+// Windows may signal the process handle before Tokio's wait callback runs.
+// Poll this branch before the watchdog, including when a judgment becomes ready.
+async fn wait_for_cli_exit(child: &mut tokio::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    std::future::poll_fn(|cx| {
+        if let Some(exit) = child.try_wait()? {
+            return std::task::Poll::Ready(Ok(exit));
+        }
+        std::pin::pin!(child.wait()).poll(cx)
+    }).await
+}
+
+fn codex_risk_signal(diagnostics: &str) -> Option<&'static str> {
+    let lower = diagnostics.to_ascii_lowercase();
+    if ["serveroverloaded", "server_overloaded", "at capacity", "容量不足"]
+        .iter().any(|s| lower.contains(s)) {
+        return Some("账号风控信号：模型容量不足");
+    }
+    if ["select", "choose", "pick", "try", "switch to"].iter().any(|verb| {
+        ["a different model", "another model", "a new model", "a model", "model"].iter()
+            .any(|object| lower.contains(&format!("{verb} {object}")))
+    }) || ["switch models", "选择模型", "选择其他模型", "选择另一个模型", "选择不同的模型", "切换模型"]
+        .iter().any(|s| lower.contains(s)) {
+        return Some("账号风控信号：官方提示选择模型");
+    }
+    None
+}
+
+fn codex_exit_reason(diagnostics: &str) -> Option<&'static str> {
+    if crate::codex_accounts::classify_quota_error(diagnostics, chrono::Utc::now().timestamp()).is_some() {
+        return Some("额度耗尽或限流");
+    }
+    codex_risk_signal(diagnostics).or_else(||
+        crate::codex_accounts::classify_session_invalid_error(diagnostics).map(|_| "会话失效"))
+}
+
 /// Non-blocking line-by-line streaming runner for `agy --output-format stream-json`,
 /// `codex exec --json`, and `claude --output-format stream-json --verbose`.
 #[allow(clippy::too_many_arguments)]
@@ -1946,9 +2102,10 @@ async fn spawn_stream_cli(
     policy: StepTimeoutPolicy,
     wd_ctx: WatchdogRunContext,
 ) -> Result<SpawnOutput, String> {
-    let mut child = create_command(binary, spec, workdir)
-        .spawn()
-        .map_err(|e| format!("启动子进程 {} 失败: {e}", binary.display()))?;
+    let mut child = hooks.with_account_enabled(|| {
+        create_command(binary, spec, workdir).spawn()
+            .map_err(|e| format!("启动子进程 {} 失败: {e}", binary.display()))
+    })?;
     let mut job = child.id().and_then(ProcessJob::attach_pid);
     let tracker = ActivityTracker::new();
 
@@ -1965,158 +2122,172 @@ async fn spawn_stream_cli(
         None
     };
 
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|stderr| spawn_stderr_reader(stderr, tracker.clone()));
-
+    let mut stderr_pipe = child.stderr.take();
+    let mut stderr_bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut lines = child.stdout.take().map(|s| BufReader::new(s).lines());
     let mut raw_stdout_lines = Vec::new();
+    let mut codex_errors = Vec::new();
     let mut collector = ProcessEventCollector::new();
     let mut state = StreamParseState::default();
     let mut reported_sid = false;
-    let stdout_opt = child.stdout.take();
+    let mut status = None;
+    let mut finish_deadline: Option<tokio::time::Instant> = None;
+    let mut stdout_error = None;
+    let mut drain_expired = false;
+    let monitor = monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone());
+    tokio::pin!(monitor);
 
-    let wait_outcome: Result<std::process::ExitStatus, MonitorStopReason> = {
-        let tracker_for_read = tracker.clone();
-        let wd_for_read = wd_ctx.clone();
-        let read_and_wait = async {
-            if let Some(stdout) = stdout_opt {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if !line.is_empty() {
-                        tracker_for_read.touch();
+    // Poll exit and both pipes independently. A descendant can keep a pipe open
+    // long after the CLI has exited. Tail output must never reset the deadline.
+    let stopped = loop {
+        if status.is_some() && lines.is_none() {
+            break None;
+        }
+        tokio::select! {
+            biased;
+            reason = hooks.wait_cancelled() => break Some(match reason {
+                CancelReason::ManualInterrupt => MonitorStopReason::UserInterrupted,
+                CancelReason::PreemptedByLocalMessage => MonitorStopReason::PreemptedByLocalMessage,
+            }),
+            _ = async { tokio::time::sleep_until(finish_deadline.unwrap()).await }, if finish_deadline.is_some() => {
+                drain_expired = true;
+                if status.is_none() {
+                    status = child.try_wait().ok().flatten();
+                }
+                break None;
+            }
+            result = wait_for_cli_exit(&mut child), if status.is_none() => match result {
+                Ok(exit) => {
+                    status = Some(exit);
+                    let until = tokio::time::Instant::now() + EXIT_DRAIN_TIMEOUT;
+                    finish_deadline = Some(finish_deadline.map_or(until, |d| d.min(until)));
+                    if agent == AgentKind::Gpt {
+                        hooks.emit_log(format!("[Codex 收尾] 进程退出码 {:?}，stdout 已关闭={}，停止 watchdog，排空上限 {}",
+                            exit.code(), lines.is_none(), format_duration_zh(EXIT_DRAIN_TIMEOUT)));
                     }
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        raw_stdout_lines.push(line.clone());
+                }
+                Err(err) => {
+                    if let Some(h) = stdin_handle { h.abort(); }
+                    kill_process_tree(&mut child, &mut job).await;
+                    cleanup_spec_temp_files(spec);
+                    return Err(format!("等待子进程结束失败: {err}"));
+                }
+            },
+            reason = &mut monitor, if status.is_none() && finish_deadline.is_none() => break Some(reason),
+            read = async { stderr_pipe.as_mut().unwrap().read(&mut chunk).await }, if stderr_pipe.is_some() => {
+                match read {
+                    Ok(0) | Err(_) => stderr_pipe = None,
+                    Ok(n) => {
+                        tracker.touch();
+                        stderr_bytes.extend_from_slice(&chunk[..n]);
                     }
-                    if trimmed.starts_with('{') {
-                        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                            match agent {
-                                AgentKind::Gpt => stream_parser::handle_codex_exec_json_line(
-                                    &val,
-                                    workdir,
-                                    &mut collector,
-                                    &mut state,
-                                    &mut |ev| {
-                                        tracker_for_read.touch();
-                                        wd_for_read.record_agent_event(&ev);
-                                        hooks.emit_event(ev);
-                                    },
-                                ),
-                                AgentKind::DeepSeek => {
-                                    stream_parser::handle_claude_stream_json_line(
-                                        &val,
-                                        workdir,
-                                        &mut collector,
-                                        &mut state,
-                                        &mut |ev| {
-                                            tracker_for_read.touch();
-                                            wd_for_read.record_agent_event(&ev);
-                                            hooks.emit_event(ev);
-                                        },
-                                    )
-                                }
-                                AgentKind::Gemini => stream_parser::handle_agy_stream_json_line(
-                                    &val,
-                                    workdir,
-                                    &mut collector,
-                                    &mut state,
-                                    &mut |ev| {
-                                        tracker_for_read.touch();
-                                        wd_for_read.record_agent_event(&ev);
-                                        hooks.emit_event(ev);
-                                    },
-                                ),
-                            }
-                            if !reported_sid {
-                                if let Some(ref sid) = state.native_session_id {
-                                    hooks.emit_native_session_id(sid);
-                                    reported_sid = true;
-                                }
+                }
+            }
+            read = async { lines.as_mut().unwrap().next_line().await }, if lines.is_some() => {
+                let line = match read {
+                    Ok(Some(line)) => line,
+                    result => {
+                        stdout_error = result.err();
+                        if agent == AgentKind::Gpt {
+                            hooks.emit_log(match &stdout_error {
+                                Some(err) => format!("[Codex 收尾] stdout 读取错误：{err}"),
+                                None => "[Codex 收尾] stdout EOF".into(),
+                            });
+                        }
+                        lines = None;
+                        continue;
+                    }
+                };
+                if !line.is_empty() { tracker.touch(); }
+                let trimmed = line.trim();
+                if trimmed.is_empty() { continue; }
+                if trimmed.starts_with('{') {
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        let mut emit = |ev| {
+                            tracker.touch();
+                            wd_ctx.record_agent_event(&ev);
+                            hooks.emit_event(ev);
+                        };
+                        match agent {
+                            AgentKind::Gpt => stream_parser::handle_codex_exec_json_line(
+                                &val, workdir, &mut collector, &mut state, &mut emit),
+                            AgentKind::DeepSeek => stream_parser::handle_claude_stream_json_line(
+                                &val, workdir, &mut collector, &mut state, &mut emit),
+                            AgentKind::Gemini => stream_parser::handle_agy_stream_json_line(
+                                &val, workdir, &mut collector, &mut state, &mut emit),
+                        }
+                        if agent == AgentKind::Gpt && matches!(val["type"].as_str(), Some("error" | "turn.failed")) {
+                            codex_errors.push(line.clone());
+                        }
+                        if val["type"] == "turn.completed" && state.codex_turn_completed {
+                            let until = tokio::time::Instant::now() + policy.codex_finish_timeout;
+                            finish_deadline = Some(finish_deadline.map_or(until, |d| d.min(until)));
+                            hooks.emit_log(format!(
+                                "[Codex 收尾] turn.completed，收到最终消息={}，限时 {}，停止空闲延期",
+                                state.final_response.is_some(), format_duration_zh(policy.codex_finish_timeout)
+                            ));
+                        }
+                        if !reported_sid {
+                            if let Some(ref sid) = state.native_session_id {
+                                hooks.emit_native_session_id(sid);
+                                reported_sid = true;
                             }
                         }
                     }
                 }
+                raw_stdout_lines.push(line);
             }
-
-            child.wait().await
+        }
+    };
+    if let Some(h) = stdin_handle { h.abort(); }
+    if let Some(reason) = stopped {
+        let elapsed = tracker.elapsed();
+        let pid = kill_process_tree(&mut child, &mut job).await;
+        cleanup_spec_temp_files(spec);
+        return Err(format_stop_message(step_index, agent, reason, policy, elapsed, pid));
+    }
+    if drain_expired {
+        #[cfg(windows)]
+        if let Some(reader) = lines.as_mut() {
+            process_job::cancel_pipe_read(reader.get_ref().get_ref());
+        }
+        hooks.emit_log(format!(
+            "[{} 收尾] 已到时，退出码 {:?}，stdout 未关闭={}，收到最终消息={}",
+            agent.cli_name(), status.and_then(|s| s.code()), lines.is_some(), state.final_response.is_some()
+        ));
+    }
+    if status.is_none() {
+        let pid = kill_process_tree(&mut child, &mut job).await;
+        hooks.emit_log(format!("[Codex 收尾] 清理目标 PID {pid:?}，清理后状态 {:?}", child.try_wait()));
+    } else if let Some(j) = job.as_mut() {
+        j.disarm_and_close();
+    }
+    drain_cli_stderr(stderr_pipe, &mut stderr_bytes, finish_deadline, hooks).await;
+    if let Some(cancel) = hooks.cancel_reason() {
+        cleanup_spec_temp_files(spec);
+        let reason = match cancel {
+            CancelReason::ManualInterrupt => MonitorStopReason::UserInterrupted,
+            CancelReason::PreemptedByLocalMessage => MonitorStopReason::PreemptedByLocalMessage,
         };
-
-        tokio::select! {
-            res = read_and_wait => match res {
-                Ok(st) => Ok(st),
-                Err(e) => {
-                    if let Some(h) = stdin_handle { h.abort(); }
-                    if let Some(h) = stderr_handle { h.abort(); }
-                    let _ = kill_process_tree(&mut child, &mut job).await;
-                    cleanup_spec_temp_files(spec);
-                    return Err(format!("等待子进程结束失败: {e}"));
-                }
-            },
-            reason = monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone()) => Err(reason),
-        }
-    };
-
-    let status = match wait_outcome {
-        Ok(st) => {
-            if let Some(h) = stdin_handle {
-                h.abort();
-            }
-            if let Some(j) = job.as_mut() {
-                j.disarm_and_close();
-            }
-            st
-        }
-        Err(reason) => {
-            if let Some(h) = stdin_handle {
-                h.abort();
-            }
-            if let Some(h) = stderr_handle {
-                h.abort();
-            }
-            let elapsed = tracker.elapsed();
-            let killed_pid = kill_process_tree(&mut child, &mut job).await;
-            cleanup_spec_temp_files(spec);
-            return Err(format_stop_message(
-                step_index,
-                agent,
-                reason,
-                policy,
-                elapsed,
-                killed_pid,
-            ));
-        }
-    };
-
-    let stderr = match stderr_handle {
-        Some(mut h) => match tokio::time::timeout(Duration::from_secs(3), &mut h).await {
-            Ok(Ok(s)) => s,
-            _ => {
-                h.abort();
-                String::new()
-            }
-        },
-        None => String::new(),
-    };
+        return Err(format_stop_message(step_index, agent, reason, policy, tracker.elapsed(), None));
+    }
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
     if let Some(ref ctx_file) = spec.temp_context_file {
         let _ = std::fs::remove_file(ctx_file);
     }
 
     let raw_stdout = raw_stdout_lines.join("\n");
-    let diagnostic_lines = if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
-        raw_stdout_lines.iter().filter(|line| {
-            serde_json::from_str::<Value>(line).ok().is_some_and(|v| {
-                matches!(v.get("type").and_then(Value::as_str), Some("error" | "turn.failed"))
-                    && (crate::codex_accounts::classify_quota_error(line, chrono::Utc::now().timestamp()).is_some()
-                        || crate::codex_accounts::classify_session_invalid_error(line).is_some())
-            })
-        }).cloned().collect::<Vec<_>>()
-    } else { Vec::new() };
-    hooks.emit_log(format!("[进程终态] {}：退出码 {:?}，协议错误标志 {}", agent.cli_name(), status.code(), state.is_error_result));
+    let success = status.is_some_and(|s| s.success()) && !state.is_error_result;
+    // Only inspect CLI error events, never assistant text or command output.
+    // A successful turn may contain transient errors from earlier reconnects.
+    if success && state.codex_turn_completed {
+        codex_errors.retain(|line| codex_account_error(line).is_some());
+    }
+    let stderr = if codex_errors.is_empty() { stderr } else { format!("{stderr}\n{}", codex_errors.join("\n")) };
     let codex_file_text = if let Some(ref out_file) = spec.codex_output_file {
-        let text = if status.success() {
+        let text = if status.is_some_and(|s| s.success()) {
             std::fs::read_to_string(out_file)
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -2133,6 +2304,42 @@ async fn spawn_stream_cli(
     let (text, has_final_reply) = response_or_diagnostics(
         agent, state.final_response, state.last_assistant_text, codex_file_text, &raw_stdout,
     );
+    let account_error = if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
+        codex_account_error(&stderr)
+    } else { None };
+    let classification = if agent == AgentKind::Gpt && (!success || !state.codex_turn_completed || account_error.is_some()) {
+        codex_exit_reason(&stderr)
+    } else { None };
+    let exit_reason = classification.unwrap_or_else(|| match status {
+        None => "回合完成后进程未退出",
+        Some(s) if !s.success() => "进程异常退出",
+        _ if state.is_error_result => "协议错误",
+        _ if stdout_error.is_some() => "stdout 读取失败",
+        _ if drain_expired && !has_final_reply => "排空到期，缺少最终消息",
+        _ => "正常退出",
+    });
+    hooks.emit_log(format!("[进程终态] {}：退出码 {:?}，退出原因 {}，协议错误标志 {}",
+        agent.cli_name(), status.and_then(|s| s.code()), exit_reason, state.is_error_result));
+    if let Some(error) = account_error {
+        return Err(error);
+    }
+    if let Some(reason) = classification {
+        return Err(format!("{CODEX_FINISH_ERROR_PREFIX}{reason}：{}", truncate_log(&stderr, 600)));
+    }
+    if state.codex_turn_completed || (agent == AgentKind::Gpt && drain_expired) {
+        let reason = match status {
+            None => Some(format!("回合完成后 {} 内进程未退出，已请求清理", format_duration_zh(policy.codex_finish_timeout))),
+            Some(s) if !s.success() => Some(format!("进程异常退出 {s}")),
+            _ if state.is_error_result => Some("收到协议错误".into()),
+            _ if stdout_error.is_some() => Some("stdout 读取失败".into()),
+            _ if drain_expired && !has_final_reply => Some("stdout 未关闭，最终消息缺失或与输出文件不符".into()),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            hooks.emit_log(format!("{CODEX_FINISH_ERROR_PREFIX}{reason}"));
+            return Err(format!("{CODEX_FINISH_ERROR_PREFIX}{reason}"));
+        }
+    }
 
     let sid = state
         .native_session_id
@@ -2152,9 +2359,9 @@ async fn spawn_stream_cli(
 
     Ok(SpawnOutput {
         has_final_reply,
-        success: status.success() && !state.is_error_result && diagnostic_lines.is_empty(),
+        success,
         text: text.trim().to_string(),
-        stderr: if diagnostic_lines.is_empty() { stderr } else { format!("{stderr}\n{}", diagnostic_lines.join("\n")) },
+        stderr,
         native_session_id: sid,
         process_events,
         watchdog_notes: wd_ctx.take_action_notes(),
@@ -2961,9 +3168,10 @@ async fn spawn_codex_app_server(
     policy: StepTimeoutPolicy,
     wd_ctx: WatchdogRunContext,
 ) -> Result<SpawnOutput, String> {
-    let mut child = create_command(binary, spec, workdir)
-        .spawn()
-        .map_err(|e| format!("启动 codex app-server 失败: {e}"))?;
+    let mut child = hooks.with_account_enabled(|| {
+        create_command(binary, spec, workdir).spawn()
+            .map_err(|e| format!("启动 codex app-server 失败: {e}"))
+    })?;
     let mut job = child.id().and_then(ProcessJob::attach_pid);
     let tracker = ActivityTracker::new();
 
@@ -2975,10 +3183,11 @@ async fn spawn_codex_app_server(
         }
     };
 
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|stderr| spawn_stderr_reader(stderr, tracker.clone()));
+    let mut stderr_pipe = child.stderr.take();
+    let mut stderr_bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut exit_status = None;
+    let mut drain_deadline = None;
 
     if let Err(e) = write_json_line(
         &mut stdin,
@@ -2994,7 +3203,6 @@ async fn spawn_codex_app_server(
     )
     .await
     {
-        if let Some(h) = stderr_handle { h.abort(); }
         let _ = kill_process_tree(&mut child, &mut job).await;
         return Err(e);
     }
@@ -3006,13 +3214,13 @@ async fn spawn_codex_app_server(
     let mut rpc_error: Option<String> = None;
     let wd_str = workdir.display().to_string();
     let prompt_text = spec.stdin_prompt.as_deref().unwrap_or("").to_string();
-    let stdout_opt = child.stdout.take();
+    let mut stdout_opt = child.stdout.take();
 
     let loop_outcome: Result<Result<(), String>, MonitorStopReason> = {
         let tracker_for_read = tracker.clone();
         let wd_for_read = wd_ctx.clone();
         let read_loop = async {
-            if let Some(stdout) = stdout_opt {
+            if let Some(stdout) = stdout_opt.as_mut() {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     if !line.is_empty() {
@@ -3245,6 +3453,7 @@ async fn spawn_codex_app_server(
                                     thread_params["model"] = json!(m.trim());
                                 }
                             }
+                            hooks.with_account_enabled(|| Ok(()))?;
                             if let Some(ref rid) = spec.resume_session_id {
                                 thread_params["threadId"] = json!(rid);
                                 write_json_line(
@@ -3312,6 +3521,7 @@ async fn spawn_codex_app_server(
                                     turn_params["model"] = json!(m.trim());
                                 }
                             }
+                            hooks.with_account_enabled(|| Ok(()))?;
                             write_json_line(
                                 &mut stdin,
                                 &json!({
@@ -3336,20 +3546,50 @@ async fn spawn_codex_app_server(
             Ok(())
         };
 
-        tokio::select! {
-            res = read_loop => Ok(res),
-            reason = monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone()) => Err(reason),
+        let monitor = monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone());
+        tokio::pin!(read_loop, monitor);
+        loop {
+            tokio::select! {
+                biased;
+                cancel = hooks.wait_cancelled() => break Err(match cancel {
+                    CancelReason::ManualInterrupt => MonitorStopReason::UserInterrupted,
+                    CancelReason::PreemptedByLocalMessage => MonitorStopReason::PreemptedByLocalMessage,
+                }),
+                exit = wait_for_cli_exit(&mut child), if exit_status.is_none() => match exit {
+                    Ok(status) => {
+                        exit_status = Some(status);
+                        drain_deadline = Some(tokio::time::Instant::now() + EXIT_DRAIN_TIMEOUT);
+                        hooks.emit_log(format!("[Codex 收尾] app-server 退出码 {:?}，停止 watchdog，排空上限 {}",
+                            status.code(), format_duration_zh(EXIT_DRAIN_TIMEOUT)));
+                    }
+                    Err(e) => break Ok(Err(format!("等待 codex app-server 退出失败: {e}"))),
+                },
+                reason = &mut monitor, if exit_status.is_none() => break Err(reason),
+                _ = async { tokio::time::sleep_until(drain_deadline.unwrap()).await }, if drain_deadline.is_some() => break Ok(Ok(())),
+                res = &mut read_loop => break Ok(res),
+                read = async { stderr_pipe.as_mut().unwrap().read(&mut chunk).await }, if stderr_pipe.is_some() => match read {
+                    Ok(0) | Err(_) => stderr_pipe = None,
+                    Ok(n) => {
+                        tracker.touch();
+                        stderr_bytes.extend_from_slice(&chunk[..n]);
+                    }
+                }
+            }
         }
     };
 
     drop(stdin);
     let elapsed = tracker.elapsed();
-    let killed_pid = kill_process_tree(&mut child, &mut job).await;
+    let killed_pid = if exit_status.is_some() {
+        #[cfg(windows)]
+        if let Some(pipe) = stdout_opt.as_ref() { process_job::cancel_pipe_read(pipe); }
+        if let Some(j) = job.as_mut() { j.disarm_and_close(); }
+        None
+    } else {
+        kill_process_tree(&mut child, &mut job).await
+    };
 
     if let Err(reason) = loop_outcome {
-        if let Some(h) = stderr_handle {
-            h.abort();
-        }
         return Err(format_stop_message(
             step_index,
             AgentKind::Gpt,
@@ -3359,34 +3599,33 @@ async fn spawn_codex_app_server(
             killed_pid,
         ));
     }
-    if let Ok(Err(io_err)) = loop_outcome {
-        if let Some(h) = stderr_handle {
-            h.abort();
+    drain_cli_stderr(stderr_pipe, &mut stderr_bytes, drain_deadline, hooks).await;
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    if let Ok(Err(ref io_err)) = loop_outcome {
+        rpc_error = Some(io_err.clone());
+    }
+    if !turn_succeeded || exit_status.is_some_and(|s| !s.success()) {
+        let diagnostics = format!("{}\n{stderr}", rpc_error.as_deref().unwrap_or_default());
+        let classification = codex_exit_reason(&diagnostics);
+        let reason = classification.unwrap_or("app-server 异常结束");
+        hooks.emit_log(format!("[进程终态] codex app-server：退出码 {:?}，退出原因 {reason}",
+            exit_status.and_then(|s| s.code())));
+        if spec.envs.contains_key("CODEX_HOME") {
+            if let Some(error) = codex_account_error(&diagnostics) { return Err(error); }
         }
+        if classification.is_some() || (exit_status.is_some() && rpc_error.is_none()) {
+            return Err(format!("{CODEX_FINISH_ERROR_PREFIX}{reason}：{}", truncate_log(&diagnostics, 600)));
+        }
+    }
+    if let Ok(Err(io_err)) = loop_outcome {
         return Err(io_err);
     }
-
-    let stderr = match stderr_handle {
-        Some(mut h) => match tokio::time::timeout(Duration::from_secs(3), &mut h).await {
-            Ok(Ok(s)) => s,
-            _ => {
-                h.abort();
-                String::new()
-            }
-        },
-        None => String::new(),
-    };
 
     let mut process_events = collector.into_events();
     process_events.extend(wd_ctx.take_watchdog_events());
     let watchdog_notes = wd_ctx.take_action_notes();
 
     if let Some(err) = rpc_error {
-        let stderr = if spec.envs.contains_key("CODEX_HOME")
-            && (crate::codex_accounts::classify_quota_error(&err, chrono::Utc::now().timestamp()).is_some()
-                || crate::codex_accounts::classify_session_invalid_error(&err).is_some()) {
-            format!("{stderr}\n{err}")
-        } else { stderr };
         return Ok(SpawnOutput {
             has_final_reply: false,
             success: false,
@@ -4088,6 +4327,7 @@ where
         }
 
         let mut account_hooks = hooks.clone();
+        account_hooks.codex_account = account.as_ref().map(|a| (store.clone(), a.name.clone()));
         let original_callback = hooks.on_native_session_id.clone();
         let session_store = store.clone();
         let account_name = owner.to_string();
@@ -4111,6 +4351,9 @@ where
         }));
         let mut replayed_session = false;
         loop {
+            if pooled && !store.enabled(owner)? {
+                break;
+            }
             let result = invoke(ctx.clone(), account_hooks.clone(), home.clone()).await;
             if let Some(error) = binding_error.lock().unwrap().take() {
                 return Err(error);
@@ -4122,6 +4365,10 @@ where
                         return Err(err);
                     }
                     if pooled {
+                        // Only retry the pre-request rejection, never a failed turn on a now-disabled account.
+                        if err == crate::codex_accounts::account_disabled_error(owner) {
+                            break;
+                        }
                         if let Some(raw_error) = err.strip_prefix(CODEX_SESSION_INVALID_PREFIX) {
                             let Some(raw_line) =
                                 crate::codex_accounts::classify_session_invalid_error(raw_error)
@@ -4799,14 +5046,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_disable_during_attempt_blocks_fallback_and_reselects_on_replay() {
+        use crate::codex_accounts::{tests::Fixture, PoolAction};
+        let f = Fixture::new();
+        f.accounts(&["a", "b"]);
+        f.0.remember_session("old-a".into(), "a".into()).unwrap();
+        let ctx = StepExecutionContext { resume_session_id: Some("old-a".into()), ..Default::default() };
+        let mut attempts = Vec::new();
+        run_codex_account_attempts(&f.0, &ctx, &StepHooks::default(), |ctx, hooks, home| {
+            let home = home.unwrap();
+            attempts.push(home.file_name().unwrap().to_string_lossy().into_owned());
+            if attempts.len() == 1 {
+                f.0.configure(Some(PoolAction::Enable { name: "a".into(), enabled: false })).unwrap();
+                let blocked: Result<(), String> = hooks.with_account_enabled(|| panic!("禁用后不能再启动子进程"));
+                assert!(blocked.unwrap_err().contains("已禁用"));
+                std::future::ready(Err(format!("{CODEX_SESSION_INVALID_PREFIX}thread old-a not found")))
+            } else {
+                assert!(ctx.resume_session_id.is_none());
+                std::future::ready(Ok(()))
+            }
+        }, |_| {}).await.unwrap();
+        assert_eq!(attempts, ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn codex_disable_during_init_reselects_only_on_the_original_disabled_error() {
+        use crate::codex_accounts::{tests::Fixture, PoolAction};
+        for (has_b, sent) in [(true, false), (false, false), (true, true)] {
+            let f = Fixture::new();
+            f.accounts(if has_b { &["a", "b"] } else { &["a"] });
+            let hooks = StepHooks::default();
+            let mut attempts = Vec::new();
+            let mut turns = Vec::new();
+            let result = run_codex_account_attempts(&f.0, &StepExecutionContext::default(), &hooks, |ctx, h, home| {
+                let name = home.unwrap().file_name().unwrap().to_string_lossy().into_owned();
+                attempts.push(name.clone());
+                assert!(ctx.resume_session_id.is_none());
+                if name == "a" {
+                    if sent {
+                        turns.push(name.clone());
+                    }
+                    f.0.configure(Some(PoolAction::Enable { name, enabled: false })).unwrap();
+                    if sent {
+                        return std::future::ready(Err("turn failed".to_string()));
+                    }
+                    return std::future::ready(h.with_account_enabled(|| panic!("禁用后不得发送 turn/start")));
+                }
+                turns.push(name);
+                std::future::ready(Ok(()))
+            }, |_| {}).await;
+            if sent {
+                assert_eq!(result.unwrap_err(), "turn failed");
+                assert_eq!(attempts, ["a"]);
+                assert_eq!(turns, ["a"]);
+            } else if has_b {
+                result.unwrap();
+                assert_eq!(attempts, ["a", "b"]);
+                assert_eq!(turns, ["b"]);
+            } else {
+                assert_eq!(result.unwrap_err(), "Codex 账号已全部禁用，请先解禁至少一个账号。");
+                assert_eq!(attempts, ["a"]);
+                assert!(turns.is_empty());
+            }
+            assert!(hooks.quota_wait.lock().unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn disabled_pool_does_not_trigger_quota_recovery() {
         let f = crate::codex_accounts::tests::Fixture::new();
-        f.accounts(&["a"]);
-        f.0.configure(Some(crate::codex_accounts::PoolAction::Enable { name: "a".into(), enabled: false })).unwrap();
+        f.accounts(&["a", "b"]);
+        for name in ["a", "b"] {
+            f.usage(name, 0.0, 0.0);
+            f.0.configure(Some(crate::codex_accounts::PoolAction::Enable { name: name.into(), enabled: false })).unwrap();
+        }
+        let view = crate::codex_accounts::PoolView::from(f.0.configure(None).unwrap());
+        assert_eq!(view.available_count, 0);
+        assert!(view.next_session.is_none());
         let hooks = StepHooks::default();
         let result: Result<(), String> = run_codex_account_attempts(&f.0, &StepExecutionContext::default(), &hooks,
             |_, _, _| async { panic!("未启用的账号不得执行") }, |_| {}).await;
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), "Codex 账号已全部禁用，请先解禁至少一个账号。");
         assert!(hooks.quota_wait.lock().unwrap().is_none());
     }
 
@@ -4823,6 +5143,60 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(accounts, ["a", "b"]);
         assert!(error.contains("a：额度耗尽；预计恢复") && error.contains("b：额度耗尽；预计恢复"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_disable_during_init_after_thread_resume_starts_a_fresh_turn_on_b() {
+        use crate::codex_accounts::{tests::Fixture, PoolAction};
+        let f = Fixture::new();
+        f.accounts(&["a", "b"]);
+        f.0.remember_session("old-a".into(), "a".into()).unwrap();
+        let store = f.0.clone();
+        let hooks = StepHooks {
+            on_native_session_id: Some(Arc::new(move |id| {
+                if id == "old-a" {
+                    store.configure(Some(PoolAction::Enable { name: "a".into(), enabled: false })).unwrap();
+                }
+            })),
+            ..Default::default()
+        };
+        let ctx = StepExecutionContext { resume_session_id: Some("old-a".into()), ..Default::default() };
+        let mut attempts = Vec::new();
+        let out = run_codex_account_attempts(&f.0, &ctx, &hooks, |ctx, hooks, home| {
+            let home = home.unwrap();
+            attempts.push(home.file_name().unwrap().to_string_lossy().into_owned());
+            async move {
+                let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+                let cfg = AppConfig { permission_mode: PermissionMode::AskApproval, ..Default::default() };
+                let mut spec = build_invocation(&step, "test", &cfg, None, None, ctx.resume_session_id.as_deref(), &[], &[])?;
+                set_codex_home(&mut spec, Some(&home));
+                let script = r#"
+while ($line = [Console]::ReadLine()) {
+ $r = $line | ConvertFrom-Json
+ switch ($r.method) {
+  'initialize' { '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  'thread/resume' { '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"old-a"}}}' }
+  'thread/start' { '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"new-b"}}}' }
+  'turn/start' {
+   if ($r.params.threadId -ne 'new-b') { throw 'unexpected turn on a' }
+   '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}'
+   exit
+  }
+ }
+}
+"#;
+                spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()];
+                spawn_and_verify(None, 1, AgentKind::Gpt, "disable during init", Path::new("powershell.exe"), &spec,
+                    Path::new(env!("CARGO_MANIFEST_DIR")), &hooks, StepTimeoutPolicy::default()).await
+            }
+        }, |_| {}).await.unwrap();
+        assert!(out.success);
+        assert_eq!(attempts, ["a", "b"]);
+        assert_eq!(out.native_session_id.as_deref(), Some("new-b"));
+        assert_eq!(f.0.session_owner("old-a").unwrap().as_deref(), Some("a"));
+        assert_eq!(f.0.session_owner("new-b").unwrap().as_deref(), Some("b"));
+        assert!(hooks.quota_wait.lock().unwrap().is_none());
     }
 
     #[cfg(windows)]
@@ -5021,10 +5395,10 @@ while ($line = [Console]::ReadLine()) {
             let cfg = AppConfig { permission_mode, ..AppConfig::default() };
             for resume in [None, Some("test-session")] {
                 let spec = build_invocation(&step, "hello", &cfg, None, None, resume, &[], &[]).unwrap();
-                assert_eq!(spec.model_source, "邮件明确指定");
+                assert_eq!(spec.model_source, "任务明确指定");
                 let note = model_fallback_note(&spec, 1, "codex", "工具默认模型");
                 assert!(note.contains("已自动回退为 工具默认模型"));
-                assert!(note.contains("要求模型：gpt-9.9-fake（来源：邮件明确指定）"));
+                assert!(note.contains("要求模型：gpt-9.9-fake（来源：任务明确指定）"));
                 assert!(note.contains("实际模型：执行端未提供；可用列表：执行端未提供"));
                 assert!(!note.contains("实际模型：gpt-9.9-fake"));
                 let fallback = build_invocation(&step, "hello", &cfg, Some(None), None, None, &[], &[]).unwrap();
@@ -5286,6 +5660,7 @@ while ($line = [Console]::ReadLine()) {
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -5350,6 +5725,7 @@ while ($line = [Console]::ReadLine()) {
                 project_name: None,
                 allowed_agents: None,
                 return_files: None,
+                clear_return_files: false,
                 raw_attachments: Vec::new(),
                 dispatch_attachments: Vec::new(),
                 dispatch_attachment_notes: Vec::new(),
@@ -5433,6 +5809,7 @@ while ($line = [Console]::ReadLine()) {
                 project_name: None,
                 allowed_agents: None,
                 return_files: None,
+                clear_return_files: false,
                 raw_attachments: Vec::new(),
                 dispatch_attachments: Vec::new(),
                 dispatch_attachment_notes: Vec::new(),
@@ -5521,6 +5898,7 @@ while ($line = [Console]::ReadLine()) {
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -5740,6 +6118,202 @@ while ($line = [Console]::ReadLine()) {
         assert!(is_step_timeout_error(&cap_msg));
         assert!(cap_msg.contains("360 分钟上限"));
         assert!(cap_msg.contains("已终止进程"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_terminal_drain_observes_exit_eof_tail_and_cancel() {
+        assert_eq!(StepTimeoutPolicy::default().codex_finish_timeout, Duration::from_secs(30));
+        const HOLD: &str = r#"
+            $p = [Diagnostics.ProcessStartInfo]::new('powershell.exe','-NoProfile -NonInteractive -Command Start-Sleep -Seconds 2')
+            $p.UseShellExecute = $false
+            $p.CreateNoWindow = $true
+            $p.RedirectStandardInput = $true
+            [Diagnostics.Process]::Start($p).Dispose()
+        "#;
+        for (reply, tail, expected) in [
+            (true, "", "ok"),
+            (true, HOLD, "stdout 未关闭=true"),
+            (false, HOLD, "最终消息缺失"),
+            (true, "while ($true) { '{}'; Start-Sleep -Milliseconds 50 }", "进程未退出"),
+            (true, "exit 7", "异常退出"),
+            (true, r#"'{"type":"error","message":"tail"}'"#, "协议错误"),
+            (true, "[Console]::Error.WriteLine('You' + [char]0x2019 + 've hit your usage limit.')", CODEX_QUOTA_ERROR_PREFIX),
+            (true, "Start-Sleep -Seconds 3", USER_INTERRUPTED_MARKER),
+        ] {
+            let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+            let cfg = AppConfig { permission_mode: PermissionMode::FullControl, ..Default::default() };
+            let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+            spec.envs.insert("CODEX_HOME".into(), env!("CARGO_MANIFEST_DIR").into());
+            let script = format!(r#"
+                [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                if (${reply}) {{ '{{"type":"item.completed","item":{{"type":"agent_message","phase":"final_answer","text":"final"}}}}' }}
+                '{{"type":"turn.completed"}}'
+                [Console]::Out.Flush()
+                {tail}
+            "#);
+            spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script];
+            let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let capture = logs.clone();
+            let cancel = StepCancelToken::new();
+            let hooks = StepHooks {
+                cancel_token: Some(cancel.clone()),
+                on_log: Some(Arc::new(move |line| {
+                    if expected == USER_INTERRUPTED_MARKER && line.contains("turn.completed") {
+                        cancel.cancel();
+                    }
+                    capture.lock().unwrap().push(line);
+                })),
+                ..Default::default()
+            };
+            let policy = StepTimeoutPolicy {
+                codex_finish_timeout: Duration::from_millis(400),
+                max_duration: Duration::from_secs(6),
+                ..Default::default()
+            };
+            let result = spawn_and_verify(None, 1, AgentKind::Gpt, "drain", Path::new("powershell.exe"),
+                &spec, Path::new(env!("CARGO_MANIFEST_DIR")), &hooks, policy).await;
+            let log = logs.lock().unwrap().join("\n");
+            assert!(log.contains("turn.completed"), "{expected}: {log}");
+            match result {
+                Ok(out) => {
+                    assert!(out.success && out.has_final_reply && out.text == "final");
+                    assert!(expected == "ok" || (tail == HOLD && reply && log.contains(expected)), "{expected}: {log}");
+                }
+                Err(e) => assert!(e.contains(expected) && expected != "ok", "{expected}: {e}\n{log}"),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn codex_exit_with_inherited_pipe(
+        mode: PermissionMode, output: &str, code: i32, expected: &str,
+    ) -> String {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let cfg = AppConfig { permission_mode: mode, ..Default::default() };
+        let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        set_codex_home(&mut spec, Some(dir));
+        let script = format!(r#"
+            $p = [Diagnostics.ProcessStartInfo]::new('powershell.exe','-NoProfile -NonInteractive -Command Start-Sleep -Seconds 8')
+            $p.UseShellExecute = $false
+            $p.CreateNoWindow = $true
+            $p.RedirectStandardInput = $true
+            [Diagnostics.Process]::Start($p).Dispose()
+            {output}
+            [Console]::Out.Flush()
+            exit {code}
+        "#);
+        spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script];
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = logs.clone();
+        let calls = logs.clone();
+        let hooks = StepHooks {
+            on_log: Some(Arc::new(move |line| capture.lock().unwrap().push((Instant::now(), line)))),
+            watchdog_judge: Some(Arc::new(move |_| {
+                calls.lock().unwrap().push((Instant::now(), "watchdog called".to_string()));
+                Box::pin(async { Err("unexpected watchdog".into()) })
+            })),
+            ..Default::default()
+        };
+        let policy = StepTimeoutPolicy {
+            idle_timeout: Duration::from_secs(2),
+            watchdog_interval: Duration::from_secs(2),
+            max_duration: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let err = spawn_and_verify(None, 1, AgentKind::Gpt, "inherited pipe", Path::new("powershell.exe"),
+            &spec, dir, &hooks, policy).await.err().expect("abnormal exit");
+        let logs = logs.lock().unwrap();
+        let log = logs.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n");
+        let (exit, _) = logs.iter().find(|(_, line)| line.contains("停止 watchdog")).expect(&log);
+        eprintln!("{log}\n从退出到返回耗时 {:?}", exit.elapsed());
+        assert!(exit.elapsed() < Duration::from_secs(5), "{log}");
+        assert!(!log.contains("watchdog called") && !log.contains("延长空闲等待"), "{log}");
+        assert!(log.contains(&format!("退出码 Some({code})")) && log.contains(expected), "{err}\n{log}");
+        if mode == PermissionMode::FullControl {
+            assert!(log.contains("stdout 未关闭=true"), "{log}");
+        }
+        err
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_exit_quota_drains_inherited_stdout_and_switches_account() {
+        let err = codex_exit_with_inherited_pipe(PermissionMode::FullControl,
+            r#"'{"type":"turn.failed","error":{"code":"usage_limit_exceeded","message":"thread missing-session not found" }}'"#,
+            1, "额度耗尽").await;
+        assert!(err.starts_with(CODEX_QUOTA_ERROR_PREFIX) && err.contains("usage_limit_exceeded"), "{err}");
+        let f = crate::codex_accounts::tests::Fixture::new();
+        f.accounts(&["a", "b"]);
+        f.0.remember_session("old-a".into(), "a".into()).unwrap();
+        let ctx = StepExecutionContext { resume_session_id: Some("old-a".into()), ..Default::default() };
+        let mut attempts = Vec::new();
+        run_codex_account_attempts(&f.0, &ctx, &StepHooks::default(), |ctx, _, home| {
+            attempts.push(home.unwrap().file_name().unwrap().to_string_lossy().into_owned());
+            std::future::ready(if attempts.len() == 1 { Err(err.clone()) } else {
+                assert!(ctx.resume_session_id.is_none());
+                Ok(())
+            })
+        }, |_| {}).await.unwrap();
+        assert_eq!(attempts, ["a", "b"]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_exit_watchdog_skips_dead_process_in_both_protocols() {
+        for mode in [PermissionMode::FullControl, PermissionMode::AskApproval] {
+            let err = codex_exit_with_inherited_pipe(mode, "[Console]::Error.WriteLine('Selected model is at capacity')",
+                7, "账号风控信号：模型容量不足").await;
+            assert!(err.starts_with(CODEX_FINISH_ERROR_PREFIX) && err.contains("容量不足"), "{err}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_exit_zero_without_reply_does_not_wait_for_descendant() {
+        let err = codex_exit_with_inherited_pipe(PermissionMode::FullControl, "", 0, "缺少最终消息").await;
+        assert!(err.contains("最终消息缺失"), "{err}");
+    }
+
+    #[test]
+    fn codex_exit_classifies_risk_separately_from_quota() {
+        for s in ["serverOverloaded", "Selected model is at capacity", "模型容量不足"] {
+            assert_eq!(codex_exit_reason(s), Some("账号风控信号：模型容量不足"));
+            assert!(codex_account_error(s).is_none());
+        }
+        for s in ["Please select a model", "Choose another model", "Please try a different model", "请选择其他模型"] {
+            assert_eq!(codex_exit_reason(s), Some("账号风控信号：官方提示选择模型"));
+            assert!(codex_account_error(s).is_none());
+        }
+        assert_eq!(codex_exit_reason("serverOverloaded\nYou’ve hit your usage limit."), Some("额度耗尽或限流"));
+        assert_eq!(codex_exit_reason("stream disconnected"), None);
+    }
+
+    #[tokio::test]
+    async fn periodic_loop_judgment_expires_when_activity_changes() {
+        use crate::watchdog::{WatchdogConfidence, WatchdogVerdict};
+        let tracker = ActivityTracker::new();
+        let active = tracker.clone();
+        let cancel = StepCancelToken::new();
+        let hooks = StepHooks {
+            cancel_token: Some(cancel.clone()),
+            watchdog_judge: Some(Arc::new(move |_| {
+                active.touch();
+                Box::pin(async {
+                    Ok(WatchdogDecision { verdict: WatchdogVerdict::Loop,
+                        confidence: WatchdogConfidence::High, reason: "已过期".into() })
+                })
+            })),
+            on_log: Some(Arc::new(move |line| {
+                if line.contains("忽略过期循环") { cancel.cancel(); }
+            })),
+            ..Default::default()
+        };
+        let policy = StepTimeoutPolicy { watchdog_interval: Duration::from_millis(10),
+            max_duration: Duration::from_secs(2), ..Default::default() };
+        assert_eq!(monitor_step_health(tracker, policy, hooks, WatchdogRunContext::new("test".into())).await,
+            MonitorStopReason::UserInterrupted);
     }
 
     #[cfg(windows)]
@@ -6361,6 +6935,7 @@ Start-Sleep -Seconds 60
             watchdog_interval: Duration::from_secs(60),
             max_duration: Duration::from_secs(20),
             watchdog_enabled: true,
+            ..StepTimeoutPolicy::default()
         };
         let wd = std::env::temp_dir();
         let t0 = Instant::now();
@@ -6547,6 +7122,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-rec","status":
             watchdog_interval: Duration::from_secs(60),
             max_duration: Duration::from_secs(15),
             watchdog_enabled: true,
+            ..StepTimeoutPolicy::default()
         };
         let wd = std::env::temp_dir();
         let err = spawn_stream_cli(
@@ -6683,6 +7259,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-nostack","stat
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),
@@ -6759,6 +7336,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-nostack","stat
             project_name: None,
             allowed_agents: None,
             return_files: None,
+            clear_return_files: false,
             raw_attachments: Vec::new(),
             dispatch_attachments: Vec::new(),
             dispatch_attachment_notes: Vec::new(),

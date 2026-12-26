@@ -1,4 +1,5 @@
 use super::*;
+use crate::mobile_access::now;
 use crate::mobile_access::storage::Identity;
 use std::{net::Ipv4Addr, path::Path, process::Stdio};
 use tokio::{
@@ -132,13 +133,7 @@ async fn windows_system_proxy_dials_only_the_selected_listener() {
             "407" => {
                 let ticket = Signer::ephemeral()
                     .unwrap()
-                    .issue(
-                        HOST,
-                        &random_hex::<16>().unwrap(),
-                        Role::Desktop,
-                        1,
-                        now() + 60,
-                    )
+                    .issue_at(HOST, &random_hex::<16>().unwrap(), Role::Desktop, 1, now())
                     .unwrap();
                 let error = ProbeDesktop::connect(&ep, &ticket).await.err().unwrap();
                 assert_eq!(error.stage, Failure::ProxyAuth);
@@ -306,7 +301,7 @@ fn child(program: &str) -> Command {
 
 // Both external connections use WSS with an in-memory, test-only trust anchor.
 // Terminate TLS on loopback so Wrangler never needs a private-key file.
-async fn local_tls(upstream: SocketAddr) -> Endpoint {
+pub(in crate::mobile_access) async fn local_tls(upstream: SocketAddr) -> Endpoint {
     let id = Identity::new(Ipv4Addr::LOCALHOST, HOST.into()).unwrap();
     let acceptor = id.tls().unwrap();
     let server = listener().await;
@@ -478,7 +473,7 @@ async fn local_checks() {
 
     let issue = |role, generation| {
         signer
-            .issue(HOST, &room, role, generation, now() + 60)
+            .issue_at(HOST, &room, role, generation, now())
             .unwrap()
     };
     let first = issue(Role::Desktop, 1);
@@ -487,7 +482,7 @@ async fn local_checks() {
     rejected(&ep, "", Failure::Upgrade(401)).await;
     let foreign = Signer::ephemeral()
         .unwrap()
-        .issue(HOST, &room, Role::Desktop, 1, now() + 60)
+        .issue_at(HOST, &room, Role::Desktop, 1, now())
         .unwrap();
     rejected(&ep, &foreign.token, Failure::Upgrade(401)).await;
     let t = now();
@@ -606,7 +601,7 @@ async fn local_inner_tls() {
     let mut worker = wrangler(upstream, &id.room, &signer).await;
     let ep = local_tls(upstream).await;
     let ticket = signer
-        .issue(HOST, &id.room, Role::Desktop, gen, now() + 60)
+        .issue_at(HOST, &id.room, Role::Desktop, gen, now())
         .unwrap();
     let desk = ProbeDesktop::connect(&ep, &ticket).await.unwrap();
     let mut hub = Hub::new(Ok(Store::Memory(Ok(()))));

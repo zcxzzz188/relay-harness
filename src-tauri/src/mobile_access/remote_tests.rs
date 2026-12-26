@@ -4,6 +4,69 @@ use crate::mobile_protocol::transport::{Headers, Request};
 use tls::phone::{Event, Phone};
 const CH: Channel = [91; 16];
 
+thread_local! {
+    static DESKTOP_OFFSET: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn desktop_now() -> i64 {
+    crate::mobile_access::now() + DESKTOP_OFFSET.get()
+}
+
+#[test]
+fn pairing_with_fast_and_slow_desktop_clocks() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    fn check(token: &str, expires: i64, ttl: i64) {
+        let body = URL_SAFE_NO_PAD
+            .decode(token.split('.').nth(1).unwrap())
+            .unwrap();
+        let claims: Value = parse(&body).unwrap();
+        let relay_now = crate::mobile_access::now();
+        let issued = claims["iat"].as_i64().unwrap();
+        assert_eq!(claims["exp"], expires);
+        assert_eq!(expires - issued, ttl);
+        assert!(issued <= relay_now && expires > relay_now && expires <= relay_now + ttl);
+    }
+    for offset in [-5, 5, 8, 11, 20] {
+        DESKTOP_OFFSET.set(offset);
+        let mut d = fresh();
+        let ticket = d.issue(Role::Desktop, now()).unwrap();
+        check(&ticket.token, ticket.expires, 60);
+        let (s, _display) = d.scan(&mem()).unwrap();
+        check(&s.route_ticket, d.routes().candidate.unwrap().expires, 120);
+        ack(&mut d);
+        let mut phone = start(&mut d, &s);
+        let Event(event, shown) = phone.feed(&pop(&mut d, Kind::Data)).unwrap();
+        assert_eq!(event, 2);
+        let pending = d.scan.as_ref().unwrap().pending.as_ref().unwrap();
+        assert_eq!(&shown[..6], pending.code.as_bytes());
+        let (request, code) = (pending.request.clone(), pending.code.clone());
+        d.decide(&mem(), &request, &code, true, false, false)
+            .unwrap();
+        let route = d.routes().activating.unwrap();
+        let until = route.until.unwrap();
+        let relay_now = crate::mobile_access::now();
+        assert!(relay_now < until && until <= relay_now + 120 && until - 120 < s.expires);
+        let expires = route.expires;
+        ack(&mut d);
+        let Event(event, record) = phone.feed(&pop(&mut d, Kind::Data)).unwrap();
+        assert_eq!(event, 3);
+        let saved: Value = parse(&record).unwrap();
+        let grant = &saved["grant"];
+        assert_eq!(grant["activate_by"], until);
+        check(
+            grant["route_ticket"].as_str().unwrap(),
+            expires,
+            DEVICE_SECONDS,
+        );
+        phone.saved().unwrap();
+        d.receive(&mem(), &phone.drain().unwrap()).unwrap();
+        ack(&mut d);
+        finish(&mut d, &mut phone);
+        assert_eq!(d.routes().device.unwrap().expires, expires);
+        DESKTOP_OFFSET.set(0);
+    }
+}
+
 fn mem() -> Store {
     Store::Memory(Ok(()))
 }
@@ -153,6 +216,84 @@ fn paired() -> (Desk, Vec<u8>) {
     finish(&mut d, &mut p);
     (d, record)
 }
+
+#[tokio::test]
+async fn runtime_drop_redials_after_failed_upgrade_and_stops_on_disable_or_manual_redial() {
+    use tokio::time::{sleep, timeout};
+    async fn wait_for(service: &MobileAccess, online: bool) {
+        loop {
+            let ready = {
+                let hub = service.0.lock().unwrap();
+                let d = hub.remote.as_ref().unwrap();
+                if online {
+                    d.status()["online"] == true && hub.warning.is_none()
+                } else {
+                    !d.connected && hub.warning.is_some()
+                }
+            };
+            if ready {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+    for disable in [true, false] {
+        timeout(Duration::from_secs(15), async {
+            let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = relay::tests::local_tls(relay.local_addr().unwrap()).await;
+            let (mut desk, _) = paired();
+            let device = desk.routes().device.unwrap().route_id.to_owned();
+            desk.disconnect();
+            let mut hub = Hub::new(Ok(mem()));
+            hub.remote = Some(desk);
+            let attempt = hub.prepare_remote().unwrap();
+            let first = attempt.1;
+            let epoch = hub.epoch;
+            let service = MobileAccess(Arc::new(Mutex::new(hub)));
+            let task = tokio::spawn(maintain_remote(service.clone(), epoch, endpoint, attempt));
+            for n in 0..=2 {
+                let (tcp, _) = relay.accept().await.unwrap();
+                if n == 1 {
+                    drop(tcp);
+                    continue;
+                }
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let mut bytes = ws.next().await.unwrap().unwrap().into_data().to_vec();
+                let frame = Outer::decode(&bytes).unwrap();
+                assert_eq!(frame.kind, Kind::Register);
+                let snapshot: Value = parse(frame.payload).unwrap();
+                assert_eq!(snapshot["generation"], first + n);
+                assert_eq!(snapshot["device"]["route_id"], device);
+                assert_eq!(
+                    service.0.lock().unwrap().remote.as_ref().unwrap().status()["online"],
+                    false
+                );
+                bytes[1] = Kind::Ready as u8;
+                ws.send(Ws::Binary(bytes.into())).await.unwrap();
+                wait_for(&service, true).await;
+                drop(ws);
+                wait_for(&service, false).await;
+            }
+            {
+                let mut hub = service.0.lock().unwrap();
+                assert!(hub.epoch == epoch);
+                if disable {
+                    hub.remote_command(Manage::RemoteDisable).unwrap();
+                } else {
+                    hub.prepare_remote().unwrap();
+                }
+            }
+            task.await.unwrap();
+            let hub = service.0.lock().unwrap();
+            let desk = hub.remote.as_ref().unwrap();
+            assert_eq!(desk.connected, !disable);
+            assert_eq!(desk.id.generation, first + if disable { 2 } else { 3 });
+        })
+        .await
+        .unwrap();
+    }
+}
+
 #[test]
 fn lost_registration_ack_grant_and_phone_save_keep_old_device() {
     let (mut d, _) = paired();
@@ -625,4 +766,4 @@ fn wrong_or_missing_alpn_and_tls12_cannot_authenticate() {
 }
 
 #[path = "remote_business_tests.rs"]
-mod business;
+pub(in crate::mobile_access) mod business;

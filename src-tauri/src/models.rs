@@ -152,6 +152,8 @@ pub struct DoneEmailAttachment {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingEmailAttachment {
+    pub source_email_id: String,
+    pub part_index: usize,
     pub file_name: String,
     pub mime_type: String,
     pub data: Vec<u8>,
@@ -216,6 +218,9 @@ pub struct DispatchTask {
     /// Optional `返回文件` field from DISPATCH email (explicit paths or `审查所需`).
     #[serde(default)]
     pub return_files: Option<ReturnFilesSpec>,
+    /// On explicit takeover or ordinary follow-up, omitted files inherit and "无" clears.
+    #[serde(default)]
+    pub clear_return_files: bool,
     /// Transient raw MIME attachments extracted from DISPATCH email before saving to disk (never persisted).
     #[serde(skip)]
     pub raw_attachments: Vec<IncomingEmailAttachment>,
@@ -538,6 +543,22 @@ pub struct AgentNativeSession {
     pub last_synced_message_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MailNoticeKind { Clarify, Rejected }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailNotice {
+    pub id: String,
+    pub chain_key: String,
+    pub session_id: String,
+    pub message_id: String,
+    pub task_label: String,
+    pub kind: MailNoticeKind,
+    pub summary: String,
+    pub token: String,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -568,6 +589,8 @@ pub struct Session {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(default)]
+    pub delivered_attachments: Vec<SavedDispatchAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) batches: Vec<crate::mobile_access::tasks::Batch>,
     // Older records have no batch control to invalidate a prior takeover dialog.
@@ -593,6 +616,8 @@ pub struct TaskRecord {
 pub struct AppConfig {
     #[serde(default)]
     pub gmail_account: String,
+    #[serde(default)]
+    pub done_recipients: Option<Vec<String>>,
     #[serde(default)]
     pub gmail_app_password: String,
     #[serde(default)]
@@ -629,6 +654,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             gmail_account: String::new(),
+            done_recipients: None,
             gmail_app_password: String::new(),
             deepseek_api_key: String::new(),
             poll_interval_secs: default_poll_interval(),

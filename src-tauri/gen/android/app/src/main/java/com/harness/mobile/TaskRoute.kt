@@ -21,7 +21,7 @@ internal fun taskRoute(id: String, batch: String, cursor: String, status: String
 }
 
 internal fun controlRoute(operation: String, id: String, key: String, revision: String): String {
-    if (operation in listOf("catalog", "accounts", "models")) {
+    if (operation in listOf("catalog", "accounts", "models", "overview")) {
         require(id.isEmpty() && key.isEmpty() && revision.isEmpty())
         return operation
     }
@@ -40,11 +40,11 @@ internal fun controlRoute(operation: String, id: String, key: String, revision: 
         require(id.matches(Regex("[0-9a-f]{64}")))
         return "accounts/codex/$id"
     }
-    if (operation == "dispatch") {
+    if (operation == "workspace" || operation == "dispatch") {
         require(id.isEmpty() && revision.isEmpty())
-        return "tasks"
+        return if (operation == "workspace") operation else "tasks"
     }
-    require(operation in listOf("pause", "resume", "takeover"))
+    require(operation in listOf("pause", "resume", "takeover", "message", "correct", "interrupt", "approval"))
     require(id.matches(Regex("[0-9a-f]{64}")) && revision.matches(Regex("[0-9a-f]{64}")))
     return "tasks/$id/$operation"
 }

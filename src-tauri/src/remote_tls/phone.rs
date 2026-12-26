@@ -213,8 +213,9 @@ impl Phone {
             7 if bytes.len() <= 6 * 65536 + 8192 => {
                 let q: TaskQuery = decode(bytes)?;
                 let (op, params, mut headers, body) = q.remote().ok_or(INVALID)?;
-                // Only safe reads are eligible for one transparent token refresh.
-                self.query = headers.key.is_empty().then(|| bytes.to_vec());
+                // A workspace 401 precedes admission or returns the cached result
+                // under the same transfer key. Never retry a lost reply.
+                self.query = (headers.key.is_empty() || op == Op::Workspace).then(|| bytes.to_vec());
                 self.rid = random::<16>()?;
                 headers.authorization = self.token.clone();
                 self.phase = Phase::Business;
@@ -474,9 +475,19 @@ impl Phone {
                 self.query = None;
                 self.phase = Phase::Ready;
                 let page = match r.status {
-                    304 => serde_json::json!({"unchanged":true}),
+                    304 => br#"{"unchanged":true}"#.to_vec(),
                     200 | 202 | 409 | 412 => {
-                        serde_json::json!({"data":decode::<serde_json::Value>(&body)?, "etag":r.etag})
+                        // Serialize the validated page once without rebuilding its JSON tree.
+                        #[derive(Serialize)]
+                        struct Page {
+                            data: serde_json::Value,
+                            etag: Option<String>,
+                        }
+                        serde_json::to_vec(&Page {
+                            data: decode(&body)?,
+                            etag: r.etag,
+                        })
+                        .map_err(|_| INVALID)?
                     }
                     _ => {
                         return Ok(Event(
@@ -485,7 +496,7 @@ impl Phone {
                         ))
                     }
                 };
-                Ok(Event(7, serde_json::to_vec(&page).map_err(|_| INVALID)?))
+                Ok(Event(7, page))
             }
             (Phase::Unlink, Message::Res(r)) if r.rid == self.rid && r.status == 401 => {
                 Err("unauthorized")

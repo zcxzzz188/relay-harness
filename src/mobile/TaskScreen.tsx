@@ -1,19 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { messages, permissions, type Connection } from "./main";
+import { linked, messages, permissions, type Connection } from "./main";
+import { PhoneNav, usePhoneBack } from "./ChatChrome";
 import "./tasks.css";
-import { Control, type StepConfig } from "./Control";
+import { desktopBridge } from "./workspace";
+import { Control, type StepConfig, type Approval } from "./Control";
 
 const labels: Record<string, string> = {
   running:"运行中", queued:"排队", completed:"已完成", paused:"暂停", quota:"额度等待",
-  partial:"部分失败", failed:"执行失败", interrupted:"已中断", rejected:"准入拒绝", unknown:"状态待核实"
+  partial:"部分失败", failed:"执行失败", interrupted:"已中断", rejected:"待补/未受理", unknown:"状态待核实"
 };
 const mail: Record<string,string> = { sending:"发送中", retry:"等待重试", failed:"发信失败", sent:"已发送" };
 type Item = {
   id:string; task:string; session:string; project:string; source:string; status:string; at:number;
   summary?:string; note:string; delivery?:string; batch?:string;
   quota?:{ checking:boolean; reset?:number; next:number };
-  runs:{ number:number; agent:string; seconds:number; approval:boolean }[];
+  approvals?:Approval[];title?:string;mode?:string;progress?:[number,number];live_key?:string;
+  runs:{ number:number; agent:string; seconds:number; approval:boolean;model?:string;effort?:string;
+    events?:{title:string;at:string;duration?:number;status:string}[] }[];
   actions?:string[]; revision?:string; expected?:number; allowed?:string[]; original?:StepConfig;
   steps?:{model?:string;requested?:string;mapped?:string;reported?:string; number:number; agent:string; done:boolean; review:boolean }[];
 };
@@ -21,20 +25,93 @@ type List = { items:Item[]; active:boolean; next?:string };
 type Results = {
   batch:string; missing:boolean; next?:string;
   result?:{ number:number; agent:string; text:string; verdict?:string };
-  files:{ name:string; size:number }[];
+  files:{ name:string; size:number; key?:string }[];
 };
 type Page = List | Item | Results;
 type Reply = Connection & {page?:{unchanged?:boolean; etag?:string; data?:Page}};
 const time = (seconds?:number) => seconds ? new Date(seconds*1000).toLocaleString("zh-CN",{hour12:false}) : "未知";
 const filters = {status:"",project:"",task:""};
 
+const eventStatus:Record<string,string>={Running:"进行中",Done:"完成",Error:"失败",Denied:"已拒绝"};
+type Chunk={offset:number;total:number;chunk:string;key:string};
+function Files({page}:{page:Results}){
+  const [notice,setNotice]=useState("");
+  const [busy,setBusy]=useState(false);
+  const end=useRef(false);
+  useEffect(()=>{end.current=false;return ()=>{end.current=true}},[]);
+  async function read(file:Results["files"][number]){
+    if(!file.key||busy)return;
+    let offset=0;
+    setBusy(true);
+    try{
+      do{
+        if(document.hidden||end.current)return;
+        setNotice("正在读取 "+file.name+" · "+Math.floor(offset*100/Math.max(1,file.size))+"%");
+        const reply:Connection & {page?:{data?:Chunk}}=await invoke("connection",{action:"tasks",
+          query:{operation:"file",id:page.batch,key:file.key,cursor:String(offset)}});
+        if(end.current||document.hidden)return;
+        const part:Chunk|undefined=reply.page?.data;
+        if(!part) {
+          if(reply.state==="busy"){await new Promise(resolve=>setTimeout(resolve,350));continue}
+          return setNotice(reply.state==="missing"?"文件已移动、修改或清理，请在桌面核对。":messages[reply.state]||"读取文件失败，请重试。");
+        }
+        if(part.offset!==offset||part.key!==file.key||part.total!==file.size)throw Error();
+        const length=atob(part.chunk).length;
+        if((!length&&offset<file.size)||length>file.size-offset)throw Error();
+        await invoke("open_return_file",{...part,name:file.name});
+        offset+=length;
+      }while(offset<file.size);
+      setNotice("文件已交给系统阅读应用。");
+    }catch{setNotice("无法打开文件，请检查连接、存储空间和阅读应用后重试。")}
+    finally{setBusy(false)}
+  }
+  return <>
+    {notice&&<p role="status">{notice}</p>}
+    {page.files.map((file,i)=><div className="return-file" key={i}>
+      <strong>{file.name}</strong> · {file.size.toLocaleString()} 字节
+      {file.key?<button disabled={busy} onClick={()=>void read(file)}>打开文件</button>:<small>此交付记录没有可读取的文件，请在电脑上核对原件。</small>}
+    </div>)}
+  </>;
+}
+
+function TaskLogs({batch,exit}:{batch:string;exit:(state:Connection)=>void}){
+  const [logs,setLogs]=useState<string[]>([]);
+  const [busy,setBusy]=useState(false);
+  async function read(){
+    setBusy(true);
+    const bridge=desktopBridge(exit);
+    try{
+      const lines=await bridge.invoke<string[]>("task_logs",{batch});
+      setLogs(lines.length?lines:["暂无日志"]);
+    }catch(e){setLogs([String(e)])}finally{bridge.close();setBusy(false)}
+  }
+  return <><button disabled={busy} onClick={()=>void read()}>{busy?"正在读取…":logs.length?"刷新任务日志":"查看任务日志"}</button>
+    {logs.length>0&&<pre>{logs.join("\n")}</pre>}</>
+}
+
 function Summary({row}:{row:Item}) {
   return <>
     <div className="task-line"><strong>{row.task || "等待分配任务号"}</strong>
       <span className={'phase '+row.status}>{labels[row.status]}</span></div>
+    {row.title&&<div className="task-title">{row.title}</div>}
     <div>{row.project} · {row.session}</div>
+    {row.progress&&row.progress[1]>0&&<div className="completion">
+      {row.mode} · 已完成 {row.progress[0]}/{row.progress[1]} 步
+      <progress value={row.progress[0]} max={row.progress[1]} aria-label="任务进度"/>
+    </div>}
     <div className="task-muted">{row.source} · {row.at ? time(row.at/1000) : "时间未知"}</div>
-    {row.runs.map((r,i) => <div key={i}>第 {r.number} 步 · {r.agent} · {r.seconds} 秒{r.approval && " · 待桌面审批"}</div>)}
+    {row.runs.map((r,i) => <div className="live-run" key={r.number+"-"+i}>
+      <strong>第 {r.number} 步 · {r.agent} · 已用 {Math.floor(r.seconds/60)} 分 {r.seconds%60} 秒</strong>
+      {r.approval && <div>{row.approvals?.some(a=>a.step===r.number)?"有权限申请，请在上方处理。":"等待批准，请在桌面核对操作。"}</div>}
+      {(r.model||r.effort)&&<div>运行配置 · {r.model||"默认模型"} · {r.effort||"默认档位"}</div>}
+      {r.events&&<details open><summary>最近过程事件</summary>
+        {!r.events.length&&<small>等待执行端返回事件</small>}
+        {r.events.map((e,j)=><div className="event" key={j}>
+          <span>{e.at} · {eventStatus[e.status]||e.status}{e.duration!=null?" · "+e.duration+" ms":""}</span>
+          <div>{e.title}</div>
+        </div>)}
+      </details>}
+    </div>)}
     {row.note && <div>{row.note}</div>}
     {row.quota && <div>{row.quota.checking ? "检测中" : "等待额度重置"} · 预计重置 {time(row.quota.reset)}
       <br/>下次检测 {time(row.quota.next)}</div>}
@@ -44,12 +121,14 @@ function Summary({row}:{row:Item}) {
 }
 
 type Desktop = NonNullable<Connection["meta"]>;
-export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{startDispatch?:boolean;desktop:Desktop; lastSync:string; onExit:(next?:Connection)=>void;onAccounts:(meta:Desktop)=>void}) {
+export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch,target,consumed,unread}:{
+  target?:{id:string}; consumed:()=>void; unread?:number; startDispatch?:boolean;desktop:Desktop;
+  lastSync:string; onExit:(next?:Connection)=>void;onAccounts:(meta:Desktop)=>void}) {
   const [dispatch,setDispatch]=useState(!!startDispatch);
   const [meta,setMeta]=useState(desktop);
   const [filter,setFilter]=useState(filters);
   const [draft,setDraft]=useState(filters);
-  const [id,setId]=useState("");
+  const [id,setId]=useState(target?.id || "");
   const [batch,setBatch]=useState("");
   const [pages,setPages]=useState([""]);
   const [listPages,setListPages]=useState([""]);
@@ -62,9 +141,22 @@ export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{s
   const exit=useRef(onExit);
   exit.current=onExit;
   const controlFailure=useRef<(reply:Connection)=>void>(onExit);
+  const canLeave=useRef<(back?:boolean)=>boolean>(null);
   const cursors=id ? pages : listPages;
   const cursor=cursors[cursors.length-1];
   const setCursors=id ? setPages : setListPages;
+  useEffect(()=>{window.scrollTo(0,0)},[]);
+  useEffect(()=>{
+    if (!target) return;
+    navigate(target.id);
+    setRetry(v=>v+1);
+    consumed();
+  },[target]);
+  useEffect(()=>{
+    if (data && "status" in data && !dispatch && !batch && data.id===id) {
+      void invoke("task_notifications", {action:"read",scope:desktop.instance_id,id}).catch(()=>{});
+    }
+  },[data,dispatch,batch,id,desktop.instance_id]);
   useEffect(()=>{
     let ended=false, generation=0, timer:number|undefined, backoff=1, etag="", check=!!desktop.receipt_scope;
     setData(undefined);
@@ -158,18 +250,27 @@ export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{s
     window.scrollTo(0,0);
   }
   const canWrite=!!(online&&meta.permissions.includes("tasks")&&meta.features?.includes("task_control"));
+  const canView=online&&(linked(meta)||meta.permissions.includes("accounts")&&!!meta.features?.includes("accounts"));
+  function back() {
+    if(canLeave.current?.(true)!==false){
+      if(id) navigate(batch?id:"");
+      else onExit();
+    }
+    return true;
+  }
+  usePhoneBack(back);
   const next=data && "next" in data ? data.next : null;
   return <div className="mobile-shell tasks">
     <header><strong>桌面 {meta.instance_id.slice(0,8)}</strong><span className="status">{online?"已连接":"离线"}</span>
       <small>{meta.permissions.map(p=>permissions[p]).join(" · ")} · 最后同步 {last || "等待同步"}</small>
     </header>
     <main>
-      {id && <button className="back" onClick={()=>navigate(batch?id:"")}>‹ 返回{batch?"详情":"列表"}</button>}
+      {id && <button className="back" onClick={()=>{if(canLeave.current?.()!==false) navigate(batch?id:"")}}>‹ 返回{batch?"详情":"列表"}</button>}
       <h1>{dispatch?"派发":batch?"步骤结果":id?"任务详情":"任务"}</h1>
-      {!canWrite&&!batch&&<p>{!online?"离线时不可提交操作。":"当前版本或权限仅支持查看，请在桌面核对任务控制权限。"}</p>}
-      <Control instance={desktop.instance_id} scope={desktop.receipt_scope} enabled={canWrite} dispatch={dispatch} target={!dispatch&&data&&"status" in data?data:undefined}
+      {!canWrite&&!batch&&<p>{!online?"离线时不可提交操作。":"在电脑「设置 → 手机访问 → 已配对手机」授予任务控制，返回对话即可刷新权限。旧版电脑请升级或重新配对并勾选任务控制。"}</p>}
+      <Control canLeave={canLeave} extended={linked(meta)} instance={desktop.instance_id} scope={desktop.receipt_scope} enabled={canWrite} dispatch={dispatch} target={!dispatch&&data&&"status" in data?data:undefined}
         open={navigate} refresh={()=>setRetry(v=>v+1)} disconnect={desktop.receipt_scope?r=>controlFailure.current(r):onExit}/>
-      {dispatch&&desktop.receipt_scope&&notice&&<div role="status">{notice} <button onClick={()=>setRetry(retry+1)}>重试</button></div>}
+      {dispatch&&notice&&<div role="status">{notice} <button onClick={()=>setRetry(retry+1)}>重试</button></div>}
       {!dispatch&&<>
       {!id && <form onSubmit={e=>{e.preventDefault();setListPages([""]);setFilter({...draft});}}>
         <input placeholder="项目名称" aria-label="项目名称" maxLength={96} value={draft.project} onChange={e=>setDraft({...draft,project:e.target.value})}/>
@@ -192,8 +293,10 @@ export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{s
             <span>第 {s.number} 步 · {s.agent}{s.review?" · 审查":""}</span><span>{s.done?"已完成":"未完成"}</span></div>
             <div className="task-muted">请求模型 {s.model||"默认"} · 请求档位 {s.requested||"默认"} · 映射 {s.mapped||"未提供"}<br/>
               实际模型 {s.reported||"执行端未提供"} · 实际档位 执行端未提供</div></div>)}
-          <button onClick={()=>navigate(id,data.batch)}>查看结果与文件清单</button>
-        </> : <p>{data.status==="queued" || data.status==="running"?"等待绑定执行批次":"旧记录缺少可靠关联，请回桌面查看。"}</p>}
+          {Number(meta.desktop_version.split(".")[0])>=3||(Number(meta.desktop_version.split(".")[0])===2&&Number(meta.desktop_version.split(".")[1])>=2)?
+            <TaskLogs key={data.batch} batch={data.batch} exit={onExit}/>:null}
+          <button onClick={()=>{if(canLeave.current?.()!==false) navigate(id,data.batch)}}>查看报告与返回文件</button>
+        </> : data.status==="rejected" && data.source==="邮件" && data.note ? null : <p>{data.status==="queued" || data.status==="running"?"等待绑定执行批次":"旧记录缺少可靠关联，请回桌面查看。"}</p>}
       </article>}
       {data && "files" in data && <article>
         <div className="task-muted">批次 {data.batch.slice(0,10)}</div>
@@ -204,7 +307,7 @@ export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{s
           <pre>{data.result.text}</pre>
         </>}
         {data.files.length>0 && <h2>交付文件</h2>}
-        {data.files.map((file,i)=><div key={i}>{file.name} · {file.size.toLocaleString()} 字节</div>)}
+        <Files page={data} key={cursor}/>
       </article>}
       {(next || cursors.length>1) && <div className="pager">
         <button disabled={cursors.length===1} onClick={()=>{setData(undefined);setCursors(cursors.slice(0,-1));window.scrollTo(0,0)}}>上一页</button>
@@ -213,9 +316,16 @@ export function TaskScreen({desktop,lastSync,onExit,onAccounts,startDispatch}:{s
       </div>}
       </>}
     </main>
-    <nav aria-label="手机导航"><button onClick={()=>onExit()}>连接</button>
-      <button aria-current={!dispatch?"page":undefined} onClick={()=>{setListPages([""]);navigate("");setRetry(retry+1)}}>任务</button>
-      <button disabled={!canWrite} aria-current={dispatch?"page":undefined} onClick={()=>{navigate("");setDispatch(true);setRetry(v=>v+1)}}>派发</button>
-      <button disabled={!online||!meta.permissions.includes("accounts")||!meta.features?.includes("accounts")} onClick={()=>onAccounts(meta)}>账号</button></nav>
+    <PhoneNav current={dispatch?"dispatch":"tasks"} canList canDispatch={canWrite} canView={canView} unread={unread}
+      onOpen={page=>{
+        if(dispatch && page==="dispatch") return window.scrollTo(0,0);
+        if(canLeave.current?.()===false) return;
+        if(page==="home") return onExit();
+        if(page==="accounts") return onAccounts(meta);
+        if(page==="tasks") setListPages([""]);
+        navigate("");
+        setDispatch(page==="dispatch");
+        setRetry(v=>v+1);
+      }}/>
   </div>;
 }

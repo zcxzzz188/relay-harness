@@ -90,8 +90,12 @@ pub(crate) struct Batch {
     outcome: Option<String>,
     delivery: Option<String>,
     #[serde(default)]
-    explicit_files: bool,
+    pub(crate) explicit_files: bool,
     files: Vec<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    returns: Vec<ReturnFile>,
+    #[serde(default)]
+    pub(crate) phone_title: Option<String>,
     #[serde(skip)]
     active: bool,
 }
@@ -152,14 +156,35 @@ impl Batch {
             delivery: None,
             explicit_files: false,
             files: vec![],
+            returns: vec![],
+            phone_title: None,
         }
     }
     pub(crate) fn matches(&self, session: &str, task: &DispatchTask) -> bool {
         self.session == session && self.dispatch == digest(&task.email_id)
     }
+    pub(crate) fn remember_files(&mut self, paths: impl Iterator<Item=String>) {
+        self.returns = paths.enumerate().filter_map(|(i,path)| {
+            ReturnFile::bind(&self.id, i, &path, self.files.get(i)?.1)
+        }).collect();
+    }
     pub(crate) fn set_files(&mut self, files: Vec<(String, u64)>) {
         self.explicit_files = true;
         self.files = files;
+    }
+    pub(crate) fn sync_mail(&mut self, task:&DispatchTask) {
+        self.explicit_files=matches!(task.return_files,Some(ReturnFilesSpec::Explicit(_)));
+        self.phone_title=Some(task.description.clone());
+        let updated=Self::new(&self.session,"",&task.email_id,&task.steps,false);
+        for step in updated.steps {
+            if !self.steps.iter().any(|s|s.number==step.number){self.steps.push(step)}
+        }
+    }
+    pub(crate) fn running(&self, sid:&str,task:&DispatchTask) -> bool {
+        self.active && self.outcome.is_none() && self.matches(sid,task) && self.control.generation>0
+    }
+    pub(crate) fn suspended(&self, sid:&str,task:&DispatchTask) -> bool {
+        self.matches(sid,task) && self.outcome.as_deref()==Some("suspended") && !self.control.pause
     }
     pub fn resume(record: &mut TaskRecord, task: &DispatchTask, session: &str, start: usize) {
         if let Some(batch) = record
@@ -254,6 +279,9 @@ impl Batch {
                 .iter()
                 .map(|a| (a.file_name.clone(), a.size_bytes))
                 .collect();
+            if b.returns.is_empty() {
+                b.remember_files(pending.attachments.iter().map(|a|a.file_path.clone()));
+            }
         }
     }
 }
@@ -292,6 +320,44 @@ pub(crate) fn clean(cfg: &AppConfig, text: &str) -> String {
 }
 fn label(cfg: &AppConfig, text: &str) -> String {
     clean(cfg, text).chars().take(96).collect()
+}
+
+// The phone can address only an indexed delivery, never supply a filesystem path.
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub(super) struct ReturnFile {
+    index: usize,
+    path: std::path::PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+    key: String,
+}
+impl ReturnFile {
+    fn bind(batch:&str,index:usize,path:&str,size:u64) -> Option<Self> {
+        let path=std::path::Path::new(path).canonicalize().ok()?;
+        let meta=path.metadata().ok()?;
+        if !meta.is_file() || meta.len()!=size {return None}
+        let modified=meta.modified().ok()?;
+        let key=digest(format!("{batch}/{index}/{path:?}/{size}/{modified:?}"));
+        Some(Self{index,path,size,modified,key})
+    }
+    pub(super) fn read(&self,key:&str,offset:u64)->Option<Value>{
+        use std::io::{Read,Seek,SeekFrom};
+        use base64::Engine;
+        if key!=self.key || offset>self.size || self.path.canonicalize().ok()?!=self.path {return None}
+        let mut f=std::fs::File::open(&self.path).ok()?;
+        let unchanged=|f:&std::fs::File| f.metadata().is_ok_and(|m|m.is_file() && m.len()==self.size && m.modified().ok()==Some(self.modified));
+        if !unchanged(&f){return None}
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let mut bytes=vec![0;(self.size-offset).min(360*1024) as usize];
+        f.read_exact(&mut bytes).ok()?;
+        if !unchanged(&f){return None}
+        Some(json!({"key":key,"total":self.size,"offset":offset,"chunk":base64::engine::general_purpose::STANDARD.encode(bytes)}))
+    }
+}
+pub(super) fn return_file(db:&PersistedState,id:&str,key:&str)->Option<ReturnFile>{
+    let rows=rows(db,&[],&[]);
+    let row=rows.iter().find(|r|r.id==id)?;
+    row.files(row.batch?).into_iter().find_map(|(_,_,f)|f.filter(|f|f.key==key))
 }
 
 struct Row<'a> {
@@ -345,9 +411,17 @@ impl Row<'_> {
         let mut data = json!({
             "id":self.id,"task":label(cfg,self.task),"session":session,
             "project":label(cfg,project),"status":self.status,"source":self.source,"at":self.at,
-            "note":self.note,"summary":summary,
+            "note":clean(cfg,&self.note),"summary":summary,
+            "title":self.batch.and_then(|b|b.phone_title.as_ref()).map(|v|label(cfg,v)),
+            "mode":self.record.map(|r|r.mode.as_zh()),
+            "progress":self.batch.map(|b|(b.steps.iter().filter(|s|s.reply.is_some()).count(),b.steps.len())) ,
             "quota":self.quota.map(|q|json!({"checking":q.checking,"reset":q.reset_at,"next":q.next_check_at})),
-            "runs":self.runs.iter().map(|r|json!({"number":r.step_index,"agent":r.agent.display_name(),"seconds":r.elapsed_secs,"approval":r.pending_approval.is_some()})).collect::<Vec<_>>(),
+            "runs":self.runs.iter().map(|r|json!({"number":r.step_index,"agent":r.agent.display_name(),"seconds":r.elapsed_secs,"approval":r.pending_approval.is_some(),
+                "model":r.model.as_ref().map(|m|label(cfg,m)), "effort":r.effort.as_ref().map(|e|label(cfg,e)),
+                "events":detail.then(|| r.events.iter().rev().take(24 / self.runs.len().max(1) + 1)
+                    .map(|e|json!({"status":e.status,"title":if e.kind==ProcessEventKind::Thinking {"正在分析".into()} else {label(cfg,&e.title)},
+                        "at":label(cfg,&e.timestamp),"duration":e.duration_ms})).collect::<Vec<_>>())
+            })).collect::<Vec<_>>(),
             "delivery":self.batch.and_then(|b|b.delivery.as_ref()).map(String::as_str).or_else(||{
                 if self.batch.is_some(){return None;}
                 match self.record?.status {
@@ -376,10 +450,34 @@ impl Row<'_> {
             if let (Some(b), Some(record)) = (self.batch, self.record) {
                 if record.batches.last().is_some_and(|last| last.id == b.id) {
                     runner::mobile::describe(&mut data, record, self.session, cfg);
+                    let actions=data["actions"].as_array_mut().unwrap();
+                    if self.status=="running" && !self.runs.is_empty() {
+                        actions.push(json!("interrupt"));
+                        data["live_key"]=json!(runner::mobile::live_key(self.runs.iter().copied()));
+                    }
                 }
             }
         }
         data
+    }
+
+    fn files(&self,b:&Batch)->Vec<(String,u64,Option<ReturnFile>)>{
+        let mut files=vec![];
+        if b.explicit_files || !b.steps.iter().any(|s|s.reply.is_some() && self.reply(s).is_none()){
+            for (i,(name,size)) in b.files.iter().enumerate(){
+                files.push((name.clone(),*size,b.returns.iter().find(|f|f.index==i).cloned()));
+            }
+        }
+        for m in b.steps.iter().filter_map(|s|self.reply(s)){
+            for a in &m.attachments {
+                if files.iter().any(|(name,size,_)|name==&a.file_name && *size==a.size_bytes){continue}
+                let bound=ReturnFile::bind(&b.id,files.len(),&a.file_path,a.size_bytes)
+                    .filter(|f|crate::config::session_attachments_dir(&self.session.id).canonicalize()
+                        .is_ok_and(|root|f.path.starts_with(root)));
+                files.push((a.file_name.clone(),a.size_bytes,bound));
+            }
+        }
+        files
     }
 
     fn results(&self, cfg: &AppConfig, filter: &Filter) -> Option<Value> {
@@ -390,15 +488,7 @@ impl Row<'_> {
             filter.cursor.parse::<usize>().ok()?
         };
         // ReviewNeeded may select DONE files from the same unverified text.
-        let mut files = if !b.explicit_files
-            && b.steps
-                .iter()
-                .any(|s| s.reply.is_some() && self.reply(s).is_none())
-        {
-            vec![]
-        } else {
-            b.files.clone()
-        };
+        let files = self.files(b);
         let mut page = 0;
         let mut item = None;
         let mut missing = false;
@@ -407,12 +497,6 @@ impl Row<'_> {
                 missing |= s.reply.is_some() || self.status == "completed";
                 continue;
             };
-            for a in &m.attachments {
-                let f = (a.file_name.clone(), a.size_bytes);
-                if !files.contains(&f) {
-                    files.push(f)
-                }
-            }
             let text = clean(cfg, &m.content);
             let mut chars = text.chars().peekable();
             while chars.peek().is_some() {
@@ -429,7 +513,11 @@ impl Row<'_> {
         let mut names = Vec::new();
         for group in files.chunks(30) {
             if page == cursor {
-                names=group.iter().map(|(name,size)| json!({"name":label(cfg,name.rsplit(['/', '\\']).next().unwrap_or_default()),"size":size})).collect();
+                names=group.iter().map(|(name,size,file)| {
+                    let mut item=json!({"name":label(cfg,name.rsplit(['/', '\\']).next().unwrap_or_default()),"size":size});
+                    if let Some(f)=file {item["key"]=json!(f.key)}
+                    item
+                }).collect();
             }
             page += 1;
         }
@@ -445,6 +533,14 @@ impl Row<'_> {
 
 fn rows<'a>(db: &'a PersistedState, queue: &'a [Waiting], live: &'a [LiveStepRun]) -> Vec<Row<'a>> {
     let mut out = Vec::new();
+    for n in &db.mail_notices {
+        if let Some(session)=db.sessions.iter().find(|s|s.id==n.session_id) {
+            out.push(Row {
+                id:n.id.clone(),at:n.updated_at_ms,session,task:&n.task_label,
+                batch:None,record:None,status:"rejected",source:"邮件",note:n.summary.clone(),quota:None,runs:vec![],
+            });
+        }
+    }
     for q in queue {
         let Some(session) = db.sessions.iter().find(|s| s.id == q.session) else {
             continue;
@@ -610,6 +706,75 @@ fn rows<'a>(db: &'a PersistedState, queue: &'a [Waiting], live: &'a [LiveStepRun
     out
 }
 
+#[derive(Serialize)]
+pub(crate) struct TaskAlert {
+    pub id: String,
+    pub kind: &'static str,
+    pub token: String,
+    session: String,
+    task: String,
+    message: Option<String>,
+    request: Option<String>,
+}
+
+// Use the same batch identity and outcome rules as the phone detail page.
+pub(crate) fn task_alerts(state: &SharedInner, limit: usize) -> Vec<TaskAlert> {
+    let db = state.notice_view();
+    let mut items = rows(&db, &[], &state.live_runs);
+    items.sort_by_key(|r| {
+        let latest = r.record.is_some_and(|t| t.batches.last().is_none_or(|b| b.id == r.id));
+        let pending = (r.record.is_none() && r.status=="rejected") || r.runs.iter().any(|l| l.pending_approval.is_some())
+            || r.status == "paused" && r.batch.is_none_or(|b| b.outcome.is_none());
+        std::cmp::Reverse((pending, latest, r.record.map(|t| &t.updated_at), r.at))
+    });
+    items.into_iter().filter_map(|r| {
+        if r.record.is_none() {
+            let n=db.mail_notices.iter().find(|n| n.id==r.id)?;
+            return Some(TaskAlert {id:r.id,kind:"rejected",token:n.token.clone(),session:n.session_id.clone(),
+                task:label(&state.config,&n.task_label),message:Some(n.message_id.clone()),request:None});
+        }
+        let record = r.record?;
+        let approval = r.runs.iter().filter_map(|l| l.pending_approval.as_ref()).next();
+        let kind = if approval.is_some() {
+            "approval"
+        } else if r.batch.is_some_and(|b| b.delivery.as_deref() == Some("failed"))
+            || (r.batch.is_none() && record.status == TaskStatus::SendFailed) {
+            "delivery"
+        } else {
+            match r.status {
+                "completed" | "partial" | "failed" | "rejected" | "interrupted" => r.status,
+                "paused" if r.batch.is_none_or(|b| b.outcome.is_none()) => "takeover",
+                _ => return None,
+            }
+        };
+        let generation = r.batch.map(|b| b.control.generation).or(record.legacy_generation).unwrap_or(0);
+        let token = approval.map(|p| digest(&p.request_id)[..16].to_string())
+            .unwrap_or_else(|| generation.to_string());
+        let message = match r.batch {
+            // A batch interrupted before the first reply still has its initiating message.
+            Some(b) => b.steps.iter().rev().find_map(|s| s.reply.clone()).or_else(|| {
+                r.session.messages.iter().rev()
+                    .find(|m| key(&r.session.id, &m.id) == b.id)
+                    .map(|m| m.id.clone())
+            }),
+            None => r.session.messages.iter().rev()
+                .find(|m| m.task_id.as_deref() == Some(r.task)).map(|m| m.id.clone()),
+        };
+        Some(TaskAlert {
+            id: r.id, kind, token, session: r.session.id.clone(), task: r.task.into(),
+            message, request: approval.map(|p| p.request_id.clone()),
+        })
+    }).take(limit).collect()
+}
+
+pub(super) fn phone_alerts(source: &Weak<Mutex<SharedInner>>) -> Option<Vec<(String,String,String)>> {
+    // LAN meta has an 8 KiB limit. A busy writer must not block the relay lock
+    // or be misinterpreted as an empty inbox.
+    let source = source.upgrade()?;
+    let state = source.try_lock().ok()?;
+    Some(task_alerts(&state, 64).into_iter().map(|a| (a.id, a.kind.into(), a.token)).collect())
+}
+
 pub(super) fn read(
     db: &PersistedState,
     queue: &[Waiting],
@@ -632,7 +797,21 @@ pub(super) fn read(
         return if results {
             row.results(cfg, filter)
         } else {
-            Some(row.view(cfg, project(row.session), true))
+            let mut item=row.view(cfg, project(row.session), true);
+            if let Some(record)=row.record.filter(|r|r.batches.last().is_some_and(|b|b.id==id)) {
+                let actions=item["actions"].as_array_mut()?;
+                match runner::mobile::validate_target(db,row.session,record) {
+                    Ok(_) => {
+                        actions.push(json!("message"));
+                        if row.status=="running" && !row.runs.is_empty(){actions.push(json!("correct"));}
+                    }
+                    Err(error) => {
+                        actions.retain(|v|v=="interrupt");
+                        if item["note"]=="" {item["note"]=json!(error)}
+                    }
+                }
+            }
+            Some(item)
         };
     }
     let active = rows

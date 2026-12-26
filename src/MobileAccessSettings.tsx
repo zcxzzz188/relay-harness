@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as native } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./mobileAccess.css";
 
@@ -34,7 +34,8 @@ function PairImage({ pixels }: { pixels: string }) {
   return <canvas ref={canvas} aria-label="手机配对二维码" width={(size+8)*4} height={(size+8)*4} />;
 }
 
-export function MobileAccessSettings() {
+export function MobileAccessSettings({remoteInvoke,canPair=true}:{remoteInvoke?:typeof native;canPair?:boolean}) {
+  const invoke=remoteInvoke??native;
   const [status, setStatus] = useState<Status>();
   const [ip, setIp] = useState("");
   const [host, setHost] = useState("");
@@ -43,13 +44,15 @@ export function MobileAccessSettings() {
   const [qr, setQr] = useState<Code>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [tasks, setTasks] = useState(false);
+  const [tasks, setTasks] = useState(true);
   const [accounts, setAccounts] = useState(false);
   const sequence = useRef(0);
   const locked = useRef(false);
+  const polling = useRef(false);
 
   async function run(action: string, args = {} , poll = false) {
-    if (locked.current) return;
+    if (locked.current || (poll && (polling.current || document.hidden))) return;
+    if (poll) polling.current = true;
     const serial = ++sequence.current;
     if (!poll) { locked.current = true; setBusy(true); setError(""); }
     try {
@@ -59,7 +62,9 @@ export function MobileAccessSettings() {
         setQr(await call<Code>({ action }));
         action = "status";
       }
-      const next = await call<Status>({ action, ...args });
+      const next = action === "grant_tasks" && !remoteInvoke
+        ? await native<Status>("grant_mobile_tasks", args)
+        : await call<Status>({ action, ...args });
       if (serial !== sequence.current) return;
       setStatus(next);
       if (!next.ticket && !next.remote?.ticket) setQr(undefined);
@@ -70,25 +75,29 @@ export function MobileAccessSettings() {
         setLegacy(next.running);
       }
     } catch (e) { if (serial === sequence.current) setError(String(e)); }
-    finally { if (!poll) { locked.current = false; setBusy(false); } }
+    finally { if (poll) polling.current = false; else { locked.current = false; setBusy(false); } }
   }
   useEffect(() => { void run("status"); }, []);
   useEffect(() => {
     if (!status?.running && !status?.remote?.enabled) return;
-    const id = window.setInterval(() => void run("status", {}, true), 1200);
+    const id = window.setInterval(() => void run("status", {}, true), remoteInvoke?4000:1200);
+    if(remoteInvoke) return ()=>clearInterval(id);
     const unlisten = listen("remote-pending", () => void run("status", {}, true));
     return () => { clearInterval(id); void unlisten.then(stop => stop()); };
   }, [status?.running, status?.remote?.enabled]);
   const remote = status?.remote;
   const lan = !!status?.running || (legacy && !remote?.enabled);
   const pending = lan ? status?.pending : remote?.pending, device = lan ? status?.device : remote?.device;
+  const activeDevice = device && device.expires > Date.now()/1000 &&
+    (lan ? status?.running : remote?.enabled && !remote.device?.retired);
   const decide = (approve: boolean) => pending && run(lan ? "decide" : "remote_decide", {
     request: pending.id, ...(!lan && {code: pending.code}), approve, tasks: approve && tasks, accounts: approve && accounts
   });
-  useEffect(() => { setAccounts(false); setTasks(false); }, [pending?.id]);
+  useEffect(() => { setAccounts(false); setTasks(true); }, [pending?.id]);
   const remaining = qr ? qr.expires - Math.floor(Date.now()/1000) : 0;
   return <section className="ag-card phone-access">
     <div className="section-title">手机访问</div>
+    {remoteInvoke && <p>临时离线请在连接页点“断开连接”，可从手机重新连接。关闭电脑访问后，需要在电脑上重新开启。</p>}
     {(error || status?.error) && <p role="alert">{error || status?.error}</p>}
     {status?.can_manage && <fieldset disabled={busy}>
       {!status.running && !remote?.enabled && <button onClick={() => setLegacy(!lan)}>
@@ -101,7 +110,7 @@ export function MobileAccessSettings() {
             {remote?.renew && relay === remote.relay_url ? "更新证书并重新配对" : "保存中继配置"}
           </button>
         </div>}
-        {!remote && <p>尚未配置中继。远程配对仅验证连接和授权，暂不开放任务与账号操作。</p>}
+        {!remote && <p>尚未配置中继。远程配对时可在批准时选择任务和账号权限。</p>}
         {remote && <>
           <p>桌面 {remote.instance.slice(0,8)} · {remote.relay_url}</p>
           <details><summary>中继登记信息</summary>
@@ -129,23 +138,23 @@ export function MobileAccessSettings() {
         <p>只允许可信手机访问此端口。请用防火墙和 Tailscale 访问规则限制来源。</p>
         </>}
         <div className="phone-row">
-          <button className="ag-btn-primary" onClick={() => run(lan ? "pair" : "remote_pair")}>{qr || pending ? "重新生成二维码" : "配对手机"}</button>
+          {!canPair?<p>请在已授权任务和账号管理的设备或电脑上配对新手机。</p>:<button className="ag-btn-primary" onClick={() => run(lan ? "pair" : "remote_pair")}>{qr || pending ? "重新生成二维码" : "配对手机"}</button>}
           {(qr || pending || (!lan && remote?.activating)) && <button onClick={() => run(lan ? "cancel" : "remote_cancel")}>取消配对</button>}
         </div>
         {qr && remaining > 0 && !pending && <div className="phone-qr">
           <PairImage pixels={qr.pixels} />
           <p>用 Harness 手机端扫码。{remaining} 秒后失效，请勿转发。</p>
         </div>}
-        {pending && <div role="group" aria-label="待确认的手机">
+        {canPair && pending && <div role="group" aria-label="待确认的手机">
           <p>{pending.name} 请求配对。请核对手机上的确认码 <strong>{pending.code}</strong>。</p>
           {device && <p>{lan ? "批准" : "手机激活"}后会替换当前手机。</p>}
           <div className="phone-row">
-            <label><input type="checkbox" checked disabled />查看</label>
-            <label><input type="checkbox" checked={tasks} onChange={e => setTasks(e.target.checked)} />任务控制</label>
-            <label><input type="checkbox" checked={accounts} onChange={e => setAccounts(e.target.checked)} />账号调整</label>
+            <label><input type="checkbox" checked disabled />查看项目、会话、任务、交付文件、额度和基本设置</label>
+            <label><input type="checkbox" checked={tasks} onChange={e => setTasks(e.target.checked)} />任务控制（派发、追加要求、审批、打断、暂停与接手）</label>
+            <label><input type="checkbox" checked={accounts} onChange={e => setAccounts(e.target.checked)} />账号调整、配置与设置</label>
           </div>
           <div className="phone-row">
-            <button className="ag-btn-primary" onClick={() => decide(true)}>确认码一致，批准</button>
+            <button className="ag-btn-primary" onClick={() => decide(true)}>确认码一致，{tasks ? "批准任务控制" : accounts ? "批准查看和账号调整" : "仅批准查看"}</button>
             <button onClick={() => decide(false)}>拒绝</button>
           </div>
         </div>}
@@ -163,13 +172,17 @@ export function MobileAccessSettings() {
         </div>
       </>}
       {device && <>
-        <p>手机 {device.id.slice(0,8)} · {new Date(device.expires*1000).toLocaleDateString()} 到期</p>
+        <p>已配对手机 {device.id.slice(0,8)} · {new Date(device.expires*1000).toLocaleDateString()} 到期</p>
         <div className="phone-row">
           <span>查看</span>
+          {!remoteInvoke && activeDevice && !device.permissions.includes("tasks") &&
+            <button className="ag-btn-primary" onClick={() => run("grant_tasks", {device:device.id,remote:!lan})}>授予任务控制</button>}
           {device.permissions.filter(p => p !== "view").map(scope =>
             <button key={scope} onClick={() => run(lan ? "downgrade" : "remote_change", {device:device.id,scope})}>移除{labels[scope as keyof typeof labels]}</button>)}
           <button onClick={() => run(lan ? "revoke" : "remote_change", {device:device.id})}>撤销设备</button>
         </div>
+        {!remoteInvoke && activeDevice &&
+          <p>{device.permissions.includes("tasks") ? "已授权任务控制，手机刷新后即可派发、追加或打断任务。" : "授予后，这台手机可以在电脑上派发、追加、审批和打断任务，无需重新扫码。"}</p>}
       </>}
     </fieldset>}
   </section>;

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { messages, type Connection } from "./main";
+import { linked, messages, type Connection } from "./main";
+import { PhoneNav, usePhoneBack } from "./ChatChrome";
 import { missingCodexWindows } from "./usageWindows";
 import "./accounts.css";
 
@@ -10,7 +11,8 @@ type Usage = {
   windows:{group:string;window:string;used:number|null;remaining:number|null;reset:number|null;disabled:boolean}[];
 };
 type Account = {id:string;enabled:boolean;status:string;reset:number|null;usage:Usage|null};
-type Pool = {revision:string;accounts:Account[];candidate:string|null;reason:string;gemini:Usage|null};
+type Settings = {permission:string;poll:number;messages:number;kb:number;percent:number;projects:number;sessions:number;mail:boolean;polling:string};
+type Pool = {settings?:Settings;revision:string;accounts:Account[];candidate:string|null;reason:string;gemini:Usage|null};
 type Agent = {agent:string;model:string|null;effort:string|null;live:boolean;choices:{model:string;efforts:string[]}[]};
 type Models = {revision:string;configured:boolean;agents:Agent[]};
 type Receipt = {state:string;reason:string};
@@ -20,20 +22,24 @@ const timestamp=(n:number|null)=>n?new Date(n*1000).toLocaleString():"未知";
 const call=<T,>(query:Query)=>invoke<Connection & {page?:{data:T}}>("connection",{action:"tasks",query});
 
 function UsageBars({data,codex=false}:{data:Usage|null;codex?:boolean}) {
-  if(!data)return <p>暂无官方用量，请手动刷新。</p>;
+  if(!data)return <p>桌面暂无官方用量，正在同步。若持续无数据，请核实登录和网络。</p>;
   const missing=codex&&!data.failed?missingCodexWindows(data.windows):[];
   return <div className="usage">
     {missing.length===2?<small>上次查询 {timestamp(data.checked)}</small>:
       <small>{data.failed?"查询失败，用量未知。下方仅供参考":data.fresh?"最近更新":"缓存已过期"} · {timestamp(data.updated)}</small>}
     {data.failed&&<small>上次查询 {timestamp(data.checked)}，请在桌面核对网络和服务状态。</small>}
+    {!codex&&!data.windows.length&&<small>官方未返回可用窗口</small>}
     {missing.map(message=><small key={message}>{message}</small>)}
-    {data.windows.map((w,i)=><div key={i}>
+    {data.windows.map((w,i)=>{
+      const remainingPercent=w.used===null?null:Math.max(0,Math.min(100,100-w.used));
+      return <div key={i}>
       {data.windows[i-1]?.group!==w.group&&w.group!=="Codex"&&<strong>{w.group}</strong>}
       <div className="task-line"><span>{w.window}</span>
-        <span>{w.disabled?"未启用":w.used===null?(codex?"官方未返回有效用量，用量未知":"用量未知"):"已用 "+Number(w.used.toFixed(1))+"%"}</span></div>
-      {!w.disabled&&w.used!==null&&<progress max={100} value={w.used} aria-label={w.group+" "+w.window}/>}
-      {!w.disabled&&<small>{w.remaining!==null?"剩余 "+w.remaining+" · ":""}重置 {timestamp(w.reset)}</small>}
-    </div>)}
+        <span>{w.disabled?"未启用":remainingPercent!==null?"剩余 "+Number(remainingPercent.toFixed(1))+"%":
+          w.remaining!==null?"剩余 "+w.remaining:codex?"官方未返回有效用量，剩余额度未知":"剩余额度未知"}</span></div>
+      {!w.disabled&&remainingPercent!==null&&<progress max={100} value={remainingPercent} aria-label={w.group+" "+w.window+" 剩余额度"}/>}
+      {!w.disabled&&<small>{remainingPercent!==null&&w.remaining!==null?"剩余 "+w.remaining+" · ":""}重置 {timestamp(w.reset)}</small>}
+    </div>})}
   </div>;
 }
 
@@ -71,6 +77,7 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
   const [missing,setMissing]=useState("");
   const [confirm,setConfirm]=useState("");
   const scope=desktop.receipt_scope;
+  const manage=!!(desktop.permissions.includes("accounts")&&desktop.features?.includes("accounts"));
   const storage="settings."+desktop.instance_id+(scope?"."+scope:"");
   const original=useRef<Query>();
   const active=useRef(false);
@@ -124,12 +131,13 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
         const r=await invoke<Connection>("connection",{action:"refresh"});
         if(stale())return;
         if(!r.meta||r.state==="incompatible")return failure(r);
-        if(r.meta.instance_id!==desktop.instance_id||r.meta.receipt_scope!==desktop.receipt_scope||!r.meta.permissions.includes("accounts")||!r.meta.features?.includes("accounts")){
+        if(r.meta.instance_id!==desktop.instance_id||r.meta.receipt_scope!==desktop.receipt_scope||!r.meta.permissions.includes("view")||manage&&!r.meta.permissions.includes("accounts")||!manage&&!linked(r.meta)){
           return failure({state:"forbidden",paired:true});
         }
         setMeta(r.meta);
       }
       let pending=false;
+      if(!manage)key=null;
       if(key){
         const reply=await call<Receipt>(write?{...write,key}:{operation:"receipt",key});
         if(stale())return;
@@ -156,18 +164,18 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
           if(!pending)localStorage.removeItem(storage);
         }
       }
-      const a=await call<Pool>({operation:"accounts"});
+      const a=await call<Pool>({operation:linked(meta)?"overview":"accounts"});
       if(stale())return;
       if(!a.page)return failure(a);
-      const m=await call<Models>({operation:"models"});
+      const m=manage ? await call<Models>({operation:"models"}) : undefined;
       if(stale())return;
-      if(!m.page)return failure(m);
+      if(m&&!m.page)return failure(m);
       setWaiting(pending);
-      setPool(a.page.data);setModels(m.page.data);
+      setPool(a.page.data);setModels(m?.page?.data);
       setOnline(true);setLast(new Date().toLocaleTimeString());backoff.current=1;
       if(!key){
         setMissing("");
-        const changed=pool&&models&&(pool.revision!==a.page.data.revision||models.revision!==m.page.data.revision);
+        const changed=pool&&models&&(pool.revision!==a.page.data.revision||models.revision!==m?.page?.data.revision);
         if(changed)setConfirm("");
         setNotice(changed?"桌面配置已更新，请核对后再操作。":"");
       }
@@ -183,6 +191,7 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
   const mounted=useRef(false);
   useEffect(()=>{
     mounted.current=true;
+    window.scrollTo(0,0);
     const visibility=()=>{
       clearTimeout(timer.current);generation.current++;
       setOnline(false);setConfirm("");
@@ -202,22 +211,38 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
     }catch{failure({state:"offline",paired:true})}
   }
   const blocked=busy||!online||waiting;
+  const canList=online && meta.permissions.includes("view") && !!meta.features?.includes("tasks");
+  const canDispatch=canList && meta.permissions.includes("tasks") && !!meta.features?.includes("task_control");
+  usePhoneBack(()=>{
+    if(confirm) setConfirm("");
+    else onExit();
+    return true;
+  });
   const available=pool?.accounts.filter(a=>a.status==="available").length;
   const refresh=(provider:string)=>void sync({operation:"usage-refresh",payload:JSON.stringify({provider})});
   return <div className="mobile-shell tasks accounts">
     <header><strong>桌面 {meta.instance_id.slice(0,8)}</strong><span className="status">{online?"已连接":busy?"同步中":"离线"}</span>
-      <small>账号调整 · 最后同步 {last||"等待同步"}</small></header>
+      <small>{manage?"账号调整":"查看权限"} · 最后同步 {last||"等待同步"}</small></header>
     <main>
-      <h1>账号与模型</h1>
+      <h1>电脑额度与设置</h1>
+      {!manage&&<p>当前为只读，自动同步桌面用量。账号调整需在桌面配对时授权。</p>}
+      {!pool&&!notice&&<p>正在读取桌面用量…</p>}
+      {pool?.settings&&<details className="basic"><summary>桌面基本设置</summary>
+        <p>执行权限 · {pool.settings.permission==="AskApproval"?"请求批准":"完全控制"}<br/>
+        邮件 · {pool.settings.mail?"已配置":"未配置"} · 每 {pool.settings.poll} 秒轮询<br/>
+        {pool.settings.polling}<br/>
+        上下文 · {pool.settings.messages} 条 / {pool.settings.kb} KB / {pool.settings.percent}%<br/>
+        {pool.settings.projects} 个项目 · {pool.settings.sessions} 个会话</p>
+      </details>}
       {notice&&<div role="status">{notice}</div>}
       {missing&&scope&&original.current?.key===missing&&<button disabled={busy||!online}
         onClick={()=>void sync(original.current)}>已核对配置，按原内容和请求键重试</button>}
       {missing&&!scope&&<button disabled={busy||!online} onClick={acknowledgeMissing}>已核对配置，停止查询本次回执</button>}
       {pool&&<>
         <div className="task-line"><h2>Codex · {available}/{pool.accounts.length} 可用</h2>
-          <button className="back" disabled={blocked} onClick={()=>refresh("codex")}>刷新用量</button></div>
+          <button className="back" disabled={blocked} onClick={()=>manage?refresh("codex"):void sync()}>{manage?"刷新用量":"同步用量"}</button></div>
         <p>下次新会话{pool.candidate?" · "+pool.candidate.slice(0,8):""} · {pool.reason}</p>
-        <p className="task-muted">新会话优先双满额，其次 5 小时满额，再比较周和 5 小时剩余量。同级同额按列表顺序，调整不影响运行中的步骤。</p>
+        <p className="task-muted">按桌面列表顺序展示。首选为第一个可用账号，候选由桌面实时计算，调整不影响运行中的步骤。</p>
         {!pool.accounts.length&&<p>请在桌面添加并登录账号。</p>}
         {pool.accounts.map((a,i)=>{
           const lastAccount=a.status==="available"&&available===1;
@@ -226,18 +251,18 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
           return <article key={a.id}>
             <div className="task-line"><strong>{i+1}. 账号 {a.id.slice(0,8)}</strong>
               <span className={"phase "+(a.status==="available"?"completed":"quota")}>{statuses[a.status]||"未知"}</span></div>
-            <small>{a.enabled?"已启用":"已停用"}{pool.candidate===a.id?" · 新会话候选":""}{a.reset?" · 预计恢复 "+timestamp(a.reset):""}</small>
+            <small>{a.enabled?"已启用":"已停用"}{pool.accounts.find(x=>x.status==="available")?.id===a.id?" · 首选":""}{pool.candidate===a.id?" · 下次候选":""}{a.reset?" · 预计恢复 "+timestamp(a.reset):""}</small>
             <UsageBars data={a.usage} codex/>
-            {confirming?<><p role="alert">这是最后一个可用账号。停用后新的 Codex 步骤将没有可用账号，已运行的步骤不迁移。</p>
+            {manage&&(confirming?<><p role="alert">这是最后一个可用账号。停用后新的 Codex 步骤将没有可用账号，已运行的步骤不迁移。</p>
               <div className="buttons"><button disabled={blocked} onClick={()=>change({enabled:false,confirm_last:true})}>确认停用</button>
               <button onClick={()=>setConfirm("")}>取消</button></div></>:
               <div className="buttons"><button disabled={blocked||!i} onClick={()=>change({delta:-1})}>上移</button>
                 <button disabled={blocked||i===pool.accounts.length-1} onClick={()=>change({delta:1})}>下移</button>
-                <button disabled={blocked} onClick={()=>lastAccount?setConfirm(pool.revision+a.id):change({enabled:!a.enabled})}>{a.enabled?"停用":"启用"}</button></div>}
+                <button disabled={blocked} onClick={()=>lastAccount?setConfirm(pool.revision+a.id):change({enabled:!a.enabled})}>{a.enabled?"停用":"启用"}</button></div>)}
           </article>;
         })}
         <div className="task-line"><h2>Gemini · Antigravity</h2>
-          <button className="back" disabled={blocked} onClick={()=>refresh("gemini")}>刷新用量</button></div>
+          <button className="back" disabled={blocked} onClick={()=>manage?refresh("gemini"):void sync()}>{manage?"刷新用量":"同步用量"}</button></div>
         <article><UsageBars data={pool.gemini}/></article>
       </>}
       {models&&<>
@@ -247,9 +272,11 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
           item={item} disabled={blocked} save={(model,effort)=>void sync({operation:"model-change",id:item.agent,revision:models.revision,payload:JSON.stringify({model,effort})})}/>)}
       </>}
     </main>
-    <nav aria-label="手机导航"><button onClick={()=>onExit()}>连接</button>
-      <button disabled={!online} onClick={()=>onTasks(meta,false)}>任务</button>
-      <button disabled={!online||!meta.permissions.includes("tasks")||!meta.features?.includes("task_control")} onClick={()=>onTasks(meta,true)}>派发</button>
-      <button aria-current="page">账号</button></nav>
+    <PhoneNav current="accounts" canList={canList} canDispatch={canDispatch} canView
+      onOpen={page=>{
+        if(page==="home") onExit();
+        else if(page==="accounts") void sync();
+        else onTasks(meta,page==="dispatch");
+      }}/>
   </div>;
 }

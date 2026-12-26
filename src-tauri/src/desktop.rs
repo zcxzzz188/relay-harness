@@ -19,6 +19,23 @@ use crate::models::{
 use crate::runner::AppController;
 
 #[tauri::command]
+async fn notification_tasks(controller: State<'_, AppController>) -> Result<Vec<crate::mobile_access::tasks::TaskAlert>, String> {
+    let inner = controller.inner.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = inner.lock().map_err(|_| "任务状态不可用".to_string())?;
+        Ok(crate::mobile_access::tasks::task_alerts(&state, usize::MAX))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn task_notifications(window: tauri::WebviewWindow, count: usize, show: Vec<(String, String)>, clear: Vec<String>) -> Result<(), String> {
+    #[cfg(windows)]
+    return crate::notifications::update(window, count, show, clear);
+    #[cfg(not(windows))]
+    Ok(())
+}
+
+#[tauri::command]
 fn get_snapshot(controller: State<'_, AppController>) -> AppSnapshot {
     controller.initial_snapshot()
 }
@@ -43,7 +60,7 @@ fn save_settings(
 }
 
 #[tauri::command]
-async fn codex_account_pool(controller: State<'_, AppController>, action: Option<codex_accounts::PoolAction>, refresh: Option<bool>, revision: Option<String>) -> Result<codex_accounts::PoolView, String> {
+pub(crate) async fn codex_account_pool(controller: State<'_, AppController>, action: Option<codex_accounts::PoolAction>, refresh: Option<bool>, revision: Option<String>) -> Result<codex_accounts::PoolView, String> {
     let store = codex_accounts::AccountStore::current();
     if let Some(action) = action {
         controller.require_task_writer()?;
@@ -62,13 +79,13 @@ async fn codex_account_pool(controller: State<'_, AppController>, action: Option
 }
 
 #[tauri::command]
-async fn start_codex_account_login(name: String) -> Result<(), String> {
+pub(crate) async fn start_codex_account_login(name: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || codex_accounts::AccountStore::current().start_login(&name))
         .await.map_err(|e| format!("登录终端操作失败：{e}"))?
 }
 
 #[tauri::command]
-async fn probe_codex_account(controller: State<'_, AppController>, name: String) -> Result<codex_accounts::ProbeResult, String> {
+pub(crate) async fn probe_codex_account(controller: State<'_, AppController>, name: String) -> Result<codex_accounts::ProbeResult, String> {
     controller.require_task_writer()?;
     codex_accounts::AccountStore::current().probe(&name).await
 }
@@ -93,6 +110,7 @@ fn send_chat_message(
         content,
         selected_agent,
         attachments.unwrap_or_default(),
+        None,
     )
 }
 
@@ -204,7 +222,7 @@ fn takeover_paused_task(
 }
 
 #[tauri::command]
-fn read_attachment_data_url(file_path: String) -> Result<String, String> {
+pub(crate) fn read_attachment_data_url(file_path: String) -> Result<String, String> {
     let valid_path = runner::validate_attachment_path(&file_path)?;
     let bytes = fs::read(&valid_path).map_err(|e| format!("读取附件失败: {e}"))?;
     let file_name = valid_path
@@ -294,6 +312,7 @@ pub fn run() {
             let controller = AppController::new(app.handle().clone());
             app.manage(crate::mobile_access::MobileAccess::init(&controller));
             if controller.require_task_writer().is_ok() {
+                controller.resume_queued_mail();
                 controller.start_poller();
                 controller.start_quota_recovery();
                 controller.resume_pending_done_emails();
@@ -307,7 +326,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            notification_tasks,
+            task_notifications,
             crate::mobile_access::mobile_access,
+            crate::mobile_access::grant_mobile_tasks,
             get_snapshot,
             get_session_messages,
             save_settings,

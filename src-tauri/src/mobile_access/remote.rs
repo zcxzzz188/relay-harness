@@ -18,7 +18,9 @@ const SLOTS: Channel = 3u128.to_be_bytes();
 const INVALID: &str = "配对已失效";
 const OFFLINE: &str = "远程通道未就绪";
 const WAIT: &str = "登记未确认，请重新连接核实";
-const WINDOW: Duration = Duration::from_secs(PAIR_SECONDS);
+const WINDOW: Duration = Duration::from_secs(PAIR_SECONDS - relay::CLOCK_MARGIN as u64);
+#[cfg(test)]
+use tests::desktop_now as now;
 
 #[derive(Serialize)]
 struct Route<'a> {
@@ -55,14 +57,15 @@ struct Peer {
 pub(super) struct Session {
     ch: Channel,
     hash: String,
-    permissions: Vec<String>,
+    grant: Device,
 }
 impl Session {
-    pub(super) fn device<'a>(&self, hub: &'a Hub) -> Option<&'a Device> {
+    pub(super) fn device(&self, hub: &Hub) -> Option<&Device> {
         let desk = hub.remote.as_ref()?;
         let peer = desk.peers.get(&self.ch)?;
         let a = peer.access.as_ref()?;
         let b = desk.id.active.as_ref()?;
+        // Granting tasks cannot authorize an already received write.
         (desk.connected
             && desk.id.enabled
             && desk.id.cert_expires > now()
@@ -71,12 +74,13 @@ impl Session {
             && peer.route == b.route_id
             && b.device.id == a.device
             && b.device.expires > now()
-            && b.device.permissions == self.permissions
+            && b.device.id == self.grant.id
+            && b.device.retains(&self.grant.permissions)
             && b.device.permissions.iter().any(|s| s == "view")
             && a.deadline > Instant::now()
             && a.expires > now()
             && eq(&a.hash, &self.hash))
-        .then_some(&b.device)
+        .then_some(&self.grant)
     }
 }
 struct Business {
@@ -152,6 +156,7 @@ struct Registration {
     attempts: u8,
 }
 pub(super) struct Desk {
+    task_source: std::sync::Weak<Mutex<crate::runner::SharedInner>>,
     pub id: RemoteId,
     pub(super) app: axum::Router,
     business: Option<Business>,
@@ -166,7 +171,7 @@ pub(super) struct Desk {
     deadline: Option<Instant>,
     peers: HashMap<Channel, Peer>,
     out: Vec<Vec<u8>>,
-    rates: (Instant, u32, u32),
+    rates: (Instant, u32, u32, u32),
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 fn eq(a: &str, b: &str) -> bool {
@@ -190,10 +195,12 @@ fn frame(kind: Kind, channel_id: Channel, payload: &[u8]) -> Result<Vec<u8>> {
 impl Desk {
     pub fn new(id: RemoteId) -> Self {
         let deadline = id.candidate.as_ref().map(|c| {
-            Instant::now() + Duration::from_secs((c.activate_by - now()).clamp(0, 120) as u64)
+            let remaining = (c.activate_by - now()).clamp(0, WINDOW.as_secs() as i64);
+            Instant::now() + Duration::from_secs(remaining as u64)
         });
         Self {
             id,
+            task_source: std::sync::Weak::new(),
             app: server::routes(),
             business: None,
             unlink_reply: None,
@@ -205,16 +212,16 @@ impl Desk {
             deadline,
             peers: HashMap::new(),
             out: vec![],
-            rates: (Instant::now(), 0, 0),
+            rates: (Instant::now(), 0, 0, 0),
             notify: None,
         }
     }
     fn signer(&self) -> Result<Signer> {
         Signer::restore(&self.id.signing).map_err(|_| "路由签名密钥不可用".into())
     }
-    fn issue(&self, role: Role, exp: i64) -> Result<relay::Ticket> {
+    fn issue(&self, role: Role, desktop_now: i64) -> Result<relay::Ticket> {
         self.signer()?
-            .issue(
+            .issue_at(
                 &self.id.host,
                 &self.id.room,
                 role,
@@ -223,7 +230,7 @@ impl Desk {
                 } else {
                     0
                 },
-                exp,
+                desktop_now,
             )
             .map_err(|_| "路由签票失败".into())
     }
@@ -280,6 +287,9 @@ impl Desk {
             return Ok(());
         }
         self.acknowledged_device = self.routes().device.map(|r| r.route_id.to_owned());
+        if self.revision == 1 {
+            storage::audit("remote_ready", None, 200);
+        }
         match self.registering.take().unwrap().after {
             After::Ready => {}
             After::Qr(reply, image) => {
@@ -385,8 +395,8 @@ impl Desk {
         if !self.connected || self.revision == 0 || self.registering.is_some() {
             return Err(OFFLINE.into());
         }
-        let expires = now() + 120;
-        let ticket = self.issue(Role::Candidate, expires)?;
+        let ticket = self.issue(Role::Candidate, now())?;
+        let expires = ticket.expires;
         let scan = tls::Scan {
             v: 2,
             relay_url: self.id.relay_url.clone(),
@@ -519,9 +529,9 @@ impl Desk {
         if t >= s.ticket.expires || Instant::now() >= s.ticket.deadline {
             return Err(INVALID.into());
         }
-        let activate_by = t + 120;
-        let expires = t + DEVICE_SECONDS;
-        let ticket = self.issue(Role::Device, expires)?;
+        let activate_by = t + WINDOW.as_secs() as i64;
+        let ticket = self.issue(Role::Device, t)?;
+        let expires = ticket.expires;
         let mut permissions = vec!["view".to_owned()];
         if tasks {
             permissions.push("tasks".into())
@@ -616,6 +626,27 @@ impl Desk {
         );
         self.register(After::Active(ch, rid, result))
     }
+    pub(super) fn grant_tasks(&mut self, store: &Store, device: &str) -> Result<()> {
+        if !self.id.enabled || self.id.cert_expires <= now() {
+            return Err("远程访问未启用或证书已失效".into());
+        }
+        let mut next = self.id.clone();
+        next.active
+            .as_mut()
+            .filter(|b| !b.route_id.is_empty())
+            .ok_or("原授权已失效，请重新扫码配对")?
+            .device
+            .grant_tasks(device)?;
+        // The signed route and the device credential stay bound to this phone.
+        self.save(store, next)?;
+        storage::audit(
+            "remote_grant_tasks",
+            self.id.active.as_ref().map(|b| &b.device),
+            200,
+        );
+        Ok(())
+    }
+
     fn change(
         &mut self,
         store: &Store,
@@ -694,7 +725,8 @@ impl Desk {
                 })
             }
         };
-        if self.rates.1 > 90 {
+        let limited = if r.op == Op::Workspace { self.rates.3 > 600 } else { self.rates.1 > 90 };
+        if limited {
             peer.pipe.send_bytes(&r.rid, response(429), &[])?;
             return Ok(());
         }
@@ -750,6 +782,9 @@ impl Desk {
                 &r.rid,
                 response(200),
                 &DesktopMeta {
+                    alerts: if b.device.permissions.iter().any(|p| p == "view") {
+                        tasks::phone_alerts(&self.task_source)
+                    } else { None },
                     desktop_version: env!("CARGO_PKG_VERSION").into(),
                     protocol_major: PROTOCOL_MAJOR,
                     instance_id: self.id.id.clone(),
@@ -766,7 +801,7 @@ impl Desk {
                 session: Session {
                     ch,
                     hash: peer.access.as_ref().ok_or(INVALID)?.hash.clone(),
-                    permissions: b.device.permissions.clone(),
+                    grant: b.device.clone(),
                 },
                 request: r,
                 body: body.to_vec(),
@@ -790,9 +825,13 @@ impl Desk {
                 return Err(INVALID.into());
             }
             if self.rates.0.elapsed() >= Duration::from_secs(60) {
-                self.rates = (Instant::now(), 0, 0)
+                self.rates = (Instant::now(), 0, 0, 0)
             }
-            self.rates.1 = self.rates.1.saturating_add(1);
+            if matches!(&m, Message::Req(r) if r.op == Op::Workspace) {
+                self.rates.3 = self.rates.3.saturating_add(1);
+            } else {
+                self.rates.1 = self.rates.1.saturating_add(1);
+            }
             if self.rates.1 > 90 && !matches!(m, Message::Req(_)) {
                 return Err(INVALID.into());
             }
@@ -930,26 +969,24 @@ impl Desk {
 }
 
 impl Hub {
-    fn prepare_remote(&mut self) -> Result<(relay::Endpoint, relay::Ticket, u64)> {
+    fn prepare_remote(&mut self) -> Result<(relay::Ticket, u64)> {
         let store = self.storage.as_ref().map_err(Clone::clone)?;
         if self.active.is_some() || self.id.as_ref().is_some_and(|i| i.enabled) {
             return Err("请先关闭局域网访问".into());
         }
         let desk = self.remote.as_mut().ok_or("请先配置中继地址")?;
+        desk.task_source = self.task_source.clone();
         if desk.connected {
             return Err("远程已启用".into());
         }
         desk.expire(store, Instant::now(), now())?;
-        let endpoint =
-            relay::Endpoint::new(&desk.id.relay_url, &desk.id.host, relay::Proxy::System)
-                .map_err(|_| "中继地址无效")?;
         let new_service = !desk.id.enabled || self.epoch == ServiceEpoch::default();
         let mut next = desk.id.clone();
         next.generation = next.generation.checked_add(1).ok_or(INVALID)?;
         next.enabled = true;
         desk.save(store, next)?;
         let generation = desk.id.generation;
-        let ticket = desk.issue(Role::Desktop, now() + 60)?;
+        let ticket = desk.issue(Role::Desktop, now())?;
         desk.connected = true;
         desk.revision = 0;
         self.warning = None;
@@ -958,34 +995,15 @@ impl Hub {
         if new_service {
             self.epoch.0 += 1;
         }
-        Ok((endpoint, ticket, generation))
+        Ok((ticket, generation))
     }
 
     pub(super) fn remote_start(&mut self, service: MobileAccess) -> Result<()> {
-        let (endpoint, ticket, generation) = self.prepare_remote()?;
-        let epoch = self.epoch;
-        tauri::async_runtime::spawn(async move {
-            let result = match relay::ProbeDesktop::connect(&endpoint, &ticket).await {
-                Ok(ws) => drive(&service, epoch, generation, ws.socket).await,
-                Err(e) => Err(format!(
-                    "中继连接失败（{:?}，{} ms）",
-                    e.stage,
-                    e.elapsed.as_millis()
-                )),
-            };
-            if let Ok(mut h) = service.0.lock() {
-                if h.epoch == epoch
-                    && h.remote
-                        .as_ref()
-                        .is_some_and(|d| d.id.generation == generation)
-                {
-                    if let Some(d) = &mut h.remote {
-                        d.disconnect()
-                    }
-                    h.warning = result.err();
-                }
-            }
-        });
+        let desk = self.remote.as_ref().ok_or("请先配置中继地址")?;
+        let endpoint = relay::Endpoint::new(&desk.id.relay_url, &desk.id.host, relay::Proxy::System)
+            .map_err(|_| "中继地址无效")?;
+        let attempt = self.prepare_remote()?;
+        tauri::async_runtime::spawn(maintain_remote(service, self.epoch, endpoint, attempt));
         Ok(())
     }
     pub(super) fn remote_command(&mut self, command: Manage) -> Result<()> {
@@ -1075,6 +1093,58 @@ impl Hub {
     }
 }
 
+// A manual redial supersedes a sleeping retry by advancing the generation.
+// Disabling the service changes the epoch even if saving the change fails.
+async fn maintain_remote(
+    service: MobileAccess,
+    epoch: ServiceEpoch,
+    endpoint: relay::Endpoint,
+    (mut ticket, mut generation): (relay::Ticket, u64),
+) {
+    let mut delay = 1;
+    loop {
+        let result = match relay::ProbeDesktop::connect(&endpoint, &ticket).await {
+            Ok(ws) => drive(&service, epoch, generation, ws.socket).await,
+            Err(e) => Err(format!(
+                "中继连接失败（{:?}，{} ms）",
+                e.stage,
+                e.elapsed.as_millis()
+            )),
+        };
+        let Err(error) = result else { return };
+        {
+            let Ok(mut h) = service.0.lock() else { return };
+            if h.epoch != epoch {
+                return;
+            }
+            let Some(d) = h.remote.as_mut().filter(|d| d.id.generation == generation) else {
+                return;
+            };
+            if d.revision > 0 && d.registering.is_none() {
+                delay = 1;
+            }
+            d.disconnect();
+            h.warning = Some(error);
+            storage::audit("remote_disconnected", None, 503);
+        }
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        delay = (delay * 2).min(30);
+        let Ok(mut h) = service.0.lock() else { return };
+        if h.epoch != epoch || !h.remote.as_ref().is_some_and(|d| {
+            d.id.enabled && d.id.generation == generation && !d.connected
+        }) {
+            return;
+        }
+        match h.prepare_remote() {
+            Ok(next) => (ticket, generation) = next,
+            Err(error) => {
+                h.warning = Some(error);
+                return;
+            }
+        }
+    }
+}
+
 // A single writer serializes control ACKs and TLS records. Never hold the Hub
 // lock over network I/O or while waiting for human approval.
 pub(super) async fn drive(
@@ -1087,7 +1157,7 @@ pub(super) async fn drive(
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut missed = 0;
-    let mut incoming: Option<Vec<u8>> = None;
+    let mut incoming: Option<axum::body::Bytes> = None;
     let mut sent = std::collections::VecDeque::new();
     loop {
         let (mut batch, call, unlink) = {
@@ -1163,7 +1233,7 @@ pub(super) async fn drive(
                 tokio::time::timeout(Duration::from_secs(8),socket.send(Ws::Ping(Default::default()))).await.map_err(|_|OFFLINE)?.map_err(|_|OFFLINE)?;
             }
             packet=socket.next()=>match packet{
-                Some(Ok(Ws::Binary(bytes)))=>incoming=Some(bytes.to_vec()),
+                Some(Ok(Ws::Binary(bytes)))=>incoming=Some(bytes),
                 Some(Ok(Ws::Pong(_)))=>missed=0,
                 Some(Ok(Ws::Ping(_)))=>{},
                 _=>return Err(OFFLINE.into())
@@ -1184,4 +1254,4 @@ impl Desk {
 
 #[cfg(test)]
 #[path = "remote_tests.rs"]
-mod tests;
+pub(super) mod tests;

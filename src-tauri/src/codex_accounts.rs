@@ -8,8 +8,13 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 static POOL_LOCK: Mutex<()> = Mutex::new(());
+const ALL_DISABLED: &str = "Codex 账号已全部禁用，请先解禁至少一个账号。";
 // Empty names cannot be configured, so this owner identifies the default Codex environment.
 pub const DEFAULT_ENVIRONMENT: &str = "";
+
+pub(crate) fn account_disabled_error(name: &str) -> String {
+    format!("Codex 账号 {name} 已禁用，请先解禁。")
+}
 
 pub fn continuation_notice(reason: &str) -> String {
     format!("本步骤从新会话续跑，原因：{reason}。工作区文件可能已改一半，先检查 git diff 和相关文件的现状，再接着完成本步骤；不要从头重做已经完成的部分。以下仍是本次任务原有的上下文与要求。")
@@ -30,6 +35,12 @@ struct Pool {
     accounts: Vec<Account>,
     #[serde(default)]
     session_accounts: HashMap<String, String>,
+}
+
+impl Pool {
+    fn all_disabled(&self) -> bool {
+        !self.accounts.is_empty() && self.accounts.iter().all(|a| !a.enabled)
+    }
 }
 
 #[derive(Serialize)]
@@ -146,6 +157,19 @@ fn login_command(binary: &Path, home: &Path, name: &str) -> std::process::Comman
     command
 }
 
+fn device_prompt(value: &serde_json::Value) -> Option<(String, String)> {
+    let result = value.get("result")?;
+    if result["type"] != "chatgptDeviceCode"
+        || result["verificationUrl"] != "https://auth.openai.com/codex/device" {
+        return None;
+    }
+    let code = result["userCode"].as_str()?;
+    if code.is_empty() || !code.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        return None;
+    }
+    Some((result["loginId"].as_str()?.to_owned(), code.to_owned()))
+}
+
 fn probe_command(binary: &Path, home: &Path) -> tokio::process::Command {
     let mut command = if binary
         .extension()
@@ -222,14 +246,10 @@ fn probe_result(success: bool, stdout: &str, stderr: &str) -> ProbeResult {
     }
 }
 
-async fn run_probe(
-    mut command: tokio::process::Command,
+async fn wait_for_probe(
+    child: tokio::process::Child,
     timeout: std::time::Duration,
 ) -> Result<ProbeResult, String> {
-    let child = command
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("启动验证失败：{e}"))?;
     let pid = child.id();
     // Retain the child while terminating its process tree, rather than dropping it on timeout first.
     let mut output = Box::pin(child.wait_with_output());
@@ -494,21 +514,81 @@ impl AccountStore {
         Ok(home)
     }
 
-    fn configured_home(&self, name: &str) -> Result<PathBuf, String> {
+    // Serialize admission and process creation with toggles, never the running process.
+    pub(crate) fn with_enabled<T>(&self, name: &str, start: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let _lock = POOL_LOCK.lock().map_err(io_error)?;
-        if !self
-            .load()?
-            .accounts
-            .iter()
-            .any(|account| account.name == name)
-        {
-            return Err("账号不存在，请刷新列表后重试".into());
+        let pool = self.load()?;
+        let account = pool.accounts.iter().find(|a| a.name == name)
+            .ok_or("账号不存在，请刷新列表后重试")?;
+        if !account.enabled {
+            return Err(if pool.all_disabled() { ALL_DISABLED.into() } else { account_disabled_error(name) });
         }
+        start()
+    }
+
+    pub(crate) fn enabled(&self, name: &str) -> Result<bool, String> {
+        let _lock = POOL_LOCK.lock().map_err(io_error)?;
+        Ok(self.load()?.accounts.iter().any(|a| a.name == name && a.enabled))
+    }
+
+    fn configured_home(&self, name: &str) -> Result<PathBuf, String> {
+        self.with_enabled(name, || Ok(()))?;
         let home = self.home(name)?;
         if !home.is_dir() {
             return Err("账号目录不存在，请先同步配置".into());
         }
         Ok(home)
+    }
+
+    pub(crate) async fn device_login(&self, name: &str) -> Result<String, String> {
+        use std::process::Stdio;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        const FAILED: &str = "未取得设备码，请确认账号允许设备码登录，或选择电脑登录";
+        let home = self.configured_home(name)?;
+        let binary = crate::agent::resolve_cli_binary(crate::models::AgentKind::Gpt)
+            .ok_or("未找到 Codex CLI")?;
+        let mut command = tokio::process::Command::new(binary);
+        command.args(["-c", "cli_auth_credentials_store=file", "app-server"])
+            .env("CODEX_HOME", &home).current_dir(&home).kill_on_drop(true)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let mut child = self.with_enabled(name, || command.spawn().map_err(|_| FAILED.to_string()))?;
+        let mut input = child.stdin.take().ok_or(FAILED)?;
+        let mut lines = BufReader::new(child.stdout.take().ok_or(FAILED)?).lines();
+        let (login, code) = tokio::time::timeout(Duration::from_secs(30), async {
+            input.write_all(b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"harness_mobile\",\"version\":\"1\"}}}\n")
+                .await.map_err(|_| FAILED)?;
+            while let Some(line) = lines.next_line().await.map_err(|_| FAILED)? {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                match v["id"].as_u64() {
+                    Some(1) if v.get("result").is_some() => {
+                        self.with_enabled(name, || Ok(()))?;
+                        input.write_all(b"{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/login/start\",\"params\":{\"type\":\"chatgptDeviceCode\"}}\n")
+                            .await.map_err(|_| FAILED)?;
+                    }
+                    Some(2) => return device_prompt(&v).ok_or_else(|| FAILED.to_string()),
+                    Some(1) => break,
+                    _ => {}
+                }
+            }
+            Err(FAILED.to_string())
+        }).await.map_err(|_| "设备码请求超时")??;
+        // Codex owns credential persistence. Only the prompt goes to the paired phone.
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(15 * 60), async {
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                    if v["method"] == "account/login/completed" && v["params"]["loginId"] == login {
+                        break;
+                    }
+                }
+            }).await;
+            drop(input);
+            let _ = child.kill().await;
+        });
+        Ok(code)
     }
 
     pub fn start_login(&self, name: &str) -> Result<(), String> {
@@ -517,10 +597,10 @@ impl AccountStore {
             .ok_or("未找到 Codex CLI，请检查安装和 PATH")?;
         #[cfg(windows)]
         {
-            login_command(&binary, &home, name)
-                .spawn()
-                .map_err(|e| format!("打开登录终端失败：{e}"))?;
-            Ok(())
+            self.with_enabled(name, || {
+                login_command(&binary, &home, name).spawn()
+                    .map(|_| ()).map_err(|e| format!("打开登录终端失败：{e}"))
+            })
         }
         #[cfg(not(windows))]
         {
@@ -536,11 +616,11 @@ impl AccountStore {
         }
         let binary = crate::agent::resolve_cli_binary(crate::models::AgentKind::Gpt)
             .ok_or("未找到 Codex CLI，请检查安装和 PATH")?;
-        let result = run_probe(
-            probe_command(&binary, &home),
-            std::time::Duration::from_secs(60),
-        )
-        .await?;
+        let child = self.with_enabled(name, || {
+            probe_command(&binary, &home).kill_on_drop(true).spawn()
+                .map_err(|e| format!("启动验证失败：{e}"))
+        })?;
+        let result = wait_for_probe(child, std::time::Duration::from_secs(60)).await?;
         self.record_probe_result(name, &result)?;
         self.refresh_usage(true).await?;
         Ok(result)
@@ -559,7 +639,7 @@ impl AccountStore {
         let mut pool = self.load()?;
         if let Some(account) = pool.accounts.iter_mut().find(|a| a.name == observed.name) {
             // A later execution error wins over a query that started before that error.
-            if account.exhausted_until != observed.exhausted_until || crate::usage::generation(&home) != generation { return Ok(()); }
+            if !account.enabled || account.exhausted_until != observed.exhausted_until || crate::usage::generation(&home) != generation { return Ok(()); }
             let old = (account.exhausted_until, account.reset_unknown);
             match usage.available {
                 Some(true) => {
@@ -581,26 +661,23 @@ impl AccountStore {
         Ok(())
     }
 
-    pub async fn refresh_usage(&self, force: bool) -> Result<(), String> {
-        self.refresh_pool_usage(force, false).await
-    }
-
     pub async fn refresh_recovery_usage(&self, force: bool) -> Result<(), String> {
-        self.refresh_pool_usage(force, true).await
+        self.refresh_usage(force).await
     }
 
-    async fn refresh_pool_usage(&self, force: bool, enabled_only: bool) -> Result<(), String> {
+    pub async fn refresh_usage(&self, force: bool) -> Result<(), String> {
         let _refresh = crate::usage::REFRESH_LOCK.lock().await;
         let accounts = { let _lock = POOL_LOCK.lock().map_err(io_error)?; self.load()?.accounts };
         let mut queries = tokio::task::JoinSet::new();
         for account in accounts {
-            if enabled_only && !account.enabled { continue; }
+            if !account.enabled { continue; }
             let home = self.home(&account.name)?;
             if !has_auth(&home) { crate::usage::invalidate(&home); continue; }
             if !force && crate::usage::cached(&home).is_some_and(|u| u.fresh()) { continue; }
             let generation = crate::usage::generation(&home);
+            let store = self.clone();
             queries.spawn(async move {
-                let usage = crate::usage::query_codex(&home).await;
+                let usage = crate::usage::query_codex(&store, &account.name, &home).await;
                 (account, generation, home, usage)
             });
         }
@@ -875,9 +952,13 @@ impl AccountStore {
 
     pub fn unavailable_report(&self) -> Result<String, String> {
         let _lock = POOL_LOCK.lock().map_err(io_error)?;
+        let pool = self.load()?;
+        if pool.all_disabled() {
+            return Ok(ALL_DISABLED.into());
+        }
         let mut lines =
             vec!["Codex 账号池无可用账号，本步骤已停止（本步已尝试的账号不再重试）：".into()];
-        for a in self.load()?.accounts {
+        for a in pool.accounts {
             let state = self.status(&a, Utc::now().timestamp())?;
             let state = match state {
                 "disabled" => "已禁用",
@@ -1061,6 +1142,15 @@ pub fn classify_session_invalid_error(error: &str) -> Option<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn mobile_login_returns_only_the_official_device_prompt() {
+        let mut reply = serde_json::json!({"result":{"type":"chatgptDeviceCode","loginId":"id",
+            "verificationUrl":"https://auth.openai.com/codex/device","userCode":"ABCD-1234","extra":"private"}});
+        assert_eq!(super::device_prompt(&reply), Some(("id".into(), "ABCD-1234".into())));
+        reply["result"]["verificationUrl"] = serde_json::json!("https://example.invalid/");
+        assert!(super::device_prompt(&reply).is_none());
+    }
+
     use super::*;
 
     pub(crate) struct Fixture(pub(crate) AccountStore);
@@ -1120,6 +1210,66 @@ pub(crate) mod tests {
             assert!(self.0.root.starts_with(std::env::temp_dir()));
             remove_tree(&self.0.root).unwrap();
         }
+    }
+
+    #[test]
+    fn disable_and_reenable_survive_reload_and_preserve_auth_and_owner() {
+        let f = Fixture::new();
+        f.accounts(&["full", "partial", "other"]);
+        f.usage("full", 0.0, 0.0);
+        f.usage("partial", 21.0, 32.0);
+        f.usage("other", 0.0, 40.0);
+        f.0.remember_session("thread".into(), "full".into()).unwrap();
+        let auth = f.0.home("full").unwrap().join("auth.json");
+        let original = fs::read(&auth).unwrap();
+        let toggle = |store: &AccountStore, enabled| {
+            let rev = revision(&store.configure(None).unwrap());
+            store.configure_checked(&rev, |_| Ok(PoolAction::Enable {
+                name: "full".into(), enabled,
+            })).unwrap();
+        };
+        toggle(&f.0, false);
+        let restarted = AccountStore { root: f.0.root.clone() };
+        let view = PoolView::from(restarted.configure(None).unwrap());
+        assert_eq!(view.accounts[0].status, "disabled");
+        assert!(view.accounts[0].logged_in);
+        assert_eq!(fs::read(&auth).unwrap(), original);
+        assert_eq!(view.next_session.as_deref(), Some("other（5 小时满额优先）"));
+        assert_eq!(restarted.next_account(&mut HashSet::new()).unwrap().unwrap().name, "other");
+        for verified in [false, true] {
+            let selected = restarted.select_account(&mut HashSet::new(), verified, Some("thread")).unwrap().unwrap();
+            assert_eq!(selected.name, "partial");
+            assert!(restarted.resume_for(Some("thread"), &selected.name).unwrap().is_none());
+        }
+        toggle(&restarted, true);
+        let view = PoolView::from(f.0.configure(None).unwrap());
+        assert_eq!(view.accounts[0].status, "available");
+        assert!(view.accounts[0].logged_in);
+        assert_eq!(fs::read(&auth).unwrap(), original);
+        assert_eq!(view.next_session.as_deref(), Some("full（双满额优先）"));
+        assert_eq!(f.0.next_account(&mut HashSet::new()).unwrap().unwrap().name, "full");
+        assert_eq!(f.0.resume_for(Some("thread"), "full").unwrap().as_deref(), Some("thread"));
+    }
+
+    #[tokio::test]
+    async fn disabled_account_blocks_probe_and_usage_even_with_valid_auth() {
+        let f = Fixture::new();
+        f.accounts(&["a"]);
+        let observed = f.0.load().unwrap().accounts.remove(0);
+        let home = f.0.home("a").unwrap();
+        let generation = crate::usage::generation(&home);
+        f.0.configure(Some(PoolAction::Enable { name: "a".into(), enabled: false })).unwrap();
+        assert_eq!(f.0.probe("a").await.err().as_deref(), Some(ALL_DISABLED));
+        assert_eq!(f.0.start_login("a").unwrap_err(), ALL_DISABLED);
+        f.0.refresh_usage(true).await.unwrap();
+        f.0.refresh_recovery_usage(true).await.unwrap();
+        let late = crate::usage::parse_codex(&serde_json::json!({
+            "ordinaryUsageAllowed":false, "rateLimits":{}
+        })).unwrap();
+        f.0.apply_usage(&observed, generation, home.clone(), late).unwrap();
+        assert!(crate::usage::cached(&home).is_none());
+        assert!(f.0.load().unwrap().accounts[0].exhausted_until.is_none());
+        assert!(has_auth(&home));
     }
 
     #[test]
@@ -1263,10 +1413,10 @@ pub(crate) mod tests {
     async fn refresh_official_usage_live() {
         assert!(std::env::var("HARNESS_CONFIG_DIR").is_ok(), "请显式指定已安装应用的数据目录");
         let store = AccountStore::current();
-        assert!(store.configure(None).unwrap().iter().any(|a| a.logged_in), "需要已登录账号，不能以空列表视为成功");
+        assert!(store.configure(None).unwrap().iter().any(|a| a.account.enabled && a.logged_in), "需要已启用且已登录的账号");
         store.refresh_usage(true).await.unwrap();
         for account in store.configure(None).unwrap() {
-            if !account.logged_in { continue; }
+            if !account.account.enabled || !account.logged_in { continue; }
             let u = account.official_usage.as_ref().unwrap();
             println!("{}: status={}, usage={}", account.account.name, account.status, serde_json::to_string(u).unwrap());
             assert!(u.error.is_none(), "{} 官方用量查询失败", account.account.name);
@@ -1597,7 +1747,7 @@ pub(crate) mod tests {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         assert!(
-            run_probe(command, std::time::Duration::from_secs(10))
+            wait_for_probe(command.kill_on_drop(true).spawn().unwrap(), std::time::Duration::from_secs(10))
                 .await
                 .unwrap()
                 .success
@@ -1614,7 +1764,7 @@ pub(crate) mod tests {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let start = std::time::Instant::now();
-        assert!(run_probe(sleeping, std::time::Duration::from_millis(200))
+        assert!(wait_for_probe(sleeping.kill_on_drop(true).spawn().unwrap(), std::time::Duration::from_millis(200))
             .await
             .err()
             .unwrap()

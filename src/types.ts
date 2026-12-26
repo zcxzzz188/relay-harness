@@ -167,6 +167,7 @@ export interface Session {
 
 export interface AppConfig {
   gmail_account: string;
+  done_recipients?: string[] | null;
   gmail_app_password: string;
   deepseek_api_key: string;
   poll_interval_secs: number;
@@ -220,6 +221,7 @@ export interface SendMessageResult {
 }
 
 export interface AppSnapshot {
+  chat_options?: boolean;
   tasks: TaskRecord[];
   sessions: Session[];
   projects: Project[];

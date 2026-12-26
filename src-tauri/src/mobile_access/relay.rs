@@ -1,6 +1,6 @@
 //! Shared outbound WSS transport. The probe never receives application frames.
 #![allow(dead_code)]
-use super::{now, random_hex};
+use super::random_hex;
 use crate::mobile_protocol::transport::{Kind, Outer, MAX_BUFFER, OUTER_HEADER};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
@@ -33,6 +33,9 @@ pub(super) type Socket = WebSocketStream<TlsStream<TcpStream>>;
 const PATH: &str = "/relay/v2";
 const DEADLINE: Duration = Duration::from_secs(8);
 const PING: Duration = Duration::from_secs(25);
+// The relay rejects future iat and caps remaining lifetime on every snapshot.
+// Move both ends back together so neither the signed TTL nor expiry grows.
+pub(super) const CLOCK_MARGIN: i64 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Failure {
@@ -107,21 +110,21 @@ impl Signer {
         B64.encode(self.0.public_key().as_ref())
     }
 
-    // The caller owns the monotone desktop counter and device expiry. This
-    // probe module never opens a persistent identity store.
-    pub(super) fn issue(
+    pub(super) fn issue_at(
         &self,
         host: &str,
         room: &str,
         role: Role,
         generation: u64,
-        expires: i64,
+        desktop_now: i64,
     ) -> Result<Ticket> {
-        let iat = now();
+        let iat = desktop_now
+            .checked_sub(CLOCK_MARGIN)
+            .ok_or(Failure::Config)?;
         let limit = match role {
             Role::Desktop => 60,
-            Role::Candidate => 120,
-            Role::Device => 90 * 86400,
+            Role::Candidate => super::PAIR_SECONDS as i64,
+            Role::Device => super::DEVICE_SECONDS,
         };
         if room.len() != 32
             || !room
@@ -129,8 +132,7 @@ impl Signer {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
             || (role == Role::Desktop) != (generation > 0)
             || generation > (1 << 53) - 1
-            || expires <= iat
-            || expires > iat + limit
+            || iat <= 0
         {
             return Err(Failure::Config);
         }
@@ -141,7 +143,7 @@ impl Signer {
             role,
             jti: random_hex::<16>().map_err(|_| Failure::Signing)?,
             iat,
-            exp: expires,
+            exp: iat.checked_add(limit).ok_or(Failure::Config)?,
             generation,
         })
     }
@@ -543,7 +545,7 @@ impl ProbeDesktop {
         if ticket.role != Role::Desktop {
             return Err(failed(Failure::Config));
         }
-        let socket = timeout(DEADLINE, endpoint.upgrade(&ticket.token))
+        let socket = timeout(Duration::from_secs(16), endpoint.upgrade(&ticket.token))
             .await
             .unwrap_or(Err(Failure::Timeout))
             .map_err(failed)?;
@@ -639,4 +641,4 @@ impl ProbeDesktop {
 
 #[cfg(test)]
 #[path = "relay_tests.rs"]
-mod tests;
+pub(super) mod tests;

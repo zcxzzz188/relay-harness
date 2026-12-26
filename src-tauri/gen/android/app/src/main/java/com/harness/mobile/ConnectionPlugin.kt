@@ -4,11 +4,15 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.speech.RecognizerIntent
 import android.view.WindowManager
+import androidx.activity.result.ActivityResult
 import androidx.annotation.Keep
 import androidx.appcompat.app.AppCompatActivity
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.Permission
 import app.tauri.annotation.PermissionCallback
@@ -29,9 +33,133 @@ private const val LOCAL = "android.permission.ACCESS_LOCAL_NETWORK"
 @Keep
 @TauriPlugin(permissions = [
     Permission(strings = [Manifest.permission.CAMERA], alias = "camera"),
+    Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "alerts"),
     Permission(strings = [LOCAL], alias = "local")
 ])
 class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
+    private val alerts = TaskAlerts(screen)
+    private var recognizing = false
+
+    @Command
+    fun voiceInput(invoke: Invoke) {
+        screen.runOnUiThread {
+            if (recognizing || !foreground) {
+                invoke.reject("语音输入暂不可用，请使用键盘输入")
+                return@runOnUiThread
+            }
+            // The system speech activity owns the microphone and returns only the transcript.
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                .putExtra(RecognizerIntent.EXTRA_PROMPT, "请说出要输入的内容")
+            recognizing = true
+            try {
+                startActivityForResult(invoke, intent, "voiceResult")
+            } catch (_: Exception) {
+                recognizing = false
+                invoke.reject("系统语音输入不可用，请使用键盘输入")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun voiceResult(invoke: Invoke, result: ActivityResult) {
+        recognizing = false
+        val text = when (result.resultCode) {
+            Activity.RESULT_CANCELED -> ""
+            Activity.RESULT_OK -> runCatching {
+                result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                    ?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+            else -> null
+        }
+        if (text == null) invoke.reject("未识别到文字，请重试或使用键盘输入")
+        else invoke.resolve(JSObject().apply { put("text", text) })
+    }
+
+    @Command
+    fun openReturnFile(invoke: Invoke) {
+        val args = invoke.getArgs()
+        worker.execute {
+            try {
+                val key = args.getString("key")
+                require(key.matches(Regex("[0-9a-f]{64}")))
+                val dir = java.io.File(screen.cacheDir, "returns/$key").apply { mkdirs() }
+                val name = args.getString("name").replace(Regex("[^一-龥a-zA-Z0-9._ -]"), "_").takeLast(76)
+                val file = java.io.File(dir, "Harness-$name")
+                val offset = args.getLong("offset")
+                val total = args.getLong("total")
+                val bytes = android.util.Base64.decode(args.getString("chunk"), android.util.Base64.NO_WRAP)
+                require(offset >= 0 && offset <= total - bytes.size && (offset == 0L || file.length() == offset))
+                java.io.FileOutputStream(file, offset != 0L).use { it.write(bytes) }
+                if (file.length() < total) {
+                    invoke.resolve(JSObject())
+                    return@execute
+                }
+                val uri = androidx.core.content.FileProvider.getUriForFile(screen, screen.packageName + ".updates", file)
+                val mime = when (val ext = file.extension.lowercase()) {
+                    "md", "log", "json", "csv", "txt" -> "text/plain"
+                    else -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+                }
+                screen.runOnUiThread {
+                    try {
+                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW)
+                            .setDataAndType(uri, mime).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        screen.startActivity(intent)
+                        invoke.resolve(JSObject())
+                    } catch (_: Exception) { invoke.reject("没有可用的阅读应用") }
+                }
+            } catch (_: Exception) { invoke.reject("文件写入失败") }
+        }
+    }
+
+    @Command
+    fun openDeviceLogin(invoke: Invoke) {
+        screen.runOnUiThread {
+            try {
+                screen.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+                    android.net.Uri.parse("https://auth.openai.com/codex/device")))
+                invoke.resolve(JSObject())
+            } catch (_: Exception) { invoke.reject("无法打开系统浏览器") }
+        }
+    }
+
+    @Command
+    fun checkUpdate(invoke: Invoke) {
+        screen.runOnUiThread {
+            (screen as MainActivity).updates.checkForUpdate(manual = true) { status ->
+                invoke.resolve(JSObject().apply { put("message", status) })
+            }
+        }
+    }
+
+    @Command
+    fun notifications(invoke: Invoke) {
+        screen.runOnUiThread {
+            val args = invoke.getArgs()
+            when (args.getString("action")) {
+                "enable" -> {
+                    alerts.channel()
+                    if (Build.VERSION.SDK_INT >= 33 && !alerts.granted()) {
+                        requestPermissionForAlias("alerts", invoke, "alertsReady")
+                        return@runOnUiThread
+                    }
+                    alerts.enable(alerts.allowed())
+                }
+                "disable" -> alerts.enable(false)
+                "read" -> alerts.read(args.optString("scope"), args.optString("id"))
+            }
+            invoke.resolve(alerts.status(if (args.getString("action") == "status") screen.intent else null))
+        }
+    }
+
+    @PermissionCallback
+    fun alertsReady(invoke: Invoke) {
+        alerts.enable(alerts.allowed())
+        invoke.resolve(alerts.status(null))
+    }
+
+    private val connectionPrefs = screen.getSharedPreferences("connection", 0)
     private val vault = Vault(screen)
     private val candidate = Vault(screen, candidate = true)
     @Volatile private var remote: RemotePair? = null
@@ -54,6 +182,11 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
 
     private fun finish(invoke: Invoke, response: JSObject) {
         screen.runOnUiThread {
+            runCatching {
+                if (response.optString("state") in listOf("unpaired", "revoked", "forbidden", "paired"))
+                    alerts.reset()
+                if (foreground) response.optJSONObject("meta")?.let { alerts.sync(it) }
+            }
             busy = false
             code = null
             progress = "pending"
@@ -71,6 +204,25 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
                 invoke.resolve(result("busy"))
             } else {
                 busy = true
+                if (action == "disconnect") {
+                    connectionPrefs.edit().putBoolean("disconnected", true).apply()
+                    alerts.cancelJob()
+                    access = null
+                    current?.cancel()
+                    remote?.cancel()
+                    worker.execute {
+                        remote?.close()
+                        remote = null
+                        finish(invoke, result("disconnected"))
+                    }
+                    return@runOnUiThread
+                }
+                if (action == "retry" || action == "scan") {
+                    connectionPrefs.edit().remove("disconnected").apply()
+                } else if (connectionPrefs.getBoolean("disconnected", false)) {
+                    finish(invoke, result("disconnected"))
+                    return@runOnUiThread
+                }
                 if (candidate.exists() && action == "scan") {
                     val confirm = AlertDialog.Builder(screen).setTitle("还有待核实的授权")
                         .setMessage("请先在桌面核实。放弃后将删除待核实的候选记录，保留原手机记录。")
@@ -297,6 +449,7 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
 
     override fun onStop(activity: AppCompatActivity) {
         foreground = false
+        if (!connectionPrefs.getBoolean("disconnected", false) && vault.exists() && !candidate.exists()) alerts.schedule()
         generation++
         access = null
         code = null
@@ -314,7 +467,10 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
         current?.cancel()
     }
 
-    override fun onResume(activity: AppCompatActivity) { foreground = true }
+    override fun onResume(activity: AppCompatActivity) {
+        foreground = true
+        alerts.cancelJob()
+    }
 
     override fun onDestroy(activity: AppCompatActivity) {
         remote?.cancel()

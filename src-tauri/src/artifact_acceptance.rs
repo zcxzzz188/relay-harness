@@ -215,6 +215,38 @@ pub fn report_paths_for_step(task: &DispatchTask, step: &TaskStep) -> Vec<String
         .collect()
 }
 
+fn reply_item_count(reply: &str, path: &Path, bytes: usize) -> usize {
+    if reply.is_empty() {
+        return 0;
+    }
+    let numbered =
+        Regex::new(r"(?m)^[ \t]*(?:\*\*)?[(（]?(\d+)(?:[、)）][ \t]*\S|[.．](?:[ \t]+\S|[^\s\d]))")
+            .unwrap();
+    let count = numbered
+        .captures_iter(reply)
+        .map(|item| item.get(1).unwrap().as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    if count > 0 {
+        return count;
+    }
+    // A short receipt for this report represents one item.
+    let receipt = reply.replace('\\', "/").to_ascii_lowercase();
+    let path = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let bytes = bytes.to_string();
+    usize::from(
+        receipt.contains(&path)
+            && receipt
+                .replace(',', "")
+                .split(|c: char| !c.is_ascii_digit())
+                .any(|n| n == bytes)
+            && Regex::new(r"\b[0-9a-f]{64}\b").unwrap().is_match(&receipt),
+    )
+}
+
 impl ReportAcceptance {
     pub fn capture(
         task: &DispatchTask,
@@ -265,6 +297,10 @@ impl ReportAcceptance {
     }
 
     pub fn verify(&self, recovery: bool) -> Result<String, String> {
+        self.verify_with_reply(recovery, "")
+    }
+
+    pub(crate) fn verify_with_reply(&self, recovery: bool, reply: &str) -> Result<String, String> {
         if recovery && (self.sections.is_empty() || (self.require_sha && self.inputs.is_empty())) {
             return Err("缺少可核验的报告结构或输入 SHA 合同，不能以文件存在覆盖异常终态".into());
         }
@@ -326,6 +362,8 @@ impl ReportAcceptance {
                 let counted_sections =
                     Regex::new(r"(?m)^(#{2,6})\s+[^\n]*?(\d+)\s*(?:个|条|处)[^\n]*$").unwrap();
                 let indexed_rows = Regex::new(r"(?m)^\|\s*([A-Z]\d{2,})\s*\|").unwrap();
+                let reply_count =
+                    std::cell::LazyCell::new(|| reply_item_count(reply, path, report.len()));
                 for section in counted_sections.captures_iter(&report) {
                     let expected: usize = section[2].parse().map_err(|_| "报告逐条数量无效")?;
                     let tail = &report[section.get(0).unwrap().end()..];
@@ -335,15 +373,17 @@ impl ReportAcceptance {
                         .find(tail)
                         .map(|m| m.start())
                         .unwrap_or(tail.len())];
-                    let actual: std::collections::HashSet<_> = indexed_rows
+                    let rows: std::collections::HashSet<_> = indexed_rows
                         .captures_iter(body)
                         .map(|row| row[1].to_string())
                         .collect();
-                    if actual.len() < expected {
-                        return Err(format!(
-                            "报告逐条数量不足：要求 {expected}，实际 {}",
-                            actual.len()
-                        ));
+                    let actual = if rows.is_empty() {
+                        *reply_count
+                    } else {
+                        rows.len()
+                    };
+                    if actual < expected {
+                        return Err(format!("报告逐条数量不足：要求 {expected}，实际 {actual}"));
                     }
                 }
                 let ranges = Regex::new(r"\b([A-Z])(\d{2,})[—–-](?:[A-Z])?(\d{2,})\b").unwrap();

@@ -55,7 +55,7 @@ impl Context {
                 .is_some_and(|a| a.connection == self.connection)
     }
 
-    fn authorize<'a>(&self, hub: &'a Hub, headers: &HeaderMap, scope: &str) -> Api<&'a Device> {
+    fn authorize<'a>(&'a self, hub: &'a Hub, headers: &HeaderMap, scope: &str) -> Api<&'a Device> {
         let Some(session) = &self.remote else {
             return hub.authorize(headers, scope);
         };
@@ -251,6 +251,7 @@ async fn meta(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Jso
     let hub = ctx.lock()?;
     let device = hub.authorize(&headers, "view")?;
     Ok(Json(DesktopMeta {
+        alerts: tasks::phone_alerts(&hub.task_source),
         desktop_version: env!("CARGO_PKG_VERSION").into(),
         protocol_major: PROTOCOL_MAJOR,
         instance_id: hub.id.as_ref().unwrap().id.clone(),
@@ -266,20 +267,19 @@ async fn task_read(
     uri: axum::http::Uri,
     axum::extract::Query(filter): axum::extract::Query<tasks::Filter>,
 ) -> Api<Response> {
-    let source = {
+    let (source,control) = {
         let hub = ctx.lock()?;
-        ctx.authorize(&hub, &headers, "view")?;
-        hub.task_source
-            .upgrade()
-            .ok_or(Status::SERVICE_UNAVAILABLE)?
+        let device = ctx.authorize(&hub, &headers, "view")?;
+        let control = device.permissions.iter().any(|p|p=="tasks");
+        (hub.task_source.upgrade().ok_or(Status::SERVICE_UNAVAILABLE)?,control)
     };
     let value = tokio::task::spawn_blocking(move || {
         let mut path = uri.path().split('/').skip(4);
         let id = path.next();
         let results = path.next() == Some("results");
         let state = source.lock().map_err(|_| Status::SERVICE_UNAVAILABLE)?;
-        tasks::read(
-            &state.persisted,
+        let mut page=tasks::read(
+            &state.notice_view(),
             &state.mobile_queue,
             &state.live_runs,
             &state.config,
@@ -287,13 +287,17 @@ async fn task_read(
             results,
             &filter,
         )
-        .ok_or(Status::NOT_FOUND)
+        .ok_or(Status::NOT_FOUND)?;
+        if let Some(id)=id.filter(|_|!results && control) {
+            crate::runner::mobile::show_approvals(&state,id,&mut page);
+        }
+        Ok::<_,Status>(page)
     })
     .await
     .map_err(|_| Status::SERVICE_UNAVAILABLE)??;
     let bytes = serde_json::to_vec(&value).map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
     let etag = format!("\"{}\"", digest(&bytes));
-    ctx.authorize(&*ctx.lock()?, &headers, "view")?;
+    ctx.authorize(&*ctx.lock()?, &headers, if control {"tasks"} else {"view"})?;
     let response = if headers
         .get(header::IF_NONE_MATCH)
         .is_some_and(|h| h == etag.as_str())
@@ -319,6 +323,32 @@ impl MobileAccess {
         f(authorized)
     }
 }
+
+async fn return_file(
+    Extension(ctx): Extension<Context>,
+    headers: HeaderMap,
+    axum::extract::Path((id, key)): axum::extract::Path<(String, String)>,
+    axum::extract::Query(q): axum::extract::Query<FileOffset>,
+) -> Api<Json<Value>> {
+    let source = {
+        let hub = ctx.lock()?;
+        ctx.authorize(&hub, &headers, "view")?;
+        hub.task_source.upgrade().ok_or(Status::SERVICE_UNAVAILABLE)?
+    };
+    let page = tokio::task::spawn_blocking(move || {
+        let file = {
+            let state = source.lock().map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+            tasks::return_file(&state.persisted, &id, &key).ok_or(Status::NOT_FOUND)?
+        };
+        file.read(&key, q.cursor).ok_or(Status::NOT_FOUND)
+    }).await.map_err(|_| Status::SERVICE_UNAVAILABLE)??;
+    ctx.authorize(&*ctx.lock()?, &headers, "view")?;
+    Ok(Json(page))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileOffset { cursor: u64 }
 
 async fn control_read(
     Extension(ctx): Extension<Context>,
@@ -415,6 +445,10 @@ async fn control_write(
         drop(g);
         storage::audit(
             match verb {
+                "message" => "message",
+                "correct" => "correct",
+                "interrupt" => "interrupt",
+                "approval" => "approval",
                 "pause" => "pause",
                 "resume" => "resume",
                 "takeover" => "takeover",
@@ -435,6 +469,75 @@ async fn control_write(
     .map_err(|_| Status::SERVICE_UNAVAILABLE)?
 }
 
+// Viewers share the provider caches with the desktop. A cold cache must
+// populate even if the user has never opened the desktop settings panel.
+#[cfg(not(test))]
+fn sync_overview(store:crate::codex_accounts::AccountStore) {
+    use std::sync::atomic::{AtomicBool,Ordering};
+    static RUNNING:AtomicBool=AtomicBool::new(false);
+    if RUNNING.swap(true,Ordering::AcqRel){return}
+    tokio::spawn(async move {
+        struct Reset;
+        impl Drop for Reset {fn drop(&mut self){RUNNING.store(false,Ordering::Release)}}
+        let _reset=Reset;
+        let _=tokio::join!(store.refresh_usage(false),crate::usage::refresh_gemini(false));
+    });
+}
+
+async fn workspace_call(
+    Extension(ctx): Extension<Context>, headers: HeaderMap, body: Bytes,
+) -> Api<Json<Value>> {
+    let key=headers.get("idempotency-key").and_then(|h|h.to_str().ok())
+        .filter(|s|hex(s,32)).ok_or(Status::BAD_REQUEST)?.to_owned();
+    let part=serde_json::from_slice(&body).map_err(|_|Status::BAD_REQUEST)?;
+    let (cmd,result,app,source,grant)={
+        let mut hub=ctx.lock()?;
+        let device=ctx.authorize(&hub,&headers,"view")?.clone();
+        let (page,job)=hub.transfers.accept(&device.id,device.permissions.clone(),key,part)
+            .map_err(|_|Status::BAD_REQUEST)?;
+        let Some((cmd,result))=job else{return Ok(Json(page))};
+        for scope in cmd.scopes(&device.permissions) { ctx.authorize(&hub,&headers,scope)?; }
+        if let workspace::Command::Dispatch { key, payload } = cmd {
+            if !hex(&key, 32) { return Err(Status::BAD_REQUEST) }
+            let queue = hub.queue.clone().ok_or(Status::SERVICE_UNAVAILABLE)?;
+            let source = hub.task_source.upgrade().ok_or(Status::SERVICE_UNAVAILABLE)?;
+            let mut g = source.lock().map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+            let (value, job) = match crate::runner::mobile::submit(&mut g, &device.id, &key,
+                "dispatch", "", "", payload.as_bytes(), hub.save) {
+                Ok((receipt, job)) => (receipt.response(&g.config).1, job),
+                Err(reason) => (json!({"state":"rejected","reason":reason,"task":"","id":""}), None),
+            };
+            let bytes = serde_json::to_vec(&json!({"value":value})).unwrap();
+            let page = workspace::page(&bytes, false, false);
+            *result.lock().unwrap() = Some(bytes);
+            drop(g);
+            drop(hub);
+            queue(job, ctx.service.clone(), ctx.epoch, device.id);
+            return Ok(Json(page));
+        }
+        (cmd,result,hub.desktop.clone(),hub.task_source.clone(),device)
+    };
+    // Long-running model, account and login calls may outlive a relay round trip.
+    let permissions=grant.permissions.clone();
+    let mut worker=tokio::spawn(async move {
+        let value=match cmd.run(app,source,&permissions).await {
+            Ok(v)=>json!({"value":v}), Err(e)=>json!({"error":e})
+        };
+        let bytes=serde_json::to_vec(&value).unwrap();
+        let page=workspace::page(&bytes[..bytes.len().min(360000)],bytes.len()>360000,false);
+        *result.lock().unwrap()=Some(bytes);
+        page
+    });
+    let page=match timeout(Duration::from_secs(3),&mut worker).await {
+        Ok(reply)=>reply.map_err(|_|Status::SERVICE_UNAVAILABLE)?,
+        Err(_)=>workspace::page(&[],false,true),
+    };
+    let hub=ctx.lock()?;
+    let current=ctx.authorize(&hub,&headers,"view")?;
+    if current.id != grant.id || !current.retains(&grant.permissions) {return Err(Status::FORBIDDEN)}
+    Ok(Json(page))
+}
+
 async fn settings_read(
     Extension(ctx): Extension<Context>,
     headers: HeaderMap,
@@ -442,13 +545,30 @@ async fn settings_read(
 ) -> Api<Json<Value>> {
     tokio::task::spawn_blocking(move || {
         let hub = ctx.lock()?;
-        let device = ctx.authorize(&hub, &headers, "accounts")?;
-        let value = if uri.path() == "/api/v1/accounts" {
+        let overview = uri.path() == "/api/v1/overview";
+        let permission = if overview { "view" } else { "accounts" };
+        let device = ctx.authorize(&hub, &headers, permission)?;
+        let value = if overview || uri.path() == "/api/v1/accounts" {
             let rows = hub
                 .accounts
                 .configure(None)
                 .map_err(|_| Status::SERVICE_UNAVAILABLE)?;
-            settings::accounts(&rows, &device.id, crate::usage::cached_gemini().as_ref())
+            let mut data = settings::accounts(&rows, &device.id, crate::usage::cached_gemini().as_ref());
+            if overview {
+                #[cfg(not(test))]
+                sync_overview(hub.accounts.clone());
+                let source = hub.task_source.upgrade().ok_or(Status::SERVICE_UNAVAILABLE)?;
+                let g = source.lock().map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+                let cfg = &g.config;
+                data["settings"] = json!({
+                    "permission":cfg.permission_mode,"poll":cfg.poll_interval_secs,
+                    "messages":cfg.context_max_messages,"kb":cfg.context_max_kb,"percent":cfg.context_quota_percent,
+                    "projects":g.persisted.projects.len(),"sessions":g.persisted.sessions.len(),
+                    "mail":!cfg.gmail_account.is_empty() && !cfg.gmail_app_password.is_empty(),
+                    "polling":tasks::clean(cfg,&g.poller_status).chars().take(64).collect::<String>()
+                });
+            }
+            data
         } else {
             let source = hub
                 .task_source
@@ -464,7 +584,7 @@ async fn settings_read(
             let roles = crate::router::reload_roles_config();
             settings::models(&roles, &g.capabilities, &g.config)
         };
-        ctx.authorize(&hub, &headers, "accounts")?;
+        ctx.authorize(&hub, &headers, permission)?;
         Ok(Json(value))
     })
     .await
@@ -703,7 +823,9 @@ async fn unlink(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<S
     Ok(Status::NO_CONTENT)
 }
 
-type Limits = Arc<Mutex<(Instant, u32, u32)>>;
+// Bulk transfers have a separate frame budget so they do not exhaust
+// the ordinary task, authentication and pairing request window.
+type Limits = Arc<Mutex<(Instant, u32, u32, u32)>>;
 
 async fn limit(State(limits): State<Limits>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
@@ -718,13 +840,18 @@ async fn limit(State(limits): State<Limits>, req: Request, next: Next) -> Respon
             return Status::SERVICE_UNAVAILABLE.into_response();
         };
         if count.0.elapsed() >= Duration::from_secs(60) {
-            *count = (Instant::now(), 0, 0)
+            *count = (Instant::now(), 0, 0, 0)
         }
-        count.1 = count.1.saturating_add(1);
-        if path == "/api/v1/pair" {
-            count.2 = count.2.saturating_add(1);
+        if path == "/api/v1/workspace" {
+            count.3 = count.3.saturating_add(1);
+            count.3 > 600
+        } else {
+            count.1 = count.1.saturating_add(1);
+            if path == "/api/v1/pair" {
+                count.2 = count.2.saturating_add(1);
+            }
+            count.1 > 90 || (path == "/api/v1/pair" && count.2 > 6)
         }
-        count.1 > 90 || (path == "/api/v1/pair" && count.2 > 6)
     };
     if limited {
         return (Status::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response();
@@ -749,16 +876,18 @@ async fn limit(State(limits): State<Limits>, req: Request, next: Next) -> Respon
 }
 
 pub(super) fn routes() -> Router {
-    let limits: Limits = Arc::new(Mutex::new((Instant::now(), 0, 0)));
+    let limits: Limits = Arc::new(Mutex::new((Instant::now(), 0, 0, 0)));
     Router::new()
         .route("/api/v1/pair", post(pair))
         .route("/api/v1/sessions/token", post(token))
         .route("/api/v1/meta", get(meta))
+        .route("/api/v1/overview", get(settings_read))
         .route("/api/v1/accounts", get(settings_read))
         .route("/api/v1/models", get(settings_read))
         .route("/api/v1/accounts/codex/{id}", patch(settings_write))
         .route("/api/v1/models/{agent}", patch(settings_write))
         .route("/api/v1/accounts/usage-refresh", post(settings_write))
+        .route("/api/v1/workspace", post(workspace_call).layer(DefaultBodyLimit::max(393216)))
         .route("/api/v1/catalog", get(control_read))
         .route("/api/v1/operations/{key}", get(control_read))
         .route(
@@ -767,6 +896,11 @@ pub(super) fn routes() -> Router {
                 .post(control_write)
                 .layer(DefaultBodyLimit::max(65536)),
         )
+        .route("/api/v1/tasks/{id}/files/{key}", get(return_file))
+        .route("/api/v1/tasks/{id}/interrupt", post(control_write))
+        .route("/api/v1/tasks/{id}/approval", post(control_write))
+        .route("/api/v1/tasks/{id}/message", post(control_write).layer(DefaultBodyLimit::max(16384)))
+        .route("/api/v1/tasks/{id}/correct", post(control_write).layer(DefaultBodyLimit::max(16384)))
         .route("/api/v1/tasks/{id}/pause", post(control_write))
         .route("/api/v1/tasks/{id}/resume", post(control_write))
         .route(
@@ -832,7 +966,7 @@ impl Reply<'_> {
                 .and_then(|i| i.device.as_ref())
                 .filter(|d| d.id == *id && d.expires > now())
                 .ok_or(Status::UNAUTHORIZED)?;
-            if device.permissions != *permissions {
+            if !device.retains(permissions) {
                 return Err(Status::FORBIDDEN);
             }
         }
@@ -847,10 +981,13 @@ pub(super) fn request_for(req: &wire::Request, body: &[u8]) -> Api<Request> {
     let task_read = matches!(req.op, Tasks | Detail | Results);
     let needs_id = matches!(
         req.op,
-        Detail | Results | Pause | Resume | Takeover | AccountChange
+        Detail | Results | File | Pause | Resume | Takeover | Interrupt | Approval | Message | Correct | AccountChange
     );
     let valid_id = if needs_id { hex(id, 64) } else { id.is_empty() };
-    let valid_key = if req.op == Receipt {
+    let valid_key = if req.op == File {
+        hex(&p.key, 64) && p.cursor.parse::<u64>().is_ok()
+            && p.status.is_empty() && p.project.is_empty() && p.task.is_empty()
+    } else if req.op == Receipt {
         hex(&p.key, 32)
     } else {
         p.key.is_empty()
@@ -873,6 +1010,13 @@ pub(super) fn request_for(req: &wire::Request, body: &[u8]) -> Api<Request> {
         Detail => (Method::GET, format!("tasks/{id}")),
         Results => (Method::GET, format!("tasks/{id}/results")),
         Catalog => (Method::GET, "catalog".into()),
+        Overview => (Method::GET, "overview".into()),
+        File => (Method::GET, format!("tasks/{id}/files/{}", p.key)),
+        Message => (Method::POST, format!("tasks/{id}/message")),
+        Correct => (Method::POST, format!("tasks/{id}/correct")),
+        Interrupt => (Method::POST, format!("tasks/{id}/interrupt")),
+        Approval => (Method::POST, format!("tasks/{id}/approval")),
+        Workspace => (Method::POST, "workspace".into()),
         Dispatch => (Method::POST, "tasks".into()),
         Pause => (Method::POST, format!("tasks/{id}/pause")),
         Resume => (Method::POST, format!("tasks/{id}/resume")),
@@ -900,7 +1044,7 @@ pub(super) fn request_for(req: &wire::Request, body: &[u8]) -> Api<Request> {
         ("task", &p.task),
     ];
     if query.iter().any(|(_, v)| !v.is_empty()) {
-        if !task_read
+        if (!task_read && req.op != File)
             || p.status.chars().count() > 24
             || p.project.chars().count() > 96
             || p.task.chars().count() > 96
@@ -923,7 +1067,7 @@ pub(super) fn request_for(req: &wire::Request, body: &[u8]) -> Api<Request> {
         || (!h.if_match.is_empty()
             && !matches!(
                 req.op,
-                Pause | Resume | Takeover | AccountChange | ModelChange
+                Pause | Resume | Takeover | Interrupt | Approval | Message | Correct | AccountChange | ModelChange
             ))
         || (!h.key.is_empty() && (!write || req.op == Unlink))
         || (!h.authorization.is_empty() && req.op == Token)

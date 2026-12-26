@@ -37,6 +37,11 @@ function Assert-Directory([string]$path) {
 Assert-Directory $releasesDir
 Assert-Directory $bundleDir
 Assert-Directory $currentDir
+$apkName = "Harness_${version}_android.apk"
+$apkPath = Join-Path $currentDir $apkName
+if (!(Test-Path -LiteralPath $apkPath -PathType Leaf) -or (Get-Item -LiteralPath $apkPath).Length -eq 0) {
+    throw "缺少 Android 安装包 $apkPath，请先归档 APK 再生成双端清单"
+}
 $plan = @()
 foreach ($dir in @($repoRoot, $bundleDir)) {
     foreach ($file in Get-ChildItem -LiteralPath $dir -File) {
@@ -95,7 +100,13 @@ $manifest = [ordered]@{
         url = "https://github.com/zcxzzz188/relay-harness/releases/download/v$version/$updater"
         signature = $sig
     } }
-} | ConvertTo-Json -Depth 5
+}
+$manifest.android = [ordered]@{
+    url = "https://github.com/zcxzzz188/relay-harness/releases/download/v$version/$apkName"
+    size = (Get-Item -LiteralPath $apkPath).Length
+    digest = "sha256:" + (Get-FileHash -LiteralPath $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+$manifest = $manifest | ConvertTo-Json -Depth 5
 [IO.File]::WriteAllText((Join-Path $currentDir 'latest.json'), $manifest + "`n", [Text.UTF8Encoding]::new($false))
 foreach ($name in @($installer, $updater, $signature, 'latest.json')) {
     $file = Get-Item -LiteralPath (Join-Path $currentDir $name)

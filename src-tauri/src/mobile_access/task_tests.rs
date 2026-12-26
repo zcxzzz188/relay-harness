@@ -548,6 +548,76 @@ fn queue_binds_once_without_inventing_a_wait_from_pending() {
 }
 
 #[test]
+fn notification_targets_stay_in_their_batch_even_without_a_reply() {
+    let mut state = SharedInner::default();
+    state.persisted = fixture();
+    let session = &mut state.persisted.sessions[0];
+    session.messages[1].id = "start".into();
+    let mut next = session.messages[0].clone();
+    next.id = "new".into();
+    session.messages.push(next);
+    let task = dispatch("second");
+    let rec = &mut state.persisted.tasks[0];
+    rec.batches.push(Batch::new("s", "next", "second", &task.steps, false));
+    Batch::index(rec, &task, "s", &task.steps[0], "new", None);
+    Batch::finish(rec, "completed");
+    for (kind, reply, expected) in [
+        ("delivery", Some("m"), "m"),
+        ("failed", Some("m"), "m"),
+        ("failed", None, "start"),
+        ("interrupted", None, "start"),
+    ] {
+        let old = &mut state.persisted.tasks[0].batches[0];
+        old.outcome = Some(if kind == "delivery" { "completed" } else { kind }.into());
+        old.delivery = (kind == "delivery").then(|| "failed".into());
+        old.steps[0].reply = reply.map(String::from);
+        let alerts = task_alerts(&state, 2);
+        let old = alerts.iter().find(|a| a.id == key("s", "start")).unwrap();
+        assert_eq!(old.kind, kind);
+        assert_eq!(old.message.as_deref(), Some(expected));
+        assert_eq!(alerts[0].message.as_deref(), Some("new"));
+    }
+    state.persisted.sessions[0].messages.remove(1);
+    assert!(task_alerts(&state, 2)[1].message.is_none());
+}
+
+#[test]
+fn notification_outcomes_follow_detail_and_hide_private_fields() {
+    let mut state = SharedInner::default();
+    state.persisted = fixture();
+    for outcome in ["completed","partial","failed","rejected","interrupted"] {
+        Batch::finish(&mut state.persisted.tasks[0], outcome);
+        let alert = task_alerts(&state, 1).pop().unwrap();
+        assert_eq!(alert.kind, outcome);
+        assert_eq!(alert.id, key("s", "start"));
+        assert_eq!(alert.message.as_deref(), Some("m"));
+    }
+    state.persisted.tasks[0].batches[0].outcome = None;
+    state.persisted.tasks[0].status = TaskStatus::Paused;
+    assert_eq!(task_alerts(&state, 1)[0].kind, "takeover");
+    state.persisted.tasks[0].status = TaskStatus::Running;
+    assert!(task_alerts(&state, 1).is_empty());
+    state.live_runs.push(serde_json::from_value(json!({"run_id":"live","session_id":"s","task_id":"T103","step_index":1,"agent":"Gpt","label":"DO_NOT_SEND","elapsed_secs":37,
+        "pending_approval":{"request_id":"request","session_id":"s","run_id":"live","agent":"Gpt","tool_name":"DO_NOT_SEND","summary":"DO_NOT_SEND"}})).unwrap());
+    let mut running = state.live_runs[0].clone();
+    running.run_id = "other".into();
+    running.pending_approval = None;
+    state.live_runs.push(running);
+    assert_eq!(task_alerts(&state, 1)[0].request.as_deref(), Some("request"));
+    let source = std::sync::Arc::new(Mutex::new(state));
+    let weak = std::sync::Arc::downgrade(&source);
+    let alerts = phone_alerts(&weak).unwrap();
+    assert_eq!(alerts[0].1, "approval");
+    let wire = serde_json::to_string(&alerts).unwrap();
+    assert!(!wire.contains("DO_NOT_SEND") && !wire.contains("request") && !wire.contains("T103"));
+    let mut guard = source.lock().unwrap();
+    assert!(phone_alerts(&weak).is_none());
+    guard.live_runs[0].pending_approval = None;
+    drop(guard);
+    assert!(phone_alerts(&weak).unwrap().is_empty());
+}
+
+#[test]
 fn live_paused_and_quota_hide_internal_context() {
     let mut db = fixture();
     db.tasks[0].batches[0].outcome = None;
@@ -713,4 +783,32 @@ fn redact_before_unicode_paging_and_remove_paths() {
         assert!(!joined.contains(secret))
     }
     assert_eq!(page("2")["files"][0]["name"], "文件.md");
+}
+
+#[test]
+fn mail_notice_precedes_record_filter_and_phone_only_sends_v1_tuple() {
+    let mut state=SharedInner::default();
+    let n=MailNotice{id:digest("test"),chain_key:"<mail>".into(),session_id:"s".into(),message_id:"m".into(),
+        task_label:"代号".into(),kind:MailNoticeKind::Clarify,summary:"只在详情提供完整说明".into(),token:"f1234567".into(),updated_at_ms:1234};
+    state.ephemeral_mail_notices.push(n.clone());
+    for saved in [false,true] {
+        if saved {
+            state.persisted=serde_json::from_value(json!(&*state.notice_view())).unwrap();
+            state.ephemeral_mail_notices.clear();
+        }
+        let alerts=task_alerts(&state,1);
+        assert_eq!(alerts.len(),1);
+        let alert=&alerts[0];
+        assert_eq!(alert.session,"s");
+        assert_eq!(alert.message.as_deref(),Some("m"));
+        let view=state.notice_view();
+        assert!(view.tasks.is_empty());
+        let detail=read(&view,&[],&[],&state.config,Some(&n.id),false,&Filter::default()).unwrap();
+        assert_eq!(detail["note"],n.summary);
+        assert_eq!(detail["status"],"rejected");
+        drop(view);
+        let source=std::sync::Arc::new(Mutex::new(state));
+        assert_eq!(phone_alerts(&std::sync::Arc::downgrade(&source)).unwrap(),[(n.id.clone(),"rejected".into(),n.token.clone())]);
+        state=std::sync::Arc::into_inner(source).unwrap().into_inner().unwrap();
+    }
 }

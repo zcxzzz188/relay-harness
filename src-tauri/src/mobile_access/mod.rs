@@ -1,6 +1,9 @@
 mod relay;
 mod remote;
+#[cfg(all(test, windows))]
+pub(crate) use remote::tests::business::workspace_desktop_roundtrip;
 mod server;
+mod workspace;
 mod settings;
 mod storage;
 pub(crate) mod tasks;
@@ -86,6 +89,27 @@ struct Device {
     permissions: Vec<String>,
 }
 
+impl Device {
+    fn grant_tasks(&mut self, expected_id: &str) -> Result<(), String> {
+        if self.id != expected_id
+            || self.expires <= now()
+            || !self.permissions.iter().any(|p| p == "view")
+        {
+            return Err("手机授权已失效或设备已更换，请刷新".into());
+        }
+        if !self.permissions.iter().any(|p| p == "tasks") {
+            self.permissions.push("tasks".into());
+        }
+        Ok(())
+    }
+
+    // An in-flight read can complete after adding task control. Never release
+    // a reply after any permission held at request time has been removed.
+    fn retains(&self, permissions: &[String]) -> bool {
+        permissions.iter().all(|p| self.permissions.contains(p))
+    }
+}
+
 struct Ticket {
     hash: String,
     deadline: Instant,
@@ -116,6 +140,8 @@ type QueueCommand = Arc<
     dyn Fn(Option<crate::runner::mobile::Job>, MobileAccess, ServiceEpoch, String) + Send + Sync,
 >;
 struct Hub {
+    desktop: Option<tauri::AppHandle>,
+    transfers: workspace::Transfers,
     #[cfg(test)]
     model_path: Option<std::path::PathBuf>,
     #[cfg(test)]
@@ -146,6 +172,7 @@ impl MobileAccess {
                 .require_task_writer()
                 .and_then(|_| storage::Store::open()),
         );
+        hub.desktop = Some(controller.app_handle.clone());
         let desktop = controller.clone();
         hub.queue = Some(Arc::new(move |job, service, epoch, device| {
             if let Some(job) = job {
@@ -190,6 +217,8 @@ impl Hub {
             Ok(store)
         });
         Self {
+            desktop: None,
+            transfers: Default::default(),
             #[cfg(test)]
             model_path: None,
             #[cfg(test)]
@@ -375,6 +404,33 @@ impl Hub {
             .map_err(|_| "手机已断开，请重新扫码".to_string())
     }
 
+    fn grant_tasks(&mut self, device_id: &str, remote: bool) -> Result<(), String> {
+        if remote {
+            let store = self.storage.as_ref().map_err(Clone::clone)?;
+            return self
+                .remote
+                .as_mut()
+                .ok_or("未开启远程访问")?
+                .grant_tasks(store, device_id);
+        }
+        let mut id = self
+            .id
+            .clone()
+            .filter(|id| self.active.is_some() && id.enabled && id.cert_expires > now())
+            .ok_or("请先开启局域网访问")?;
+        id.device
+            .as_mut()
+            .ok_or("没有已配对设备")?
+            .grant_tasks(device_id)?;
+        self.store(id)?;
+        storage::audit(
+            "grant_tasks",
+            self.id.as_ref().and_then(|i| i.device.as_ref()),
+            200,
+        );
+        Ok(())
+    }
+
     fn change(&mut self, device_id: &str, scope: Option<&str>) -> Result<(), String> {
         let mut id = self.id.clone().ok_or("没有已配对设备")?;
         let device = id
@@ -472,6 +528,27 @@ pub(crate) enum Manage {
         device: String,
         scope: String,
     },
+}
+
+// Keep this operation out of Manage, which is also exposed to paired phones.
+#[tauri::command]
+pub(crate) async fn grant_mobile_tasks(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, MobileAccess>,
+    device: String,
+    remote: bool,
+) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err("仅限桌面主窗口".into());
+    }
+    let service = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let mut hub = service.0.lock().map_err(|_| "手机访问不可用")?;
+        hub.grant_tasks(&device, remote)?;
+        Ok(hub.view())
+    })
+    .await
+    .map_err(|_| "手机授权失败".to_string())?
 }
 
 #[tauri::command]

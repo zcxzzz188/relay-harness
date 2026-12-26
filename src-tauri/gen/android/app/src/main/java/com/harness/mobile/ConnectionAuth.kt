@@ -90,8 +90,9 @@ internal class RemoteLimit {
 
 internal fun checkRemoteBody(operation: String, payload: String) {
     val maxBytes = when (operation) {
+        "workspace" -> 393216
         "dispatch" -> 65536
-        "takeover" -> 16384
+        "takeover", "message", "correct" -> 16384
         else -> 2048
     }
     if (payload.length > maxBytes || payload.toByteArray().size > maxBytes) throw LinkError("oversize")

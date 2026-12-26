@@ -195,7 +195,7 @@ pub fn parse_gemini(value: &Value) -> Result<Usage, String> {
     ))
 }
 
-async fn codex_query(binary: &Path, home: &Path) -> Result<Usage, String> {
+async fn codex_query(store: &crate::codex_accounts::AccountStore, name: &str, binary: &Path, home: &Path) -> Result<Usage, String> {
     let mut command = tokio::process::Command::new(binary);
     command
         .args([
@@ -212,7 +212,9 @@ async fn codex_query(binary: &Path, home: &Path) -> Result<Usage, String> {
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
-    let mut child = command.spawn().map_err(|_| "无法启动 Codex 官方用量查询")?;
+    let mut child = store.with_enabled(name, || {
+        command.spawn().map_err(|_| "无法启动 Codex 官方用量查询".to_string())
+    })?;
     let result = tokio::time::timeout(std::time::Duration::from_secs(25), async {
         let mut stdin = child.stdin.take().ok_or("无法打开用量查询输入")?;
         let mut lines = BufReader::new(child.stdout.take().ok_or("无法打开用量查询输出")?).lines();
@@ -222,6 +224,7 @@ async fn codex_query(binary: &Path, home: &Path) -> Result<Usage, String> {
             match v.get("id").and_then(Value::as_i64) {
                 Some(1) => {
                     if v.get("error").is_some() { return Err("Codex 用量查询初始化失败".to_string()); }
+                    store.with_enabled(name, || Ok(()))?;
                     stdin.write_all(b"{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n").await.map_err(|_| "用量查询写入失败")?;
                 }
                 Some(2) => return v.get("result").ok_or_else(|| "Codex 官方用量查询失败（登录、网络或服务异常）".to_string()).and_then(parse_codex),
@@ -235,9 +238,9 @@ async fn codex_query(binary: &Path, home: &Path) -> Result<Usage, String> {
     result
 }
 
-pub async fn query_codex(home: &Path) -> Usage {
+pub async fn query_codex(store: &crate::codex_accounts::AccountStore, name: &str, home: &Path) -> Usage {
     let result = match crate::agent::resolve_cli_binary(crate::models::AgentKind::Gpt) {
-        Some(binary) => codex_query(&binary, home).await,
+        Some(binary) => codex_query(store, name, &binary, home).await,
         None => Err("未找到 Codex CLI".into()),
     };
     result.unwrap_or_else(|e| unavailable(home, "Codex 官方 account/rateLimits/read", e))

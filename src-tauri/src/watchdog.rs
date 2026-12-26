@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::models::{
-    ProcessEvent, ProcessEventKind, ProcessEventStatus, SemanticRouterConfig,
+    ProcessEvent, ProcessEventKind, ProcessEventStatus,
 };
 use crate::semantic_router;
 use crate::stream_parser;
@@ -292,19 +292,6 @@ fn format_event_for_watchdog(ev: &ProcessEvent) -> String {
     line
 }
 
-/// Resolve the DeepSeek model used by watchdog.
-/// Reuses the semantic router's configured model regardless of whether semantic routing is enabled.
-/// Falls back to `deepseek-flash` if semantic router is set to a non-DeepSeek agent or empty model.
-pub fn resolve_watchdog_model(sr_cfg: &SemanticRouterConfig) -> String {
-    if sr_cfg.agent.trim().eq_ignore_ascii_case("deepseek") {
-        let model = sr_cfg.model.trim();
-        if !model.is_empty() {
-            return model.to_string();
-        }
-    }
-    "deepseek-flash".to_string()
-}
-
 /// Build system and user prompts for the watchdog progress evaluator.
 pub fn build_watchdog_prompts(input: &WatchdogInput) -> (String, String) {
     let system_prompt = "你是执行进度监督器（watchdog），只负责阅读 agent 的执行轨迹并判断是否仍在取得实际进展，还是已经陷入死循环。\n\
@@ -402,24 +389,14 @@ pub fn parse_watchdog_json(raw: &str) -> Result<WatchdogDecision, String> {
     })
 }
 
-/// Call DeepSeek directly via `semantic_router::call_deepseek_chat_api` with a hard 15s timeout.
-pub async fn evaluate_with_deepseek(
-    api_key: &str,
-    model: &str,
-    input: &WatchdogInput,
-) -> Result<WatchdogDecision, String> {
-    let (sys_prompt, user_prompt) = build_watchdog_prompts(input);
-    let output = tokio::time::timeout(
-        Duration::from_secs(WATCHDOG_TIMEOUT_SECS),
-        semantic_router::call_deepseek_chat_api(api_key, model, &sys_prompt, &user_prompt),
-    )
-    .await
-    .map_err(|_| format!("watchdog 调用超时（>{WATCHDOG_TIMEOUT_SECS} 秒）"))??;
+pub async fn evaluate_with_gemini(input: &WatchdogInput) -> Result<WatchdogDecision, String> {
+    let (sys, user) = build_watchdog_prompts(input);
+    let output = semantic_router::call_gemini(&sys, &user, WATCHDOG_TIMEOUT_SECS).await?;
 
-    let finish_reason = output.finish_reason.as_deref().unwrap_or("unknown");
+    let audit = output.audit();
     let mut decision = parse_watchdog_json(&output.content)
-        .map_err(|err| format!("{err}（finish_reason={finish_reason}）"))?;
-    decision.reason.push_str(&format!("（finish_reason={finish_reason}）"));
+        .map_err(|err| format!("{err}（{audit}）"))?;
+    decision.reason.push_str(&format!("（{audit}）"));
     Ok(decision)
 }
 
@@ -525,26 +502,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_watchdog_model_ignoring_semantic_router_enabled_flag() {
-        let disabled_ds = SemanticRouterConfig {
-            enabled: false,
-            agent: "DeepSeek".to_string(),
-            model: "deepseek-v4-pro".to_string(),
-        };
-        assert_eq!(resolve_watchdog_model(&disabled_ds), "deepseek-v4-pro");
-
-        let default_sr = SemanticRouterConfig::default();
-        assert_eq!(resolve_watchdog_model(&default_sr), "deepseek-flash");
-
-        let non_ds = SemanticRouterConfig {
-            enabled: true,
-            agent: "Gemini".to_string(),
-            model: "gemini-3.8-flash".to_string(),
-        };
-        assert_eq!(resolve_watchdog_model(&non_ds), "deepseek-flash");
-    }
-
-    #[test]
     fn parses_strict_watchdog_json_and_rejects_invalid() {
         let d1 = parse_watchdog_json(
             r#"{"verdict":"loop","confidence":"high","reason":"同一个 pytest 命令连续失败 6 次且报错完全一致"}"#,
@@ -647,26 +604,9 @@ mod tests {
         );
     }
 
-    /// Real DeepSeek API E2E verification (run with `cargo test e2e_deepseek_watchdog_loop_vs_progressing -- --ignored --nocapture`).
     #[tokio::test]
     #[ignore]
-    async fn e2e_deepseek_watchdog_loop_vs_progressing() {
-        let mut cfg = crate::config::load_config();
-        if cfg.deepseek_api_key.trim().is_empty() {
-            if let Ok(appdata) = std::env::var("APPDATA") {
-                let p = std::path::PathBuf::from(appdata)
-                    .join("Harness")
-                    .join(crate::config::CONFIG_FILE_NAME);
-                cfg = crate::config::load_config_from(&p);
-            }
-        }
-        assert!(
-            !cfg.deepseek_api_key.trim().is_empty(),
-            "DeepSeek API key required for live watchdog test"
-        );
-        let sr = crate::router::get_semantic_router_config();
-        let model = resolve_watchdog_model(&sr);
-
+    async fn e2e_gemini_watchdog_loop_vs_progressing() {
         // 1. Synthetic looping trajectory: same command failing 8 times with identical error, editing same file back and forth
         let loop_trajectory = "\
 [14:01:00] [文件/完成] Edited file src/net/sync.rs\n\
@@ -693,9 +633,9 @@ mod tests {
             current_command: Some("[失败] Ran command: cargo test net::sync | error[E0382]: borrow of moved value: `packet`".to_string()),
         };
 
-        let loop_decision = evaluate_with_deepseek(&cfg.deepseek_api_key, &model, &loop_input)
+        let loop_decision = evaluate_with_gemini(&loop_input)
             .await
-            .expect("DeepSeek watchdog call for loop trajectory must succeed");
+            .expect("Gemini watchdog call for loop trajectory must succeed");
         println!("[LIVE WATCHDOG LOOP] {:?}", loop_decision);
         assert_eq!(
             loop_decision.verdict,
@@ -730,9 +670,9 @@ mod tests {
             current_command: Some("[运行中] Ran command: cargo test --workspace".to_string()),
         };
 
-        let prog_decision = evaluate_with_deepseek(&cfg.deepseek_api_key, &model, &prog_input)
+        let prog_decision = evaluate_with_gemini(&prog_input)
             .await
-            .expect("DeepSeek watchdog call for progressing trajectory must succeed");
+            .expect("Gemini watchdog call for progressing trajectory must succeed");
         println!("[LIVE WATCHDOG PROGRESSING] {:?}", prog_decision);
         assert_eq!(
             prog_decision.verdict,

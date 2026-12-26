@@ -47,6 +47,8 @@ pub struct RolesConfig {
     pub watchdog_enabled: bool,
     #[serde(default = "default_llm_parser_fallback_enabled")]
     pub llm_parser_fallback_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,7 +438,18 @@ pub fn route(
     )
 }
 
-/// Rule-based routing constrained to `allowed_agents` when auto-routing.
+/// Mail can name custom model IDs, but an agent, effort or placeholder is not an ID.
+pub(crate) fn dispatch_model(raw: &str) -> Option<&str> {
+    let id = raw.trim();
+    (id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || "-._:/@+".contains(c))
+        && crate::parser::parse_agent_spec(id).is_none()
+        && crate::parser::parse_effort(id).is_none()
+        && !matches!(id.to_ascii_lowercase().as_str(), "default" | "none" | "null"))
+        .then_some(id)
+}
+
+/// Rule-based routing constrained to allowed agents when auto-routing.
 pub fn route_with_allowed(
     explicit_agent: Option<AgentKind>,
     step_text: &str,
@@ -478,9 +491,8 @@ pub fn route_with_allowed(
 
     // Explicit model from DISPATCH step always takes precedence over agent-roles.json
     let model = explicit_model
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+        .and_then(dispatch_model)
+        .map(str::to_owned)
         .or(configured_model);
 
     RouteDecision {

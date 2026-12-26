@@ -3,6 +3,15 @@ use crate::codex_accounts::AccountStore;
 use crate::quota::{Availability, Check, QuotaWait};
 use chrono::Utc;
 
+fn local_checkpoint(original: &DispatchTask, step: &TaskStep) -> DispatchTask {
+    // Parallel replies are independent. Serial participants after this step haven't run yet.
+    let mut task = original.clone();
+    task.steps.retain(|s| s.index == step.index
+        || original.mode == ExecutionMode::Serial && s.index > step.index);
+    task.mode = ExecutionMode::Serial;
+    task
+}
+
 // A quota timer is safe only when every unfinished step failed for quota reasons.
 // Preserve the earliest unfinished position even when a later error needs manual takeover.
 pub(super) fn parallel_failure(
@@ -277,13 +286,9 @@ impl AppController {
         trigger: &str,
         fail: StepFailure,
     ) {
-        // Other local participants already posted independent replies. Only retry this participant.
-        let mut task = original.clone();
-        task.steps = vec![step.clone()];
-        task.mode = ExecutionMode::Serial;
         let paused = PausedTaskState {
             pause_reason: PauseReason::Unknown,
-            task,
+            task: local_checkpoint(original, step),
             session_id: sid.into(),
             session_title: self.get_session_title(sid),
             project_note: None,
@@ -483,6 +488,18 @@ impl AppController {
         self.resume_suspended_email_task(sid).await;
         Ok(())
     }
+}
+
+#[test]
+fn chat_quota_keeps_later_serial_steps_and_never_replays_completed_participants() {
+    let mut task = super::overhaul_tests::quota_record().paused_state.unwrap().task;
+    task.mode = ExecutionMode::Serial;
+    assert_eq!(local_checkpoint(&task, &task.steps[0]).steps, task.steps);
+    assert_eq!(local_checkpoint(&task, &task.steps[1]).steps, task.steps[1..]);
+    task.mode = ExecutionMode::Parallel;
+    let retry = local_checkpoint(&task, &task.steps[0]);
+    assert_eq!(retry.steps, task.steps[..1]);
+    assert_eq!(retry.mode, ExecutionMode::Serial);
 }
 
 #[test]

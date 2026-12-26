@@ -116,8 +116,189 @@ impl Client {
     }
 }
 
+fn workspace_query(cmd:Value)->Value {
+    use base64::Engine;
+    let data=base64::engine::general_purpose::STANDARD.encode(cmd.to_string());
+    json!({"operation":"workspace","key":random_hex::<16>().unwrap(),
+        "payload":json!({"offset":0,"data":data}).to_string()})
+}
+
+#[tokio::test]
+async fn workspace_log_uses_real_remote_channel_and_respects_scopes() {
+    use base64::Engine;
+    let mut c=Client::new();
+    c.permissions(&["view"]);
+    let id={
+        let mut state=c.source.lock().unwrap();
+        state.config.deepseek_api_key="DO_NOT_SEND".into();
+        let task=&mut state.persisted.tasks[0];
+        task.logs=vec!["步骤完成 DO_NOT_SEND".into()];
+        task.batches[0].id.clone()
+    };
+    c.desk(|d| d.peers.get_mut(&CH).unwrap().access.as_mut().unwrap().expires=now());
+    let reply=c.page(workspace_query(json!({"cmd":"task_logs","batch":id}))).await;
+    let bytes=base64::engine::general_purpose::STANDARD.decode(reply["data"]["workspace"].as_str().unwrap()).unwrap();
+    assert_eq!(parse::<Value>(&bytes).unwrap()["value"],json!(["步骤完成 [已隐藏]"]));
+    c.denied(workspace_query(json!({"cmd":"delete_session","sessionId":"s"})),"403:60").await;
+    c.denied(workspace_query(json!({"cmd":"save_settings","config":{}})),"403:60").await;
+}
+
+async fn workspace_value(c: &mut Client, cmd: Value) -> Value {
+    use base64::Engine;
+    let reply = c.page(workspace_query(cmd)).await;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(reply["data"]["workspace"].as_str().unwrap()).unwrap();
+    let result = parse::<Value>(&bytes).unwrap();
+    assert!(result.get("error").is_none(), "{result}");
+    result["value"].clone()
+}
+
+#[tokio::test]
+async fn workspace_expiry_view_history_and_dispatch_receipt() {
+    let (mut c, rx) = writes();
+    c.permissions(&["view"]);
+    c.desk(|d| d.peers.get_mut(&CH).unwrap().access.as_mut().unwrap().expires=now());
+    let snap = workspace_value(&mut c, json!({"cmd":"get_snapshot"})).await;
+    let sid = snap["sessions"][0]["id"].as_str().unwrap();
+    assert!(snap["alerts"].is_array());
+    let history = workspace_value(&mut c, json!({"cmd":"get_session_messages","sessionId":sid})).await;
+    assert!(history.is_array());
+    let q = dispatch();
+    let command = json!({"cmd":"dispatch","key":q["key"],"payload":q["payload"]});
+    c.denied(workspace_query(command.clone()), "403:60").await;
+    c.permissions(&["view","tasks"]);
+    c.desk(|d| d.peers.get_mut(&CH).unwrap().access.as_mut().unwrap().expires=now());
+    let receipt = workspace_value(&mut c, command.clone()).await;
+    assert_eq!(receipt["state"], "accepted");
+    assert_eq!(workspace_value(&mut c, command).await, receipt);
+    assert!(rx.try_recv().is_ok() && rx.try_recv().is_err());
+}
+
+// Run in the existing Windows restart smoke test, which owns the Wry
+// event loop and the test binary's config and state files.
+#[cfg(windows)]
+pub(crate) async fn workspace_desktop_roundtrip(controller: crate::runner::AppController) {
+    use tauri::Manager;
+    let (mut c, rx) = writes();
+    c.permissions(&["view","tasks","accounts"]);
+    c.source = controller.inner.clone();
+    let app = controller.app_handle.clone();
+    app.manage(controller);
+    app.manage(c.service.clone());
+    {
+        let mut hub = c.service.0.lock().unwrap();
+        hub.task_source = Arc::downgrade(&c.source);
+        hub.desktop = Some(app);
+        hub.save = crate::config::save_state;
+    }
+    let initial = workspace_value(&mut c, json!({"cmd":"get_snapshot"})).await;
+    assert_eq!(initial["config"]["gmail_app_password"], "••••••••");
+    workspace_value(&mut c, json!({"cmd":"save_settings","fields":["poll_interval_secs"],
+        "config":{"poll_interval_secs":47}})).await;
+    let cfg = crate::config::load_config();
+    assert_eq!(cfg.poll_interval_secs, 47);
+    assert_eq!(cfg.gmail_app_password, "unused");
+    let models = workspace_value(&mut c, json!({"cmd":"get_model_settings","refresh":false})).await;
+    assert!(models["capabilities"].is_array());
+    let status = workspace_value(&mut c, json!({"cmd":"mobile_access","command":{"action":"status"}})).await;
+    assert!(status["can_manage"].is_boolean());
+    let snap = workspace_value(&mut c, json!({"cmd":"add_project","path":std::env::temp_dir(),"name":"项目"})).await;
+    let project = &snap["projects"][0]["id"];
+    workspace_value(&mut c, json!({"cmd":"rename_project","projectId":project,"name":"改名"})).await;
+    assert_eq!(crate::config::load_state().projects[0].name, "改名");
+    workspace_value(&mut c, json!({"cmd":"delete_project","projectId":project})).await;
+    assert!(crate::config::load_state().projects.is_empty());
+
+    let q = dispatch();
+    let mut body: Value = serde_json::from_str(q["payload"].as_str().unwrap()).unwrap();
+    body["project"] = json!("");
+    body["attachments"] = json!([{"file_name":"input.txt","mime_type":"text/plain","data_base64":"YWJj"}]);
+    let command = json!({"cmd":"dispatch","key":q["key"],"payload":body.to_string()});
+    let response = workspace_value(&mut c, command).await;
+    assert_eq!(response["state"], "accepted", "{response}");
+    assert!(rx.try_recv().is_ok());
+    let db = crate::config::load_state();
+    let task = &db.tasks[0].paused_state.as_ref().unwrap().task;
+    let saved = &task.dispatch_attachments[0].saved_path;
+    assert_eq!(std::fs::read(saved).unwrap(), b"abc");
+    let page = c.page(workspace_query(json!({"cmd":"open_attachment","filePath":saved}))).await;
+    assert_eq!(page["data"]["workspace"], "YWJj");
+    assert_eq!(page["data"]["total"], 3);
+    // Exercise the large file path with a new access token between pages.
+    let large = std::path::Path::new(saved).with_file_name("large.bin");
+    std::fs::write(&large, vec![255; 360003]).unwrap();
+    let open = workspace_query(json!({"cmd":"open_attachment","filePath":large}));
+    c.desk(|d| d.rates.3 = 90);
+    let page = c.page(open.clone()).await;
+    assert_eq!(page["data"]["more"], true);
+    assert_eq!(page["data"]["workspace"].as_str().unwrap().len(), 480000);
+    c.desk(|d| d.peers.get_mut(&CH).unwrap().access.as_mut().unwrap().expires=now());
+    let tail = c.page(json!({"operation":"workspace","key":open["key"],
+        "payload":json!({"offset":360000}).to_string()})).await;
+    assert_eq!(tail["data"]["workspace"], "////");
+    assert_eq!(tail["data"]["more"], false);
+    let messages = workspace_value(&mut c, json!({"cmd":"get_session_messages","sessionId":db.sessions[0].id})).await;
+    assert!(!messages.as_array().unwrap().is_empty());
+    println!("workspace: Wry settings, models, mobile access, project CRUD, dispatch, file and history OK");
+}
+
 fn receipt(key: &str) -> Value {
     json!({"operation":"receipt","key":key})
+}
+
+#[tokio::test]
+async fn desktop_task_grant_refreshes_on_same_remote_pipe_without_authorizing_prior_writes() {
+    let (mut c, rx) = writes();
+    c.permissions(&["view"]);
+    let request = dispatch();
+    c.phone.command(7, &serde_json::to_vec(&request).unwrap()).unwrap();
+    let (epoch, call, _) = c.input();
+    {
+        let mut hub = c.service.0.lock().unwrap();
+        assert!(hub.grant_tasks("stale", true).is_err());
+        hub.storage = Ok(fail());
+        assert!(hub.grant_tasks(&c.device, true).is_err());
+        assert_eq!(hub.view()["remote"]["device"]["permissions"], json!(["view"]));
+        hub.storage = Ok(mem());
+        hub.grant_tasks(&c.device, true).unwrap();
+    }
+    let reply = call.unwrap().run(&c.service, epoch).await.unwrap();
+    let Event(event, data) = c.phone.feed(&reply.concat()).unwrap();
+    assert_eq!(event, 8);
+    assert_eq!(&data[..], b"403:60");
+    assert!(rx.try_recv().is_err());
+
+    c.phone.command(8, &[]).unwrap();
+    let (_, _, frames) = c.input();
+    let Event(event, data) = c.phone.feed(&frames.concat()).unwrap();
+    assert_eq!(event, 5);
+    let meta: DesktopMeta = parse(&data).unwrap();
+    assert_eq!(meta.permissions, ["view", "tasks"]);
+    assert_eq!(meta.receipt_scope, Some(digest(&c.device)));
+    assert_eq!(c.page(request).await["data"]["state"], "accepted");
+    assert!(rx.try_recv().is_ok());
+    c.service.manage(Manage::RemoteChange {
+        device: c.device.clone(),
+        scope: Some("tasks".into()),
+    }).unwrap();
+    assert!(c.service.0.lock().unwrap().grant_tasks(&c.device, true).is_err());
+}
+
+#[tokio::test]
+async fn remote_notification_meta_matches_authorized_detail() {
+    let mut c = Client::new();
+    c.desk(|desk| desk.task_source = Arc::downgrade(&c.source));
+    c.permissions(&["view"]);
+    let id = c.source.lock().unwrap().persisted.tasks[0].batches[0].id.clone();
+    c.phone.command(8, &[]).unwrap();
+    let (_, call, frames) = c.input();
+    assert!(call.is_none());
+    let Event(event, data) = c.phone.feed(&frames.concat()).unwrap();
+    assert_eq!(event, 5);
+    let meta: Value = parse(&data).unwrap();
+    assert_eq!(meta["alerts"], json!([[id,"completed","0"]]));
+    assert!(!meta.to_string().contains("DO_NOT_SEND"));
+    let detail = c.page(json!({"id":id})).await;
+    assert_eq!(detail["data"]["id"], id);
 }
 
 #[tokio::test]
@@ -166,10 +347,12 @@ async fn remote_reads_match_local_routes_and_private_receipts() {
         json!({"id":id}),
         json!({"id":id,"batch":id}),
         json!({"operation":"catalog"}),
+        json!({"operation":"overview"}),
         json!({"operation":"accounts"}),
         json!({"operation":"models"}),
         receipt(&task),
         receipt(&settings),
+        workspace_query(json!({"cmd":"task_logs","batch":id})),
     ]
     .into_iter()
     .enumerate()
@@ -387,7 +570,7 @@ impl Client {
         let lookup = receipt(key);
         let (required, unrelated) = match q["operation"].as_str().unwrap() {
             "account-change" | "model-change" => ("accounts", "tasks"),
-            "dispatch" | "pause" | "resume" | "takeover" => ("tasks", "accounts"),
+            "dispatch" | "pause" | "resume" | "takeover" | "message" | "interrupt" | "correct" | "approval" => ("tasks", "accounts"),
             _ => panic!("unexpected operation"),
         };
         self.permissions(&["view"]);
@@ -857,7 +1040,7 @@ async fn remote_desktop_redial_preserves_accepted_work_until_disable() {
         desk.disconnect();
         // Exercise production generation, signing and registration, without
         // actually dialing the synthetic relay URL.
-        let (_, _, generation) = hub.prepare_remote().unwrap();
+        let (_, generation) = hub.prepare_remote().unwrap();
         assert_eq!(generation, previous + 1);
         let desk = hub.remote.as_mut().unwrap();
         desk.register(After::Ready).unwrap();
@@ -909,5 +1092,130 @@ fn remote_version_denial_stops_before_business_and_preserves_binding() {
         ));
         assert!(p.drain().unwrap().is_empty() && d.business.is_none());
         assert_eq!(d.id.active.as_ref().unwrap().device.id, b.device.id);
+    }
+}
+
+#[tokio::test]
+async fn linked_overview_is_read_only_and_preserves_four_accounts() {
+    let mut c = Client::new();
+    c.pool.accounts(&["a1","a2","a3","a4"]);
+    c.pool.usage("a1",24.0,63.0);
+    c.permissions(&["view"]);
+    let data = c.page(json!({"operation":"overview"})).await["data"].clone();
+    assert_eq!(data["accounts"].as_array().unwrap().len(),4);
+    assert_eq!(data["settings"]["sessions"],1);
+    let w=&data["accounts"][0]["usage"]["windows"];
+    assert_eq!(w[0]["used"],24.0);
+    assert_eq!(w[1]["used"],63.0);
+    assert!(data["candidate"].is_string());
+    assert!(!data.to_string().contains("gmail_account"));
+    c.denied(json!({"operation":"accounts"}),"403:60").await;
+    c.denied(json!({"operation":"models"}),"403:60").await;
+}
+
+#[tokio::test]
+async fn linked_parallel_dispatch_progress_message_approval_and_interrupt() {
+    use crate::{agent::StepCancelToken,runner::ActiveCancelEntry};
+    for op in ["interrupt","correct","message","approval","pause"] {
+        let (mut c,jobs)=writes();
+        let mut q=dispatch();
+        let mut req:Value=serde_json::from_str(q["payload"].as_str().unwrap()).unwrap();
+        req["mode"]=json!("Parallel");
+        let line=req["steps"][0].clone();
+        req["steps"]=json!([line,line]);
+        q["payload"]=json!(req.to_string());
+        let id=c.page(q).await["data"]["id"].as_str().unwrap().to_owned();
+        assert!(c.claim(&jobs.try_recv().unwrap()));
+        let cancel=StepCancelToken::new();
+        let unrelated=StepCancelToken::new();
+        let (tx,rx)=tokio::sync::oneshot::channel();
+        let sid;
+        {
+            let mut g=c.source.lock().unwrap();
+            let r=&g.persisted.tasks[0];
+            assert_eq!(r.mode,crate::models::ExecutionMode::Parallel);
+            sid=r.session_id.clone().unwrap();
+            let tid=r.task_id.clone();
+            g.live_runs.push(serde_json::from_value(json!({
+                "run_id":"run1","task_id":tid,"session_id":sid,"step_index":1,"agent":"Gpt",
+                "model":"model-a","effort":"high","label":"private","elapsed_secs":12,
+                "events":[{"id":"e","kind":"Command","title":"执行测试 token: private","timestamp":"12:34","status":"Running"}],
+                "pending_approval":{"request_id":"req","run_id":"run1","session_id":sid,"agent":"Gpt",
+                    "tool_name":"build","summary":"运行构建","detail":"cargo build"}
+            })).unwrap());
+            g.pending_approvals.insert("req".into(),tx);
+            let entry=ActiveCancelEntry{run_key:"run1".into(),task_id:tid,step_index:1,
+                agent_label:"GPT".into(),token:cancel.clone()};
+            let other=ActiveCancelEntry{run_key:"run2".into(),task_id:"unrelated".into(),token:unrelated.clone(),..entry.clone()};
+            g.active_cancels.insert(sid.clone(),vec![entry,other]);
+        }
+        c.permissions(&["view"]);
+        let read=c.page(json!({"id":id})).await;
+        assert!(read["data"]["approvals"].is_null());
+        assert!(!read.to_string().contains("private"));
+        c.permissions(&["view","tasks"]);
+        let detail=c.page(json!({"id":id})).await["data"].clone();
+        assert_eq!(detail["mode"],"并发");
+        assert_eq!(detail["runs"][0]["model"],"model-a");
+        assert_eq!(detail["runs"][0]["effort"],"high");
+        assert_eq!(detail["runs"][0]["seconds"],12);
+        assert!(detail["runs"][0]["events"][0]["title"].as_str().unwrap().contains("执行测试"));
+        assert!(detail["actions"].as_array().unwrap().contains(&json!(op)));
+        let rev=detail["revision"].as_str().unwrap();
+        let mut body=json!({"expected":detail["expected"],"batch":id,"kind":detail["live_key"]});
+        if op=="pause" {body["kind"]=json!("running");}
+        if op=="approval" {
+            body["kind"]=json!("deny");
+            body["extra"]=detail["approvals"][0]["key"].clone();
+        }
+        if matches!(op,"message"|"correct"){
+            for field in ["agent","model","effort"] {body[field]=line[field].clone()}
+            body["extra"]=json!("改用第二套方案");
+        }
+        if matches!(op,"interrupt"|"correct"){
+            let mut stale=body.clone();
+            stale["kind"]=json!("replaced");
+            assert_eq!(c.page(change(op,&id,rev,stale)).await["data"]["state"],"rejected");
+            assert!(!cancel.is_cancelled());
+        }
+        let follow=matches!(op,"message"|"correct");
+        let saved=c.once(change(op,&id,rev,body),if follow{"accepted"}else{"done"}).await;
+        assert_eq!(cancel.is_cancelled(),matches!(op,"interrupt"|"correct"|"pause"));
+        assert!(!unrelated.is_cancelled());
+        if op=="approval" {assert!(!rx.await.unwrap())}
+        if follow {
+            let g=c.source.lock().unwrap();
+            assert_eq!(g.persisted.tasks[0].session_id.as_ref(),Some(&sid));
+            assert_eq!(g.persisted.tasks[0].batches[0].id,saved["id"]);
+            assert_eq!(g.persisted.tasks[0].paused_state.as_ref().unwrap().task.steps[0].instruction,"改用第二套方案");
+            assert!(jobs.try_recv().is_ok());
+        }
+        assert!(jobs.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn linked_files_are_bound_to_the_batch_and_offset() {
+    let mut c=Client::new();
+    let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let bytes=std::fs::read(&path).unwrap();
+    let id={
+        let mut g=c.source.lock().unwrap();
+        let batch=&mut g.persisted.tasks[0].batches[0];
+        batch.set_files(vec![("Cargo.toml".into(),bytes.len() as u64)]);
+        batch.remember_files(std::iter::once(path.display().to_string()));
+        batch.id.clone()
+    };
+    let page=c.page(json!({"id":id,"batch":id,"cursor":"1"})).await;
+    let key=page["data"]["files"][0]["key"].as_str().unwrap();
+    assert!(!page.to_string().contains("src-tauri"));
+    let q=json!({"operation":"file","id":id,"key":key,"cursor":"4"});
+    let content=c.page(q.clone()).await;
+    use base64::Engine;
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(content["data"]["chunk"].as_str().unwrap()).unwrap(),bytes[4..]);
+    for field in ["id","key","cursor"]{
+        let mut invalid=q.clone();
+        invalid[field]=if field=="cursor"{json!("999999999")}else{json!("0".repeat(64))};
+        c.denied(invalid,"404:60").await;
     }
 }

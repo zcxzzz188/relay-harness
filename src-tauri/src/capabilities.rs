@@ -13,7 +13,7 @@ use crate::models::{AgentCapability, AgentKind, AppConfig};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const DEEPSEEK_MODELS_URL: &str = "https://api.deepseek.com/models";
+
 
 /// Canonical ordering for effort levels from lowest to highest.
 pub fn effort_rank(level: &str) -> usize {
@@ -134,13 +134,9 @@ fn default_gpt_capability(note: Option<String>) -> AgentCapability {
     }
 }
 
-/// Query all three agents concurrently for their live models and supported reasoning effort levels.
 pub async fn query_all_capabilities(cfg: &AppConfig) -> Vec<AgentCapability> {
-    let (gemini, deepseek, gpt) = tokio::join!(
-        query_gemini_capability(cfg),
-        query_deepseek_capability(cfg.deepseek_api_key.trim().to_string()),
-        query_gpt_capability()
-    );
+    let (gemini, gpt) = tokio::join!(query_gemini_capability(cfg), query_gpt_capability());
+    let deepseek = default_deepseek_capability(Some("DeepSeek 在线调用已停用".into()));
     vec![gemini, deepseek, gpt]
 }
 
@@ -198,17 +194,6 @@ fn query_error_note(provider: &str, raw: &str, status: Option<u16>, secrets: &[&
     let summary = safe.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect::<String>();
     let http = status.map(|s| format!("HTTP {s}；")).unwrap_or_default();
     format!("未能查询到（{provider}：{reason}；{http}{}），显示默认值", if summary.is_empty() { "命令未提供错误详情" } else { &summary })
-}
-
-fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut parts = vec![error.to_string()];
-    let mut source = error.source();
-    while let Some(e) = source {
-        parts.push(e.to_string());
-        source = e.source();
-        if parts.len() >= 6 { break; }
-    }
-    parts.join(": ")
 }
 
 async fn query_gemini_capability(cfg: &AppConfig) -> AgentCapability {
@@ -521,64 +506,6 @@ struct DeepSeekModelEntry {
 struct DeepSeekEffortMeta {
     #[serde(default)]
     supported_levels: Vec<String>,
-}
-
-async fn query_deepseek_capability(api_key: String) -> AgentCapability {
-    if api_key.trim().is_empty() {
-        return default_deepseek_capability(Some(
-            "未能查询到（未配置 DeepSeek API key），显示默认值".to_string(),
-        ));
-    }
-
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return default_deepseek_capability(Some(query_error_note("DeepSeek", &format!("网络初始化失败: {}", error_chain(&e)), None, &[api_key.trim()])))
-        }
-    };
-
-    let resp = match client
-        .get(DEEPSEEK_MODELS_URL)
-        .bearer_auth(api_key.trim())
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return default_deepseek_capability(Some(query_error_note("DeepSeek", &format!("网络请求失败: {}", error_chain(&e)), None, &[api_key.trim()])))
-        }
-    };
-
-    if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let raw = resp.text().await.unwrap_or_else(|e| format!("读取错误响应失败: {}", error_chain(&e)));
-        return default_deepseek_capability(Some(query_error_note("DeepSeek", &raw, Some(status), &[api_key.trim()])));
-    }
-
-    let body = match resp.text().await {
-        Ok(t) => t,
-        Err(e) => {
-            return default_deepseek_capability(Some(query_error_note("DeepSeek", &format!("读取响应失败: {}", error_chain(&e)), None, &[api_key.trim()])))
-        }
-    };
-
-    match parse_deepseek_models_json(&body) {
-        Some((models, efforts, model_efforts)) => AgentCapability {
-            agent: AgentKind::DeepSeek,
-            name: "DeepSeek".to_string(),
-            models,
-            efforts,
-            model_efforts,
-            model_default_efforts: HashMap::new(),
-            model_context_windows: HashMap::new(),
-            queried_live: true,
-            note: None,
-        },
-        None => default_deepseek_capability(Some(query_error_note("DeepSeek", &format!("响应解析失败: {body}"), None, &[api_key.trim()]))),
-    }
 }
 
 /// Parse DeepSeek `/models` JSON. Includes `none` (disable thinking) + supported levels (`low`, `high`, `max`).

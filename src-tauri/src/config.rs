@@ -21,6 +21,12 @@ pub struct PersistedState {
     pub(crate) operations: HashMap<String, crate::runner::mobile::Receipt>,
     #[serde(default)]
     pub processed_email_ids: HashSet<String>,
+    #[serde(default)]
+    pub cancelled_email_ids: HashSet<String>,
+    #[serde(default)]
+    pub settled_note_chains: HashMap<String,String>,
+    #[serde(default)]
+    pub mail_notices: Vec<crate::models::MailNotice>,
     /// Persisted task-level DONE sent registry (task_id -> record) to guarantee at-most-once DONE delivery.
     #[serde(default)]
     pub sent_done_tasks: HashMap<String, DoneSentRecord>,
@@ -404,18 +410,27 @@ pub fn save_state(state: &PersistedState) -> Result<(), String> {
 }
 
 pub fn save_state_to(path: &Path, state: &PersistedState) -> Result<(), String> {
+    save_json_to(path,state)
+}
+
+pub(crate) fn save_json_to(path:&Path,state:&impl Serialize)->Result<(),String>{
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建状态目录失败: {e}"))?;
     }
-    let json = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("序列化状态失败: {e}"))?;
     // Replace in the same directory. A failed write leaves the last complete checkpoint intact.
     use std::io::Write;
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = fs::File::create(&temp).map_err(|e| format!("创建状态临时文件失败: {e}"))?;
-    file.write_all(json.as_bytes()).map_err(|e| format!("写入状态文件失败: {e}"))?;
-    drop(file);
-    fs::rename(&temp, path).map_err(|e| format!("替换状态文件失败: {e}"))
+    let result = (|| {
+        let file = fs::File::create(&temp).map_err(|e| format!("创建状态临时文件失败: {e}"))?;
+        // Keep the legacy schema, without building a second full JSON string under the state lock.
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+        serde_json::to_writer(&mut writer, state).map_err(|e| format!("写入状态文件失败: {e}"))?;
+        writer.flush().map_err(|e| format!("刷新状态文件失败: {e}"))?;
+        drop(writer);
+        fs::rename(&temp, path).map_err(|e| format!("替换状态文件失败: {e}"))
+    })();
+    if result.is_err() { let _ = fs::remove_file(&temp); }
+    result
 }
 
 pub fn task_log_file_path(task_id: &str) -> PathBuf {
@@ -459,6 +474,7 @@ mod tests {
 
         let cfg = AppConfig {
             gmail_account: "user@example.com".to_string(),
+            done_recipients: Some(vec!["notify@example.com".into()]),
             gmail_app_password: "test-app-password".to_string(),
             deepseek_api_key: "sk-test-key".to_string(),
             poll_interval_secs: 45,
@@ -470,6 +486,7 @@ mod tests {
         save_config_to(&path, &cfg).unwrap();
         let loaded = load_config_from(&path);
         assert_eq!(loaded.gmail_account, "user@example.com");
+        assert_eq!(loaded.done_recipients, cfg.done_recipients);
         assert_eq!(loaded.gmail_app_password, "test-app-password");
         assert_eq!(loaded.deepseek_api_key, "sk-test-key");
         assert_eq!(loaded.poll_interval_secs, 45);
@@ -489,6 +506,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("harness_state_mig_{nanos}.json"));
 
         let legacy = PersistedState {
+            settled_note_chains:HashMap::new(), mail_notices:vec![],
+            cancelled_email_ids: Default::default(),
             operations: HashMap::new(),
             processed_email_ids: HashSet::new(),
             sent_done_tasks: HashMap::new(),

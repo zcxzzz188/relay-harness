@@ -42,6 +42,8 @@ mod mobile_access;
 
 #[cfg(desktop)]
 mod desktop;
+#[cfg(windows)]
+mod notifications;
 #[cfg(desktop)]
 pub use desktop::run;
 

@@ -2,12 +2,16 @@ import { applyProgress, type LiveProgress } from "./progress";
 import { buildEditableSelections, changedModelSelections, settingsEfforts } from "./modelSettings";
 import { quotaWaitDetail, quotaWaitLabel, remainingPausedSteps } from "./quotaWait";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as native } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { MarkdownView, normalizeLocalPathKey } from "./MarkdownView";
 import { CodexAccountsSettings } from "./CodexAccountsSettings";
 import { MobileAccessSettings } from "./MobileAccessSettings";
+import { useTaskAlerts } from "./useTaskAlerts";
+import { revealAlert, type TaskAlert } from "./taskAlerts";
+import { Icon, PhoneBar, PhoneLinks, PhoneNav, useDrawerSwipe, usePhoneBack, type Phone } from "./mobile/ChatChrome";
+import { ChatOptions, phoneAgents, type ChatMode, type Overrides } from "./mobile/ChatOptions";
 import type {
   AgentCapability,
   AgentKind,
@@ -284,7 +288,15 @@ function ProjectSessions({ sessions, renderItem }: {
   );
 }
 
-export default function App() {
+export default function App({phone}:{phone?:Phone}) {
+  const invoke=phone?.invoke??native;
+  const [sidebar,setSidebar]=useState(false);
+  const [search, setSearch] = useState("");
+  const [readingHistory, setReadingHistory] = useState(false);
+  const [options,setOptions]=useState(false);
+  const [syncError,setSyncError]=useState("");
+  const edited = useRef(new Set<keyof AppConfig>());
+  const [mobileAlerts,setMobileAlerts] = useState<TaskAlert[]>([]);
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [liveRuns, setLiveRuns] = useState<LiveStepRun[]>([]);
   const [showSettings, setShowSettings] = useState(false);
@@ -297,6 +309,16 @@ export default function App() {
   const initialUpdateCheckRef = useRef(false);
 
   const checkForUpdates = async (manual = true) => {
+    if(phone) {
+      if(!manual || updateBusyRef.current) return;
+      updateBusyRef.current=true;
+      setUpdateBusy(true);
+      setUpdateMessage("正在检查更新…");
+      try { setUpdateMessage(await native<string>("check_mobile_update")); }
+      catch(e) { setUpdateMessage(String(e)); }
+      finally { updateBusyRef.current=false; setUpdateBusy(false); }
+      return;
+    }
     if (updateBusyRef.current) return;
     updateBusyRef.current = true;
     setUpdateBusy(true);
@@ -364,9 +386,9 @@ export default function App() {
 
   // Session navigation & lazy new-session draft state
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [isDraftNew, setIsDraftNew] = useState(false);
+  const [isDraftNew, setIsDraftNew] = useState(!!phone);
   const [draftTitle, setDraftTitle] = useState("");
-  const [draftAllowed, setDraftAllowed] = useState<AgentKind[]>([...ALL_AGENTS]);
+  const [draftAllowed, setDraftAllowed] = useState<AgentKind[]>(phone ? phoneAgents : ALL_AGENTS);
   const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<Session | null>(null);
 
@@ -393,6 +415,7 @@ export default function App() {
 
   // Basic settings + global permission mode
   const [gmailAccount, setGmailAccount] = useState("");
+  const [doneRecipients, setDoneRecipients] = useState<string | null>(null);
   const [gmailPassword, setGmailPassword] = useState("");
   const [deepseekKey, setDeepseekKey] = useState("");
   const [pollInterval, setPollInterval] = useState(30);
@@ -427,8 +450,13 @@ export default function App() {
   const [modelWarnings, setModelWarnings] = useState<string[]>([]);
 
   // Composer & attachments
+  // A phone can switch chats while a file is being read or a send is in flight.
+  const phoneComposer = useRef(0);
   const [inputText, setInputText] = useState("");
   const [selectedAgent, setSelectedAgent] = useState<DispatchTarget | null>("Auto");
+  const [chatMode, setChatMode] = useState<ChatMode | null>(null);
+  const [overrides, setOverrides] = useState<Overrides>({});
+  const [listening, setListening] = useState(false);
   const [pendingFiles, setPendingFiles] = useState<PendingAttachment[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [sending, setSending] = useState(false);
@@ -441,6 +469,7 @@ export default function App() {
     agent: AgentKind;
     model: string;
     effort: string;
+    extra: string;
   } | null>(null);
   const [submittingTakeover, setSubmittingTakeover] = useState(false);
 
@@ -448,7 +477,7 @@ export default function App() {
     if (!takeoverModal) return;
     const cap = capabilities.find((c) => c.agent === takeoverModal.agent);
     const available = cap?.model_efforts?.[takeoverModal.model] ?? [];
-    if (available.length && !available.includes(takeoverModal.effort)) {
+    if (available.length && (!phone || takeoverModal.effort) && !available.includes(takeoverModal.effort)) {
       setTakeoverModal((prev) => prev ? { ...prev, effort: defaultEffortForModel(cap, prev.model) } : null);
     }
   }, [capabilities, takeoverModal]);
@@ -467,6 +496,7 @@ export default function App() {
   const initializedSelectionRef = useRef(false);
 
   useEffect(() => {
+    if (phone && !phone.ready) return;
     let disposed = false;
     const stops: (() => void)[] = [];
     const track = (stop: () => void) => {
@@ -480,7 +510,7 @@ export default function App() {
       if (pending) pending.push(update);
       else update();
     };
-    Promise.allSettled([
+    Promise.allSettled(phone ? [] : [
       listen<AppSnapshot>("harness:state-changed", ({ payload }) => deliver(() => {
         setSnapshot(payload);
         setPermissionMode(payload.config.permission_mode ?? "FullControl");
@@ -506,15 +536,8 @@ export default function App() {
         if (disposed) return;
         setSnapshot(snap);
         setLiveRuns(snap.live_runs);
-        setGmailAccount(snap.config.gmail_account ?? "");
-        setGmailPassword(snap.config.gmail_app_password);
-        setDeepseekKey(snap.config.deepseek_api_key);
-        setPollInterval(snap.config.poll_interval_secs || 30);
-        setContextMaxMessages(snap.config.context_max_messages || 100);
-        setContextMaxKb(snap.config.context_max_kb || 200);
-        setContextQuotaPercent(snap.config.context_quota_percent || 50);
-        setPermissionMode(snap.config.permission_mode ?? "FullControl");
-        if (!initializedSelectionRef.current) {
+        syncSettings(snap);
+        if (!phone && !initializedSelectionRef.current) {
           initializedSelectionRef.current = true;
           if (snap.sessions.length > 0) {
             setActiveSessionId(snap.sessions[0].id);
@@ -525,7 +548,7 @@ export default function App() {
           }
         }
       })
-      .catch(err => console.error("get_snapshot failed:", err))
+      .catch(err => phone ? setSyncError(String(err)) : console.error("get_snapshot failed:", err))
       .finally(() => {
         if (!disposed) pending?.forEach(update => update());
         pending = null;
@@ -535,7 +558,50 @@ export default function App() {
       disposed = true;
       stops.forEach(stop => stop());
     };
-  }, []);
+  }, [phone?.ready, invoke]);
+
+  function syncSettings(snap: AppSnapshot & {alerts?:TaskAlert[]}) {
+    if(snap.alerts) setMobileAlerts(snap.alerts);
+    if(!edited.current.has("gmail_account")) setGmailAccount(snap.config.gmail_account ?? "");
+    if(!edited.current.has("done_recipients")) setDoneRecipients(snap.config.done_recipients?.join(", ") ?? null);
+    if(!edited.current.has("gmail_app_password")) setGmailPassword(snap.config.gmail_app_password);
+    if(!edited.current.has("deepseek_api_key")) setDeepseekKey(snap.config.deepseek_api_key);
+    if(!edited.current.has("poll_interval_secs")) setPollInterval(snap.config.poll_interval_secs || 30);
+    if(!edited.current.has("context_max_messages")) setContextMaxMessages(snap.config.context_max_messages || 100);
+    if(!edited.current.has("context_max_kb")) setContextMaxKb(snap.config.context_max_kb || 200);
+    if(!edited.current.has("context_quota_percent")) setContextQuotaPercent(snap.config.context_quota_percent || 50);
+    if(!edited.current.has("permission_mode")) setPermissionMode(snap.config.permission_mode ?? "FullControl");
+  }
+
+  useEffect(()=>{
+    if(!phone?.ready || phone.paused) return;
+    let ended=false, timer=0;
+    if(showSettings && phone.accounts) void loadModelSettings(true);
+    async function sync(){
+      if(!document.hidden) {
+        try {
+          const next=await invoke<AppSnapshot>("get_snapshot");
+          if(!ended){syncSettings(next);setSnapshot(next);setLiveRuns(next.live_runs);setSyncError("")}
+        }catch(e){if(!ended)setSyncError(String(e))}
+      }
+      if(!ended)timer=window.setTimeout(sync,4000);
+    }
+    timer=window.setTimeout(sync,showSettings?0:4000);
+    return ()=>{ended=true;clearTimeout(timer)};
+  },[showSettings,phone?.ready,phone?.paused,phone?.accounts]);
+
+  useEffect(()=>{
+    if (phone?.tasks && !phone.paused && !capabilities.length) void loadModelSettings(false);
+  },[phone?.tasks,phone?.paused]);
+  useEffect(()=>{
+    if (!phone) return;
+    setOptions(false);
+    if (!phone.tasks) {
+      setConfirmInterruptModal(false);
+      setTakeoverModal(null);
+    }
+    if (!phone.accounts) setShowSettings(false);
+  },[phone?.tasks,phone?.accounts]);
 
   const sessions = snapshot?.sessions ?? [];
   const projects = snapshot?.projects ?? [];
@@ -552,6 +618,12 @@ export default function App() {
     () => sessions.filter((s) => !s.project_id || !projectById[s.project_id]),
     [sessions, projectById]
   );
+
+  const query = phone?.ready && sidebar ? search.trim().toLowerCase() : "";
+  const matches = query ? sessions.filter(s =>
+    s.title.toLowerCase().includes(query) ||
+    (s.project_id && projectById[s.project_id]?.name.toLowerCase().includes(query))
+  ) : null;
 
   const sessionsByProject = useMemo(() => {
     const grouped: Record<string, Session[]> = {};
@@ -578,7 +650,9 @@ export default function App() {
 
   // If the currently selected session was deleted externally, fall back cleanly
   useEffect(() => {
-    if (!isDraftNew && activeSessionId && sessions.length > 0 && !activeSession) {
+    if (phone && !isDraftNew && activeSessionId && !activeSession) {
+      handleStartNewDraft();
+    } else if (!isDraftNew && activeSessionId && sessions.length > 0 && !activeSession) {
       setActiveSessionId(sessions[0].id);
     } else if (!isDraftNew && activeSessionId && sessions.length === 0) {
       setActiveSessionId(null);
@@ -595,6 +669,11 @@ export default function App() {
     }
     return ALL_AGENTS;
   }, [isDraftNew, draftAllowed, activeSession]);
+  const multiMode = phone && snapshot?.chat_options && phoneAgents.every(a=>effectiveAllowedAgents.includes(a))
+    ? chatMode : null;
+  const dispatchLabel = multiMode ? (multiMode==="Serial" ? "串行" : "并发") :
+    selectedAgent==="Auto" ? "自动派发" : selectedAgent ? overrides[selectedAgent]?.model || agentDisplayName(selectedAgent) : "仅记录";
+  const composerProject=(isDraftNew ? projectById[draftProjectId||""] : activeSessionProject)?.name;
 
   // Ensure selected dispatch target is always permitted in the active session
   useEffect(() => {
@@ -616,7 +695,7 @@ export default function App() {
   const messages = history && history.id === historyId ? history.messages : NO_MESSAGES;
 
   useEffect(() => {
-    if (!historyId) {
+    if (!historyId || (phone && showSettings)) {
       setHistory(null);
       return;
     }
@@ -634,7 +713,7 @@ export default function App() {
         }));
       });
     return () => { cancelled = true; };
-  }, [historyId, activeSession?.message_count, activeSession?.message_edits]);
+  }, [historyId, activeSession?.message_count, activeSession?.message_edits, phone && showSettings]);
 
   const activeLiveRuns = useMemo(() => {
     if (isDraftNew || !activeSessionId) return [];
@@ -673,8 +752,14 @@ export default function App() {
   );
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    setReadingHistory(false);
+  }, [activeSessionId, showSettings, isDraftNew]);
+
+  useEffect(() => {
+    if (readingHistory) return;
+    messagesEndRef.current?.scrollIntoView({ behavior: phone ? "instant" : "smooth", block: "end" });
   }, [
+    readingHistory,
     activeSessionId,
     messages.length,
     activeLiveRuns.length,
@@ -698,19 +783,39 @@ export default function App() {
     }
   }, [messages, imageUrls]);
 
-  // Esc closes modals / lightbox
+  const modalOpen=!!(lightboxAtt || confirmInterruptModal || takeoverModal || confirmDeleteSession ||
+    confirmDeleteProject || addProjectModal || renameProjectModal || moveSessionModal);
+  function closeLayer() {
+    const dialog=document.querySelector<HTMLDialogElement>(".phone-workspace dialog[open]");
+    if (dialog) dialog.close();
+    else if (lightboxAtt) setLightboxAtt(null);
+    else if (confirmInterruptModal) { if(!interrupting) setConfirmInterruptModal(false); }
+    else if (takeoverModal) { if(!submittingTakeover) setTakeoverModal(null); }
+    else if (confirmDeleteSession) setConfirmDeleteSession(null);
+    else if (confirmDeleteProject) setConfirmDeleteProject(null);
+    else if (addProjectModal) setAddProjectModal(null);
+    else if (renameProjectModal) setRenameProjectModal(null);
+    else if (moveSessionModal) setMoveSessionModal(null);
+    else if (sidebar && search) setSearch("");
+    else if (sidebar) setSidebar(false);
+    else if (options) setOptions(false);
+    else if (phone && showSettings) setShowSettings(false);
+    else return false;
+    return true;
+  }
+  usePhoneBack(closeLayer, !!phone && !phone.paused && (modalOpen || sidebar || options || showSettings));
+  function openDrawer() {
+    setSearch("");
+    setOptions(false);
+    setSidebar(true);
+  }
+  const swipe=useDrawerSwipe(!!phone && !phone.paused && !modalOpen && !options && (!showSettings || sidebar),
+    sidebar, ()=>sidebar ? setSidebar(false) : openDrawer());
+
   useEffect(() => {
+    if (phone || !modalOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (lightboxAtt) setLightboxAtt(null);
-        else if (confirmInterruptModal) setConfirmInterruptModal(false);
-        else if (takeoverModal) setTakeoverModal(null);
-        else if (confirmDeleteSession) setConfirmDeleteSession(null);
-        else if (confirmDeleteProject) setConfirmDeleteProject(null);
-        else if (addProjectModal) setAddProjectModal(null);
-        else if (renameProjectModal) setRenameProjectModal(null);
-        else if (moveSessionModal) setMoveSessionModal(null);
-      }
+      if (e.key === "Escape") closeLayer();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -723,6 +828,8 @@ export default function App() {
     addProjectModal,
     renameProjectModal,
     moveSessionModal,
+    interrupting,
+    submittingTakeover,
   ]);
 
   const [modelRevision, setModelRevision] = useState("");
@@ -773,6 +880,9 @@ export default function App() {
   };
 
   const handleToggleSettings = () => {
+    if(phone && !phone.accounts) return;
+    setSidebar(false);
+    setOptions(false);
     setShowSettings((prev) => {
       const next = !prev;
       if (next) {
@@ -780,38 +890,92 @@ export default function App() {
         setModelSaveError(null);
         setModelWarnings([]);
         setPermSaveMessage(null);
-        void loadModelSettings(false).then(() => loadModelSettings(true));
+        if(!phone) void loadModelSettings(false).then(() => loadModelSettings(true));
       }
       return next;
     });
   };
 
   const handleStartNewDraft = (projectId: string | null = null) => {
+    setSidebar(false);
+    setOptions(false);
+    if (phone) {
+      phoneComposer.current++;
+      setSelectedAgent("Auto");
+      setChatMode(null);
+      setOverrides({});
+      setConfirmInterruptModal(false);
+      setTakeoverModal(null);
+    }
     setShowSettings(false);
     setIsDraftNew(true);
     setActiveSessionId(null);
     setDraftTitle("");
-    setDraftAllowed([...ALL_AGENTS]);
+    setDraftAllowed(phone ? phoneAgents : ALL_AGENTS);
     setDraftProjectId(projectId);
     setSendError(null);
     setPendingFiles([]);
     setInputText("");
   };
 
-  const handleSelectSession = (sessionId: string) => {
+  const [jump, setJump] = useState<TaskAlert | null>(null);
+  const desktopAlerts = useTaskAlerts(phone ? undefined : snapshot?.sessions, liveRuns.map(r => r.pending_approval?.request_id).join(","), target => {
+    setShowSettings(false);
+    setIsDraftNew(false);
+    setActiveSessionId(target.session);
+    setJump(target);
+  }, !!phone);
+  const alerts = phone ? {
+    ...desktopAlerts,
+    unread:mobileAlerts.filter(a=>phone.unread.includes(a.id)),
+    readAlert:(a:TaskAlert)=>phone.read(a.id),
+    readSession:(id:string)=>mobileAlerts.filter(a=>a.session===id&&phone.unread.includes(a.id)).forEach(a=>phone.read(a.id))
+  } : desktopAlerts;
+  useEffect(()=>{
+    if(!phone?.target || !mobileAlerts.length) return;
+    const item=mobileAlerts.find(a=>a.id===phone.target);
+    if(!item) return;
+    handleSelectSession(item.session, item);
+    phone.consumed();
+  },[phone?.target,mobileAlerts]);
+  useEffect(() => {
+    if (!jump || jump.session !== historyId || history?.id !== historyId || history.error) return;
+    const nodes = document.querySelectorAll<HTMLElement>("[data-alert-message],[data-alert-request],[data-alert-paused]");
+    if (revealAlert(jump, Array.from(nodes))) {
+      alerts.readAlert(jump);
+      setJump(null);
+    }
+  }, [jump, history, historyId, activeLiveRuns, activePausedTasks]);
+
+  function handleSelectSession(sessionId: string, notification?: TaskAlert) {
+    setSidebar(false);
+    setOptions(false);
+    if (phone && activeSessionId !== sessionId) {
+      phoneComposer.current++;
+      setSelectedAgent("Auto");
+      setChatMode(null);
+      setOverrides({});
+      setInputText("");
+      setPendingFiles([]);
+      setConfirmInterruptModal(false);
+      setTakeoverModal(null);
+    }
+    if (!notification) alerts.readSession(sessionId);
+    setJump(notification ?? null);
     setShowSettings(false);
     setIsDraftNew(false);
     setActiveSessionId(sessionId);
     setSendError(null);
-  };
+  }
 
   const handleToggleDraftAgent = (agent: AgentKind) => {
+    if (phone) setChatMode(null);
     setDraftAllowed((prev) => {
       if (prev.includes(agent)) {
         if (prev.length <= 1) return prev;
         return prev.filter((a) => a !== agent);
       }
-      return ALL_AGENTS.filter((a) => prev.includes(a) || a === agent);
+      return (phone ? phoneAgents : ALL_AGENTS).filter((a) => prev.includes(a) || a === agent);
     });
   };
 
@@ -819,6 +983,7 @@ export default function App() {
   const handlePickProjectFolder = async () => {
     setProjectError(null);
     try {
+      if(phone){setAddProjectModal({path:"",name:""});return}
       const picked = await invoke<string | null>("pick_folder");
       if (!picked) return;
       setAddProjectModal({
@@ -908,7 +1073,7 @@ export default function App() {
         sessionId: targetId,
       });
       setSnapshot(updated);
-      if (activeSessionId === targetId) {
+      if (!phone && activeSessionId === targetId) {
         if (updated.sessions.length > 0) {
           setActiveSessionId(updated.sessions[0].id);
           setIsDraftNew(false);
@@ -958,6 +1123,7 @@ export default function App() {
         : 50;
     const payload: AppConfig = {
       gmail_account: gmailAccount.trim(),
+      done_recipients: doneRecipients?.split(/[,，]/).map(s => s.trim()).filter(Boolean) ?? null,
       gmail_app_password: gmailPassword.trim(),
       deepseek_api_key: deepseekKey.trim(),
       poll_interval_secs: intervalNum,
@@ -970,14 +1136,11 @@ export default function App() {
     try {
       const updated = await invoke<AppSnapshot>("save_settings", {
         config: payload,
+        ...(phone ? {fields:target==="perm"?["permission_mode"]:[...edited.current]} : {}),
       });
       setSnapshot(updated);
-      setGmailAccount(updated.config.gmail_account ?? "");
-      setPollInterval(updated.config.poll_interval_secs);
-      setContextMaxMessages(updated.config.context_max_messages || 100);
-      setContextMaxKb(updated.config.context_max_kb || 200);
-      setContextQuotaPercent(updated.config.context_quota_percent || 50);
-      setPermissionMode(updated.config.permission_mode ?? "FullControl");
+      if(phone && target==="basic") edited.current.clear();
+      syncSettings(updated);
       if (target === "basic") {
         setSaveMessage("已保存");
         void loadModelSettings(true);
@@ -1000,7 +1163,7 @@ export default function App() {
   };
 
   const handleSelectPermissionMode = (mode: PermissionMode) => {
-    setPermissionMode(mode);
+    if(!phone) setPermissionMode(mode);
     void persistConfig(mode, "perm");
   };
 
@@ -1123,6 +1286,7 @@ export default function App() {
   };
 
   const addFilesToPending = async (files: FileList | File[]) => {
+    const composer = phoneComposer.current;
     const arr = Array.from(files);
     if (arr.length === 0) return;
     setSendError(null);
@@ -1131,6 +1295,7 @@ export default function App() {
     for (const file of arr) {
       try {
         const { base64, dataUrl } = await readFileAsBase64(file);
+        if (composer !== phoneComposer.current) return;
         const fallbackName =
           file.name && file.name.trim()
             ? file.name.trim()
@@ -1148,6 +1313,7 @@ export default function App() {
           preview_url: isImg ? dataUrl : undefined,
         });
       } catch (err) {
+        if (composer !== phoneComposer.current) return;
         setSendError(String(err));
       }
     }
@@ -1222,12 +1388,32 @@ export default function App() {
         activeLiveRuns.length > 0
     );
 
+  async function dictate() {
+    if (listening) return;
+    const composer = phoneComposer.current;
+    setListening(true);
+    setSendError(null);
+    try {
+      const words = await native<string>("voice_input");
+      if (words && composer === phoneComposer.current) setInputText(text=>text+words);
+    } catch (e) {
+      if (composer === phoneComposer.current) setSendError(String(e));
+    } finally { setListening(false); }
+  }
+
   const handleSendMessage = async () => {
+    if (phone && !phone.tasks) {
+      if (phone.ready) setOptions(true);
+      else phone.open(phone.canDispatch ? "dispatch" : "connection");
+      return;
+    }
+    const composer = phoneComposer.current;
     const trimmed = inputText.trim();
     if ((!trimmed && pendingFiles.length === 0) || sending) {
       return;
     }
     setSending(true);
+    if (phone) setReadingHistory(false);
     setSendError(null);
 
     const uploads: AttachmentUpload[] = pendingFiles.map((f) => ({
@@ -1243,10 +1429,20 @@ export default function App() {
         newSessionAllowedAgents: isDraftNew ? effectiveAllowedAgents : null,
         newSessionProjectId: isDraftNew ? draftProjectId : null,
         content: trimmed,
-        selectedAgent: selectedAgent,
+        selectedAgent: multiMode ? "All" : selectedAgent,
+        ...(phone && snapshot?.chat_options && selectedAgent && {
+          chatOptions: {
+            mode: multiMode ?? undefined,
+            selections: Object.fromEntries(effectiveAllowedAgents.filter(a=>overrides[a] &&
+              (multiMode ? phoneAgents.includes(a) : selectedAgent==="Auto" || selectedAgent===a))
+              .map(a=>[a,overrides[a]])),
+          },
+        }),
         attachments: uploads,
       });
       setSnapshot(result.snapshot);
+      // Write receipts omit live_runs. Keep other cards until get_snapshot refreshes them.
+      if (composer !== phoneComposer.current) return;
       if (isDraftNew) {
         setIsDraftNew(false);
         setActiveSessionId(result.session_id);
@@ -1255,9 +1451,10 @@ export default function App() {
           setCollapsedProjects((prev) => ({ ...prev, [draftProjectId]: false }));
         }
       }
-      setInputText("");
-      setPendingFiles([]);
+      setInputText(current => phone && current !== inputText ? current : "");
+      setPendingFiles(current => phone ? current.filter(file => !pendingFiles.includes(file)) : []);
     } catch (err) {
+      if (composer !== phoneComposer.current) return;
       const msg = String(err);
       setSendError(`发送失败: ${msg}`);
     } finally {
@@ -1311,6 +1508,7 @@ export default function App() {
       task,
       paused,
       agent: preferredAgent,
+      extra: "",
       model,
       effort: step?.effective_effort || step?.effort.toLowerCase() || defaultEffortForModel(cap, model),
     });
@@ -1329,7 +1527,7 @@ export default function App() {
       const cap = capabilities.find((c) => c.agent === agent);
       const nextModel = model ?? (agent === step?.agent ? step.model : selectionsDraft[agentDisplayName(agent)]?.model) ?? cap?.models[0] ?? "";
       const available = cap ? getAvailableEffortsForModel(cap, nextModel) : [];
-      const effort = available.includes(prev.effort) ? prev.effort : defaultEffortForModel(cap, nextModel);
+      const effort = (phone && !prev.effort) || available.includes(prev.effort) ? prev.effort : defaultEffortForModel(cap, nextModel);
       return { ...prev, agent, model: nextModel, effort };
     });
   };
@@ -1351,7 +1549,7 @@ export default function App() {
         agent: takeoverModal.agent,
         modelOverride: takeoverModal.model.trim() || null,
         effortOverride: takeoverModal.effort.trim() || null,
-        extraInstruction: null,
+        extraInstruction: phone ? takeoverModal.extra.trim() || null : null,
       });
       setSnapshot(updated);
       setTakeoverModal(null);
@@ -1375,6 +1573,7 @@ export default function App() {
     !snapshot.poller_status.includes("未配置");
 
   const renderSessionItem = (sess: Session, nested: boolean) => {
+    const unread = alerts.unread.filter(t => t.session === sess.id).length;
     const isSelected = !showSettings && !isDraftNew && activeSessionId === sess.id;
     const hasPendingApproval = liveRuns.some(
       (r) => r.session_id === sess.id && Boolean(r.pending_approval)
@@ -1395,7 +1594,10 @@ export default function App() {
           }
         }}
       >
+        {matches && sess.project_id && projectById[sess.project_id] &&
+          <small className="ag-project-name">{projectById[sess.project_id].name}</small>}
         <div className="ag-session-row1">
+          {unread > 0 && <span className="ag-approval-dot-tag">{unread} 未读</span>}
           <span className="ag-session-title" title={sess.title}>
             {sess.title}
           </span>
@@ -1448,7 +1650,7 @@ export default function App() {
                 setMoveSessionModal(sess);
               }}
             >
-              📁
+              {phone ? <Icon name="folder"/> : "📁"}
             </button>
             <button
               type="button"
@@ -1521,7 +1723,7 @@ export default function App() {
       const meta = MEMBER_META[msg.sender] ?? MEMBER_META.Muse;
       if (msg.is_status) {
         return (
-          <div key={msg.id} className="ag-status-line">
+          <div key={msg.id} data-alert-message={msg.id} className="ag-status-line">
             <span
               className="ag-status-badge"
               style={{
@@ -1551,6 +1753,7 @@ export default function App() {
       return (
         <div
           key={msg.id}
+          data-alert-message={msg.id}
           className={`ag-msg-row ${isMe ? "ag-msg-row-me" : ""}`}
         >
           {!isMe && (
@@ -1574,7 +1777,7 @@ export default function App() {
               {msg.is_queued && (
                 <span className="ag-queued-pill">[排队中]</span>
               )}
-              <span className="ag-msg-time">{msg.timestamp}</span>
+              <span className="ag-msg-time" title={msg.timestamp}>{phone ? formatShortTime(msg.timestamp) : msg.timestamp}</span>
             </div>
             {displayContent && (
               <div
@@ -1735,14 +1938,27 @@ export default function App() {
       );
     }), [showSettings, messages, expandedProcessMsgs, imageUrls, handleOpenFile]);
 
+  const takeoverCap = capabilities.find(c => c.agent === takeoverModal?.agent);
+  const takeoverModels = takeoverCap?.models ?? [];
+  const pausedStep = takeoverModal?.paused.task.steps[takeoverModal.paused.failed_step_pos];
+  const originalModel = pausedStep?.agent === takeoverModal?.agent ? pausedStep?.model ?? "" : "";
+
   return (
-    <div className="ag-shell">
+    <div {...swipe} className={phone?"ag-shell phone-workspace"+(!phone.tasks?" view-only":"")+(sidebar?" show-projects":""):"ag-shell"}>
+      {phone && <PhoneBar phone={phone} settings={showSettings} expanded={options}
+        title={activeSession?.title || "Harness"}
+        menu={openDrawer}
+        toggle={()=>showSettings ? handleToggleSettings() : phone.ready ? setOptions(!options) : phone.open("connection")}
+        create={()=>handleStartNewDraft()} />}
+      {phone&&syncError&&<div role="alert">{syncError} <button onClick={()=>{setShowSettings(false);setOptions(false);phone.open("connection")}}>查看连接</button></div>}
+      {phone && sidebar && <button className="phone-shade" aria-label="收起菜单" onClick={()=>setSidebar(false)} />}
       {/* Left Sidebar (Antigravity-inspired Projects + Conversations) */}
-      <aside className="ag-sidebar">
+      {(!phone || sidebar)&&<aside className="ag-sidebar" aria-label={phone?"侧边栏":undefined}>
         <div className="ag-sidebar-top">
           <div className="ag-brand">
             <span className="ag-brand-mark">H</span>
             <span className="ag-brand-name">Harness</span>
+            {phone && <button autoFocus className="phone-close" aria-label="关闭菜单" onClick={()=>setSidebar(false)}><Icon name="close"/></button>}
             {permissionMode === "AskApproval" && (
               <span
                 className="ag-perm-badge"
@@ -1762,9 +1978,22 @@ export default function App() {
             <span className="ag-plus">＋</span>
             <span>新建对话</span>
           </button>
+          {phone?.ready && <input type="search" className="phone-search" aria-label="搜索对话"
+            placeholder="搜索对话或项目" value={search} onChange={e=>setSearch(e.target.value)} />}
         </div>
 
-        <div className="ag-sidebar-scroll">
+        <div className="ag-sidebar-scroll" key={matches ? "search" : "browse"}
+          onScroll={phone && !matches ? event=>{
+            const {scrollTop,clientHeight,scrollHeight}=event.currentTarget;
+            if(scrollTop>0 && scrollTop+clientHeight>=scrollHeight-40 && visibleUncategorizedCount<uncategorizedSessions.length)
+              setVisibleUncategorizedCount(Math.min(visibleUncategorizedCount+10,uncategorizedSessions.length));
+          } : undefined}>
+          {matches ? <>
+            <div className="phone-results" role="status">{matches.length ? `找到 ${matches.length} 条对话` : "没有匹配的对话"}</div>
+            {matches.map(s => renderSessionItem(s, false))}
+          </> : <>
+          {phone && <PhoneLinks phone={phone} close={()=>setSidebar(false)} settings={showSettings} toggleSettings={handleToggleSettings}/>}
+          {(!phone || phone.ready) && <>
           {/* Projects Section */}
           <div className="ag-sidebar-section">
             <div className="ag-section-head">
@@ -1814,7 +2043,7 @@ export default function App() {
                         <span className="ag-project-chevron">
                           {isCollapsed ? "▸" : "▾"}
                         </span>
-                        <span className="ag-project-folder">📁</span>
+                        <span className="ag-project-folder">{phone ? <Icon name="folder"/> : "📁"}</span>
                         <span className="ag-project-name">{proj.name}</span>
                         <span className="ag-project-count">
                           {projSessions.length}
@@ -1873,7 +2102,7 @@ export default function App() {
               <span className="ag-section-label">会话列表</span>
               <span className="ag-section-count">{uncategorizedSessions.length}</span>
             </div>
-            <div className="ag-session-list" onScroll={(event) => {
+            <div className="ag-session-list" onScroll={phone ? undefined : (event) => {
               const { scrollTop, clientHeight, scrollHeight } = event.currentTarget;
               const previousTop = lastUncategorizedScrollTop.current;
               lastUncategorizedScrollTop.current = scrollTop;
@@ -1899,11 +2128,16 @@ export default function App() {
               ) : (
                 uncategorizedSessions.slice(0, visibleUncategorizedCount).map((sess) => renderSessionItem(sess, false))
               )}
+              {phone && visibleUncategorizedCount<uncategorizedSessions.length &&
+                <button type="button" className="ag-section-add-btn"
+                  onClick={()=>setVisibleUncategorizedCount(visibleUncategorizedCount+10)}>更多对话</button>}
             </div>
           </div>
+          </>}
+          </>}
         </div>
 
-        <div className="ag-sidebar-footer">
+        {(!phone || phone.ready) && <div className="ag-sidebar-footer">
           <div
             className="ag-poller-pill"
             title={
@@ -1928,12 +2162,12 @@ export default function App() {
             className={`ag-footer-settings-btn ${
               showSettings ? "ag-footer-settings-btn-active" : ""
             }`}
-            onClick={handleToggleSettings}
+            hidden={!!phone} onClick={handleToggleSettings}
           >
             {showSettings ? "返回对话" : "设置"}
           </button>
-        </div>
-      </aside>
+        </div>}
+      </aside>}
 
       {/* Main Workspace */}
       <div
@@ -1944,18 +2178,25 @@ export default function App() {
         onDrop={handleDrop}
       >
         {/* Top Bar */}
-        <header className="ag-topbar">
+        {phone && options && <button className="phone-shade options-shade" aria-label="收起派发选项" onClick={()=>setOptions(false)}/>}
+        <header className="ag-topbar" hidden={!!phone && !options}>
           <div className="ag-topbar-info">
+            {phone && options && <ChatOptions phone={phone} close={()=>setOptions(false)}
+              allowed={effectiveAllowedAgents} target={selectedAgent} mode={multiMode}
+              select={(agent,mode)=>{setSelectedAgent(agent);setChatMode(mode)}}
+              supported={!!snapshot?.chat_options} capabilities={capabilities} defaults={loadedSelections}
+              overrides={overrides} change={setOverrides} loading={loadingCaps}
+              error={modelSaveError} reload={()=>void loadModelSettings(true)}/>}
             {showSettings ? (
               <div className="ag-topbar-title">设置</div>
             ) : isDraftNew ? (
-              <div className="ag-draft-header">
+              <div className="ag-draft-header" hidden={!!phone && !phone.tasks}>
                 <input
                   type="text"
                   className="ag-draft-title-input"
                   value={draftTitle}
                   onChange={(e) => setDraftTitle(e.target.value)}
-                  placeholder="新对话标题（可空，默认取首条消息前 20 字）"
+                  placeholder={phone ? "对话标题（可选）" : "新对话标题（可空，默认取首条消息前 20 字）"}
                 />
                 <div className="ag-draft-project">
                   <span className="ag-draft-agents-label">项目：</span>
@@ -1976,7 +2217,7 @@ export default function App() {
                 </div>
                 <div className="ag-draft-agents">
                   <span className="ag-draft-agents-label">准入：</span>
-                  {ALL_AGENTS.map((a) => {
+                  {(phone ? phoneAgents : ALL_AGENTS).map((a) => {
                     const checked = draftAllowed.includes(a);
                     const meta = MEMBER_META[a];
                     return (
@@ -1984,8 +2225,9 @@ export default function App() {
                         key={a}
                         type="button"
                         className={`ag-agent-toggle ${checked ? "ag-agent-toggle-on" : ""}`}
+                        aria-pressed={checked}
                         style={
-                          checked
+                          checked && !phone
                             ? {
                                 borderColor: meta.color,
                                 color: meta.color,
@@ -2009,6 +2251,7 @@ export default function App() {
                 </h1>
                 <button
                   type="button"
+                  disabled={phone && !phone.tasks}
                   className={`ag-project-chip ${
                     activeSessionProject ? "ag-project-chip-bound" : ""
                   }`}
@@ -2063,7 +2306,7 @@ export default function App() {
           <button
             type="button"
             className="ag-btn-ghost"
-            onClick={handleToggleSettings}
+            hidden={!!phone} onClick={handleToggleSettings}
           >
             {showSettings ? "收起设置" : "设置"}
           </button>
@@ -2085,15 +2328,24 @@ export default function App() {
               </div>
               <form className="ag-card" onSubmit={handleSaveSettings}>
                 <div className="section-title">基础设置</div>
+                {phone&&<p>已保存的密码和密钥以圆点显示。保留圆点可沿用原值，输入新值可替换，清空可删除。</p>}
+                <label><input type="checkbox" checked={phone?phone.alerts:alerts.enabled}
+                  onChange={e => phone?phone.notify(e.target.checked):alerts.toggle(e.target.checked)} /> 任务系统通知和未读角标</label>
                 <div className="form-row">
                   <label htmlFor="gmail-account">Gmail 账号</label>
                   <input
                     id="gmail-account"
                     type="email"
                     value={gmailAccount}
-                    onChange={(e) => setGmailAccount(e.target.value)}
+                    onChange={(e) => { if(phone) edited.current.add("gmail_account"); setGmailAccount(e.target.value); }}
                     placeholder="you@gmail.com"
                   />
+                </div>
+                <div className="form-row">
+                  <label htmlFor="done-recipients">DONE 收件人</label>
+                  <input id="done-recipients" value={doneRecipients ?? ""}
+                    onChange={e => { if(phone) edited.current.add("done_recipients"); setDoneRecipients(e.target.value); }}
+                    placeholder="多个邮箱用逗号分隔，留空按原邮件回复" />
                 </div>
                 <div className="form-row">
                   <label htmlFor="gmail-pw">Gmail 应用专用密码</label>
@@ -2101,7 +2353,7 @@ export default function App() {
                     id="gmail-pw"
                     type="password"
                     value={gmailPassword}
-                    onChange={(e) => setGmailPassword(e.target.value)}
+                    onChange={(e) => { if(phone) edited.current.add("gmail_app_password"); setGmailPassword(e.target.value); }}
                     placeholder="16 位应用专用密码"
                   />
                 </div>
@@ -2111,7 +2363,7 @@ export default function App() {
                     id="ds-key"
                     type="password"
                     value={deepseekKey}
-                    onChange={(e) => setDeepseekKey(e.target.value)}
+                    onChange={(e) => { if(phone) edited.current.add("deepseek_api_key"); setDeepseekKey(e.target.value); }}
                     placeholder="sk-..."
                   />
                 </div>
@@ -2122,7 +2374,7 @@ export default function App() {
                     type="number"
                     min={5}
                     value={pollInterval}
-                    onChange={(e) => setPollInterval(Number(e.target.value))}
+                    onChange={(e) => { if(phone) edited.current.add("poll_interval_secs"); setPollInterval(Number(e.target.value)); }}
                   />
                 </div>
                 <div className="form-row">
@@ -2133,7 +2385,7 @@ export default function App() {
                     min={10}
                     max={1000}
                     value={contextMaxMessages}
-                    onChange={(e) => setContextMaxMessages(Number(e.target.value))}
+                    onChange={(e) => { if(phone) edited.current.add("context_max_messages"); setContextMaxMessages(Number(e.target.value)); }}
                   />
                 </div>
                 <div className="form-row">
@@ -2144,7 +2396,7 @@ export default function App() {
                     min={16}
                     max={300}
                     value={contextMaxKb}
-                    onChange={(e) => setContextMaxKb(Number(e.target.value))}
+                    onChange={(e) => { if(phone) edited.current.add("context_max_kb"); setContextMaxKb(Number(e.target.value)); }}
                   />
                 </div>
                 <div className="form-row">
@@ -2155,7 +2407,7 @@ export default function App() {
                     min={5}
                     max={90}
                     value={contextQuotaPercent}
-                    onChange={(e) => setContextQuotaPercent(Number(e.target.value))}
+                    onChange={(e) => { if(phone) edited.current.add("context_quota_percent"); setContextQuotaPercent(Number(e.target.value)); }}
                   />
                 </div>
                 <div className="form-actions">
@@ -2166,8 +2418,8 @@ export default function App() {
                 </div>
               </form>
 
-              <MobileAccessSettings />
-              <CodexAccountsSettings />
+              <MobileAccessSettings remoteInvoke={phone?.invoke} canPair={phone?.tasks}/>
+              <CodexAccountsSettings remoteInvoke={phone?.invoke}/>
 
               {/* Global Permission Settings Card */}
               <div className="ag-card">
@@ -2394,7 +2646,7 @@ export default function App() {
                   </div>
 
                   <div className="router-config-head" style={{ marginTop: 10 }}>
-                    <span className="router-config-title">邮件解析兜底（DeepSeek）</span>
+                    <span className="router-config-title">邮件语义理解（DeepSeek）</span>
                     <label className="router-toggle-label">
                       <input
                         type="checkbox"
@@ -2403,8 +2655,8 @@ export default function App() {
                       />
                       <span>
                         {llmParserFallbackDraft
-                          ? "已开启（规则解析成功不调模型；仅规则失败时用模型读懂邮件并严格校验）"
-                          : "已关闭（仅使用规则解析，失败时直接提示）"}
+                          ? "开启：仅不含会话、项目、模型、自由返回文件路径、任务、步骤、要求等自由字段的纯封闭接手控制单在本地零调用解析，其余交 DeepSeek 理解"
+                          : "关闭：纯协议模式，仅按明写协议与匹配当前缺项的单字段定点补正，不解析自由文本或字段内存查说明" }
                       </span>
                     </label>
                   </div>
@@ -2538,9 +2790,21 @@ export default function App() {
         ) : (
           <>
             {/* Conversation Stream */}
-            <main className="ag-stream">
+            <main className="ag-stream" onScroll={phone ? e => {
+              const {scrollHeight, scrollTop, clientHeight} = e.currentTarget;
+              setReadingHistory(scrollHeight - scrollTop - clientHeight > 64);
+            } : undefined} onClick={() => {
+              if (historyId && alerts.unread.length) alerts.readSession(historyId);
+            }}>
               <div className="ag-stream-inner">
-                {isDraftNew ? (
+                {isDraftNew && phone ? (
+                  <div className="phone-welcome">
+                    <h1>今天想做点什么？</h1>
+                    {phone.notice && <p role="status">{phone.notice}</p>}
+                    {!phone.ready && <button onClick={()=>phone.open(phone.canDispatch?"dispatch":"connection")}>
+                      {phone.canDispatch ? "新建派发" : "连接桌面端"}</button>}
+                  </div>
+                ) : isDraftNew ? (
                   <div className="ag-welcome">
                     <div className="ag-welcome-mark">H</div>
                     <h2>开始一段新对话</h2>
@@ -2629,7 +2893,7 @@ export default function App() {
 
                             {/* Interactive Approval Prompt inside Chat */}
                             {pending && (
-                              <div className="ag-approval-box">
+                              <div className="ag-approval-box" data-alert-request={pending.request_id}>
                                 <div className="ag-approval-head">
                                   <span className="ag-approval-pill">权限申请</span>
                                   <span className="ag-approval-summary">
@@ -2689,7 +2953,7 @@ export default function App() {
                       const failedStep = paused.task.steps[paused.failed_step_pos];
                       const remainingSteps = remainingPausedSteps(paused);
                       return (
-                        <div key={task.task_id} className="ag-paused-card">
+                        <div key={task.task_id} data-alert-paused={task.task_id} className="ag-paused-card">
                           <div className="ag-paused-head">
                             <div className="ag-paused-head-left">
                               <span className="ag-paused-pill">{quotaWaitLabel(wait)}</span>
@@ -2763,7 +3027,25 @@ export default function App() {
             </main>
 
             {/* Floating Antigravity-style Composer */}
-            <footer className="ag-composer-wrap">
+            <footer className="ag-composer-wrap" onMouseDown={phone ? e=>{
+              // Don't bring back the tab bar between pointer down and click.
+              if ((e.target as Element).closest("button") && document.activeElement?.matches(".ag-textarea")) e.preventDefault();
+            } : undefined} onClickCapture={phone ? e=>{
+              if ((e.target as Element).closest("button:not(.ag-send-btn)") && document.activeElement instanceof HTMLTextAreaElement)
+                document.activeElement.blur();
+            } : undefined}>
+              {phone && <>
+                {readingHistory && <button className="phone-jump" aria-label="回到最新消息"
+                  onClick={()=>setReadingHistory(false)}><Icon name="down"/></button>}
+                {phone.ready && !phone.tasks && <button className="phone-enable" onClick={()=>setOptions(true)}>
+                  <Icon name="desktop"/>首次派发需电脑授权，查看步骤 ›</button>}
+                {phone.tasks && isActiveSessionRunning && <div className="phone-running">
+                  <span>{selectedAgent===null ? "正在执行" : "执行中 · 发送新要求将打断当前步骤"}</span>
+                  <button disabled={interrupting} onClick={()=>setConfirmInterruptModal(true)}>
+                    <Icon name="stop"/>{interrupting?"打断中…":"打断"}</button>
+                </div>}
+                {sendError && <div className="send-error" role="alert">{sendError}</div>}
+              </>}
               <div className="ag-composer-box">
                 {pendingFiles.length > 0 && (
                   <div className="ag-pending-strip">
@@ -2805,12 +3087,14 @@ export default function App() {
 
                 <textarea
                   className="ag-textarea"
-                  rows={2}
+                  rows={phone ? 1 : 2}
+                  aria-label={phone ? "派发内容" : undefined}
                   value={inputText}
                   onChange={(e) => setInputText(e.target.value)}
-                  onKeyDown={handleInputKeyDown}
+                  onKeyDown={phone ? undefined : handleInputKeyDown}
                   onPaste={handlePaste}
-                  placeholder={
+                  placeholder={phone ? (listening ? "正在听…" : selectedAgent === null ? "仅记录消息" :
+                    isDraftNew ? "给 Harness 发消息" : isActiveSessionRunning ? "加入新要求" : "继续对话") :
                     selectedAgent === "Auto"
                       ? "输入消息，自动路由给本会话内最合适的准入 Agent（Enter 发送，Shift+Enter 换行，Ctrl+V 粘贴图片）"
                       : selectedAgent
@@ -2833,13 +3117,22 @@ export default function App() {
                     <button
                       type="button"
                       className="ag-attach-btn"
+                      aria-label={phone ? "添加图片或文件" : undefined}
                       title="添加图片或文件"
                       onClick={() => fileInputRef.current?.click()}
                     >
-                      📎 附件
+                      {phone ? <Icon name="add"/> : "📎 附件"}
                     </button>
+                    {phone?.tasks && <div className="phone-tools">
+                      <button aria-label="派发设置" onClick={()=>setOptions(true)}>
+                        <span>{dispatchLabel}</span><Icon name="down"/></button>
+                      <button aria-label="选择项目" title={composerProject || "选择项目"}
+                        onClick={()=>activeSession?setMoveSessionModal(activeSession):setOptions(true)}>
+                        <Icon name="folder"/><span>{composerProject || "项目"}</span>
+                      </button>
+                    </div>}
 
-                    <div className="ag-picker-group">
+                    {!phone && <div className="ag-picker-group">
                       <button
                         type="button"
                         className={`ag-pill-btn ${
@@ -2870,11 +3163,11 @@ export default function App() {
                           {agentDisplayName(a)}
                         </button>
                       ))}
-                    </div>
+                    </div>}
                   </div>
 
                   <div className="ag-toolbar-right">
-                    {sendError ? (
+                    {!phone && (sendError ? (
                       <span className="send-error">{sendError}</span>
                     ) : (
                       isActiveSessionRunning &&
@@ -2883,8 +3176,8 @@ export default function App() {
                           发送将打断当前步骤并立即执行
                         </span>
                       )
-                    )}
-                    {isActiveSessionRunning && (
+                    ))}
+                    {!phone && isActiveSessionRunning && (
                       <button
                         type="button"
                         className="ag-interrupt-btn"
@@ -2895,21 +3188,27 @@ export default function App() {
                         {interrupting ? "打断中..." : "打断"}
                       </button>
                     )}
+                    {phone && <button className="phone-mic" aria-label="语音输入" disabled={listening || sending}
+                      onClick={()=>void dictate()}><Icon name="mic"/></button>}
                     <button
                       type="button"
                       className="ag-send-btn"
+                      aria-label={phone ? (sending ? "发送中" : "发送") : undefined}
                       disabled={
-                        sending ||
+                        sending || listening ||
                         (!inputText.trim() && pendingFiles.length === 0)
                       }
                       onClick={() => void handleSendMessage()}
                     >
-                      {sending ? "发送中..." : "发送"}
+                      {phone ? (sending ? "…" : <Icon name="send"/>) : sending ? "发送中..." : "发送"}
                     </button>
                   </div>
                 </div>
               </div>
             </footer>
+            {phone && (phone.canList || phone.canView) && <PhoneNav current="home" canList={phone.canList}
+              canDispatch={phone.canDispatch} canView={phone.canView} unread={phone.unread.length}
+              onOpen={page=>{ if(page!=="home") phone.open(page); else setReadingHistory(false); }}/>}
           </>
         )}
 
@@ -2955,9 +3254,11 @@ export default function App() {
             onSubmit={handleConfirmAddProject}
           >
             <div className="ag-modal-title">添加项目</div>
-            <div className="ag-modal-path" title={addProjectModal.path}>
+            {phone?<label className="ag-modal-field">电脑文件夹绝对路径
+              <input value={addProjectModal.path} onChange={e=>setAddProjectModal({...addProjectModal,path:e.target.value})}/>
+            </label>:<div className="ag-modal-path" title={addProjectModal.path}>
               📁 {addProjectModal.path}
-            </div>
+            </div>}
             <div className="ag-modal-field">
               <label htmlFor="proj-name-input">项目名称</label>
               <input
@@ -3187,7 +3488,7 @@ export default function App() {
               {takeoverModal.paused.task.steps[
                 takeoverModal.paused.failed_step_pos
               ]?.index ?? takeoverModal.paused.failed_step_pos + 1}{" "}
-              的 Agent（将在当前会话上下文中继续完成，随后按原 DISPATCH 顺序独立执行剩余步骤并发送 DONE）。
+              {phone ? "的执行者，接着当前会话继续。" : "的 Agent（将在当前会话上下文中继续完成，随后按原 DISPATCH 顺序独立执行剩余步骤并发送 DONE）。"}
             </p>
             <div className="ag-modal-field">
               <label>选择接手 Agent</label>
@@ -3222,6 +3523,14 @@ export default function App() {
             </div>
             <div className="ag-modal-field">
               <label htmlFor="takeover-model-input">模型</label>
+              {phone ? (
+                <select id="takeover-model-input" value={takeoverModal.model}
+                  onChange={e => changeTakeoverConfig(takeoverModal.agent, e.target.value)}>
+                  <option value="">沿用原步骤或电脑默认模型</option>
+                  {Array.from(new Set([originalModel, takeoverModal.model, ...takeoverModels])).filter(Boolean)
+                    .map(model => <option key={model} value={model}>{model}</option>)}
+                </select>
+              ) : <>
               <input
                 id="takeover-model-input"
                 type="text"
@@ -3230,8 +3539,9 @@ export default function App() {
                 onChange={(e) => changeTakeoverConfig(takeoverModal.agent, e.target.value)}
               />
               <datalist id="takeover-models">
-                {(capabilities.find((c) => c.agent === takeoverModal.agent)?.models ?? []).map((model) => <option key={model} value={model} />)}
+                {takeoverModels.map((model) => <option key={model} value={model} />)}
               </datalist>
+              </>}
             </div>
             <div className="ag-modal-field">
               <label htmlFor="takeover-effort-input">推理强度（可选）</label>
@@ -3245,9 +3555,14 @@ export default function App() {
                 }
               >
                 <option value="">沿用原步骤强度</option>
-                {(capabilities.find((c) => c.agent === takeoverModal.agent)?.model_efforts?.[takeoverModal.model] ?? []).map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+                {(takeoverCap?.model_efforts?.[takeoverModal.model] ?? []).map((effort) => <option key={effort} value={effort}>{effort}</option>)}
               </select>
             </div>
+            {phone && <div className="ag-modal-field">
+              <label htmlFor="takeover-extra">补充要求（可选）</label>
+              <textarea id="takeover-extra" rows={3} value={takeoverModal.extra}
+                onChange={e=>setTakeoverModal({...takeoverModal, extra:e.target.value})}/>
+            </div>}
             <div className="ag-modal-actions" style={{ marginTop: 14 }}>
               <button
                 type="button"
