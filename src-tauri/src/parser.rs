@@ -1338,8 +1338,10 @@ mod tests {
         assert_eq!(task.steps[0].model, gemini_expected_model);
         assert!(task.steps[0].auto_routed);
 
-        assert_eq!(task.steps[1].agent, AgentKind::DeepSeek);
-        assert!(task.steps[1].model.is_some());
+        // A legacy reasoning keyword must not admit a disabled executor.
+        assert_eq!(task.steps[1].agent, AgentKind::Gemini);
+        assert_eq!(task.steps[1].model, gemini_expected_model);
+        assert_eq!(task.steps[1].explicit_effort.as_deref(), Some("high"));
         assert!(task.steps[1].auto_routed);
 
         assert_eq!(task.steps[2].agent, AgentKind::Gpt);
