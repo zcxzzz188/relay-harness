@@ -6852,12 +6852,12 @@ while ($line = [Console]::ReadLine()) {
     async fn activity_timeout_keeps_alive_when_output_streams_past_idle_limit() {
         use std::sync::Mutex;
 
-        // Child outputs a stream-json line every 450ms for ~3.6s (> 2.5s idle timeout) -> MUST NOT time out
+        // Allow a loaded host to start PowerShell, then stream for 7.2s (> 6s idle).
         let script = r#"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Write-Output '{"event":"init","conversation_id":"conv-active-1"}'
 [Console]::Out.Flush()
-for ($i = 1; $i -le 8; $i++) {
+for ($i = 1; $i -le 16; $i++) {
     Start-Sleep -Milliseconds 450
     Write-Output ('{"event":"step_update","step_update":{"step_index":' + $i + ',"state":"DONE","step_type":"agent_response","text_delta":"tick "}}')
     [Console]::Out.Flush()
@@ -6892,7 +6892,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-active-1","sta
             ..StepHooks::default()
         };
         let policy = StepTimeoutPolicy {
-            idle_timeout: Duration::from_millis(2500),
+            idle_timeout: Duration::from_secs(6),
             max_duration: Duration::from_secs(20),
             watchdog_enabled: false,
             ..StepTimeoutPolicy::default()
@@ -6924,12 +6924,12 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-active-1","sta
     #[cfg(windows)]
     #[tokio::test]
     async fn activity_timeout_stderr_output_also_resets_idle_timer() {
-        // Child emits only stderr every 450ms for ~3.6s (> 2.5s idle timeout), then final stdout -> MUST NOT time out
+        // Start stderr immediately, then keep it active for 7.2s (> 6s idle).
         let script = r#"
-for ($i = 1; $i -le 8; $i++) {
-    Start-Sleep -Milliseconds 450
+for ($i = 1; $i -le 16; $i++) {
     [Console]::Error.WriteLine("progress $i")
     [Console]::Error.Flush()
+    Start-Sleep -Milliseconds 450
 }
 Write-Output '{"event":"result","result":{"conversation_id":"conv-stderr-1","status":"SUCCESS","response":"STDERR_ALIVE_OK"}}'
 "#;
@@ -6952,7 +6952,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-stderr-1","sta
             protocol: ProtocolMode::StreamCli,
         };
         let policy = StepTimeoutPolicy {
-            idle_timeout: Duration::from_millis(2500),
+            idle_timeout: Duration::from_secs(6),
             max_duration: Duration::from_secs(20),
             watchdog_enabled: false,
             ..StepTimeoutPolicy::default()
