@@ -1,6 +1,8 @@
-import type { AgentCapability, AgentModelSelection } from "./types";
+import type { AgentCapability, AgentKind, AgentModelSelection } from "./types";
 
 type Selections = Record<string, AgentModelSelection>;
+export const PROTOCOL_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export type TakeoverQueryStatus = "idle" | "loading" | "ready" | "error";
 
 export function settingsEfforts(cap: AgentCapability, model: string): string[] {
   const name = model.trim();
@@ -8,6 +10,73 @@ export function settingsEfforts(cap: AgentCapability, model: string): string[] {
   // Match the phone editor. A partial table does not grant levels to other models.
   if (Object.keys(table).length === 0 && cap.models.includes(name)) return cap.efforts;
   return Array.isArray(table[name]) ? table[name] : [];
+}
+
+export function takeoverLiveModels(cap: AgentCapability | undefined): string[] {
+  if (!cap?.queried_live) return [];
+  return Array.from(new Set(cap.models.map((m) => m.trim()).filter(Boolean)));
+}
+
+export function takeoverLiveEfforts(cap: AgentCapability | undefined, model: string): string[] {
+  if (!cap?.queried_live) return [];
+  const allowed: readonly string[] = cap.agent === "DeepSeek" ? ["none", ...PROTOCOL_EFFORTS] : PROTOCOL_EFFORTS;
+  return settingsEfforts(cap, model).filter((e) => allowed.includes(e));
+}
+
+export function pickTakeoverDefaultEffort(cap: AgentCapability | undefined, model: string): string {
+  const available = takeoverLiveEfforts(cap, model);
+  if (!available.length) return "";
+  const preferred = cap?.model_default_efforts?.[model.trim()];
+  if (preferred && available.includes(preferred)) return preferred;
+  return available.find((e) => e === "medium") || available[0] || "";
+}
+
+export function takeoverQueryNotice(
+  agentLabel: string,
+  cap: AgentCapability | undefined,
+  status: TakeoverQueryStatus,
+  error: string | null,
+): { kind: "info" | "error"; text: string } | null {
+  if (status === "loading") {
+    return { kind: "info", text: "正在实时查询 GPT 与 Gemini 实际可用模型与推理强度…" };
+  }
+  if (status === "error") {
+    return {
+      kind: "error",
+      text: `实时查询模型失败：${error || "请检查桌面与网络状态"}。可点击“刷新模型”重试。`,
+    };
+  }
+  if (status === "ready") {
+    if (!cap || !cap.queried_live || takeoverLiveModels(cap).length === 0) {
+      const reason = cap?.note?.trim();
+      return {
+        kind: "error",
+        text: reason
+          ? `未能实时查询到 ${agentLabel} 可用模型：${reason}。请点击“刷新模型”重试。`
+          : `未能实时查询到 ${agentLabel} 可用模型，请点击“刷新模型”重试。`,
+      };
+    }
+  }
+  return null;
+}
+
+export function takeoverOtherAgentsNotice(
+  allowedAgents: AgentKind[],
+  currentAgent: AgentKind,
+  caps: AgentCapability[],
+  status: TakeoverQueryStatus,
+): string | null {
+  if (status !== "ready") return null;
+  const missing: string[] = [];
+  for (const agent of allowedAgents) {
+    if (agent === currentAgent || (agent !== "Gpt" && agent !== "Gemini")) continue;
+    const cap = caps.find((c) => c.agent === agent);
+    if (!cap || !cap.queried_live || takeoverLiveModels(cap).length === 0) {
+      missing.push(agent === "Gpt" ? "GPT" : "Gemini");
+    }
+  }
+  if (!missing.length) return null;
+  return `提示：${missing.join("、")} 暂未实时查到可用模型，切换后可查看原因并点击“刷新模型”重试。`;
 }
 
 export function buildEditableSelections(caps: AgentCapability[], stored: Selections): Selections {

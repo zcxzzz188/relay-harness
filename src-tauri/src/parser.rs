@@ -890,7 +890,7 @@ pub fn parse_dispatch_body(
         .unwrap_or("")
         .to_string();
 
-    Ok(DispatchTask {
+    let task = DispatchTask {
         task_id,
         description,
         mode,
@@ -911,7 +911,156 @@ pub fn parse_dispatch_body(
         dispatch_attachment_total_count: 0,
         send_mode,
         takeover,
-    })
+    };
+    validate_ultra_subagent_policy(&task)?;
+    Ok(task)
+}
+
+/// Detect whether free-form instruction/requirement text actively requests spawning or using
+/// subagents/multi-agent workers (while allowing clauses that explicitly forbid/disable them).
+pub fn requests_subagent_in_text(text: &str) -> bool {
+    const SUBAGENT_TERMS: &[&str] = &[
+        "子智能体",
+        "子代理",
+        "subagent",
+        "sub-agent",
+        "sub_agent",
+        "multi-agent",
+        "multi_agent",
+        "multiagent",
+        "invoke_subagent",
+        "define_subagent",
+        "spawn_agent",
+        "spawn agent",
+        "fork agent",
+    ];
+    const NEGATION_TERMS: &[&str] = &[
+        "禁止",
+        "严禁",
+        "不得",
+        "不要",
+        "不可",
+        "不能",
+        "不许",
+        "不应",
+        "禁用",
+        "关闭",
+        "取消",
+        "不开启",
+        "不开",
+        "不用",
+        "不使用",
+        "不派生",
+        "不调用",
+        "禁子智能体",
+        "无子智能体",
+        "禁开子智能体",
+        "no subagent",
+        "no sub-agent",
+        "no sub_agent",
+        "no multi-agent",
+        "disable",
+        "forbid",
+        "ban ",
+        "banned",
+        "prohibit",
+        "never ",
+        "do not ",
+        "don't ",
+        "without ",
+        "avoid ",
+        "disallow",
+    ];
+    const POSITIVE_TERMS: &[&str] = &[
+        "开启",
+        "开",
+        "启用",
+        "使用",
+        "用",
+        "派生",
+        "拉起",
+        "拆分",
+        "调用",
+        "启动",
+        "创建",
+        "并行",
+        "分工",
+        "协同",
+        "invoke_subagent",
+        "define_subagent",
+        "spawn",
+        "fork",
+        "enable",
+        "use ",
+        "launch",
+        "create ",
+        "run ",
+        "delegate",
+    ];
+
+    for clause in text.split(['\n', '\r', '。', '；', ';', '！', '!', '？', '?', '，', ',']) {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !SUBAGENT_TERMS.iter().any(|kw| lower.contains(kw)) {
+            continue;
+        }
+        if NEGATION_TERMS.iter().any(|neg| lower.contains(neg)) {
+            continue;
+        }
+        if POSITIVE_TERMS.iter().any(|pos| lower.contains(pos)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate a single step (or takeover step) against the rule:
+/// `ultra` effort steps must NOT request spawning/using subagents.
+pub fn validate_ultra_step_subagent_policy(
+    step_index: usize,
+    effective_effort: Option<&str>,
+    effort: EffortLevel,
+    texts: &[&str],
+) -> Result<(), String> {
+    let resolved = effective_effort.unwrap_or_else(|| effort.as_cli_str()).trim();
+    if !resolved.eq_ignore_ascii_case("ultra") {
+        return Ok(());
+    }
+    if texts.iter().any(|t| requests_subagent_in_text(t)) {
+        return Err(format!(
+            "DISPATCH 校验失败：步骤 {step_index} 为 ultra 档位，禁止开启或使用子智能体（subagent）"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an entire DISPATCH task (all steps + email takeover) against the `ultra` no-subagent rule.
+pub fn validate_ultra_subagent_policy(task: &DispatchTask) -> Result<(), String> {
+    for step in &task.steps {
+        validate_ultra_step_subagent_policy(
+            step.index,
+            step.effective_effort.as_deref(),
+            step.effort,
+            &[&step.instruction, &task.requirements],
+        )?;
+    }
+    if let Some(takeover) = &task.takeover {
+        if takeover
+            .effort
+            .as_deref()
+            .is_some_and(|e| e.trim().eq_ignore_ascii_case("ultra"))
+            && requests_subagent_in_text(&task.requirements)
+        {
+            return Err(format!(
+                "DISPATCH 校验失败：接手步骤 {} 为 ultra 档位，禁止开启或使用子智能体（subagent）",
+                takeover.step_index
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Parse optional `返回文件` field text supporting:
@@ -1347,5 +1496,63 @@ mod tests {
             extract_session_name_hint("任务编号：T099\n会话：以撒联机开发\n步骤：\n坏格式"),
             Some("以撒联机开发".to_string())
         );
+    }
+
+    #[test]
+    fn ultra_step_rejects_subagent_requests_but_allows_ban_and_non_ultra() {
+        // 1. Ultra step requesting subagent in instruction -> rejected
+        let err = parse_dispatch_body(
+            "任务编号：T950\n步骤：\n1. GPT：开启子智能体并行分析代码，模型：gpt-6.3-astra，推理强度：ultra",
+            Some("T950"),
+            None,
+            "m950",
+        )
+        .unwrap_err();
+        assert!(err.contains("ultra") && err.contains("子智能体"), "got: {err}");
+
+        // 2. Ultra step requesting subagent in requirements -> rejected
+        let err = parse_dispatch_body(
+            "任务编号：T951\n步骤：\n1. GPT：排查故障，模型：gpt-6.3-astra，推理强度：ultra\n要求：请 spawn subagent 分模块检查",
+            Some("T951"),
+            None,
+            "m951",
+        )
+        .unwrap_err();
+        assert!(err.contains("ultra") && err.contains("subagent"), "got: {err}");
+
+        // 3. Ultra takeover requesting subagent in requirements -> rejected
+        let err = parse_dispatch_body(
+            "任务编号：T952\n操作：接手\n接手步骤：1\n接手Agent：GPT\n推理强度：ultra\n要求：使用 subagent 并行收尾",
+            Some("T952"),
+            None,
+            "m952",
+        )
+        .unwrap_err();
+        assert!(err.contains("ultra") && err.contains("子智能体"), "got: {err}");
+
+        // 4. Ultra step explicitly forbidding subagents -> allowed
+        let ok = parse_dispatch_body(
+            "任务编号：T953\n步骤：\n1. GPT：排查故障，模型：gpt-6.3-astra，推理强度：ultra\n要求：ultra 步骤禁止开子智能体，禁用 subagent",
+            Some("T953"),
+            None,
+            "m953",
+        )
+        .expect("explicit ban wording in ultra task must pass validation");
+        assert!(ok.steps[0].is_ultra_effort());
+
+        // 5. Non-ultra step mentioning subagent -> allowed
+        let non_ultra = parse_dispatch_body(
+            "任务编号：T954\n步骤：\n1. GPT：开子智能体分析，模型：gpt-6.3-astra，推理强度：high",
+            Some("T954"),
+            None,
+            "m954",
+        )
+        .expect("non-ultra step should not be blocked by ultra subagent validator");
+        assert!(!non_ultra.steps[0].is_ultra_effort());
+
+        // 6. Clause-level mixed negation + positive request -> rejected
+        assert!(requests_subagent_in_text("禁止用旧脚本，改用 subagent 并行跑"));
+        assert!(!requests_subagent_in_text("不要使用 subagent，主线程完成"));
+        assert!(!requests_subagent_in_text("落实 ultra 禁子智能体规则"));
     }
 }

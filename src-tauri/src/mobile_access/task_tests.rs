@@ -360,7 +360,7 @@ fn pause_reasons_survive_reload_without_exposing_failure_details() {
         check(&denied, "paused", "暂停原因待确认，请回桌面核实");
     }
     crate::quota::on_restart(&mut db.tasks[0]);
-    check(&db, "quota", "额度不足");
+    check(&db, "quota", "额度耗尽");
     let mut restarted: PersistedState =
         serde_json::from_value(serde_json::to_value(&db).unwrap()).unwrap();
     assert!(crate::quota::stop(
@@ -659,6 +659,32 @@ fn live_paused_and_quota_hide_internal_context() {
         json!({"checking":true,"reset":200,"next":230})
     );
     assert!(!detail.to_string().contains("DO_NOT_SEND"));
+
+    // Gemini quota wait exposes the same unified mobile status, note, and quota fields.
+    let mut gemini_task = dispatch("first");
+    gemini_task.steps[0].agent = AgentKind::Gemini;
+    gemini_task.steps[0].model = Some("gemini-4-neon".into());
+    db.sessions[0].allowed_agents = vec![AgentKind::Gemini];
+    let paused = db.tasks[0].paused_state.as_mut().unwrap();
+    paused.task = gemini_task;
+    paused.failed_agent = AgentKind::Gemini;
+    paused.quota_wait = Some(crate::quota::QuotaWait::new_for_pool(
+        "DO_NOT_SEND".into(),
+        crate::usage::GEMINI_MODELS_POOL.into(),
+        Some("DO_NOT_SEND".into()),
+        100,
+        Some(200),
+        false,
+        0,
+    ));
+    let gemini_detail = rows(&db, &[], &[])[0].view(&AppConfig::default(), "示例", true);
+    assert_eq!(gemini_detail["status"], "quota");
+    assert_eq!(gemini_detail["note"], "第 1 步 · Gemini · 额度耗尽");
+    assert_eq!(
+        gemini_detail["quota"],
+        json!({"checking":false,"reset":200,"next":230})
+    );
+    assert!(!gemini_detail.to_string().contains("DO_NOT_SEND"));
 }
 
 #[test]

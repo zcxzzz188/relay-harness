@@ -70,6 +70,9 @@ pub(crate) struct Receipt {
     pub(crate) code: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) settings_at: Option<i64>,
+    // A service epoch is process-local. Recovery never resumes accepted queries.
+    #[serde(skip)]
+    pub(crate) usage_epoch: Option<crate::mobile_access::ServiceEpoch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) order: Option<Vec<String>>,
 }
@@ -83,6 +86,7 @@ impl Receipt {
             reason: "已受理，正在处理".into(),
             code: 202,
             settings_at: Some(at),
+            usage_epoch: None,
             order: None,
         }
     }
@@ -276,9 +280,19 @@ fn actions(r: &TaskRecord, s: &Session) -> Vec<&'static str> {
 pub fn describe(data: &mut Value, r: &TaskRecord, s: &Session, cfg: &AppConfig) {
     data["revision"] = json!(revision(r, s));
     data["expected"] = json!(expected(r));
-    data["allowed"] = json!(normalize_allowed_agents(Some(s.allowed_agents.clone())));
+    let allowed = session_participants(s);
+    data["allowed"] = json!(allowed);
     if data["status"] != "unknown" && data["status"] != "completed" {
-        data["actions"] = json!(actions(r, s));
+        // Pending configurations need both verbs so an invalid saved model can
+        // be replaced. Phones group them under the same serial checkpoint.
+        let mut visible = actions(r,s);
+        if r.paused_state.as_ref().is_some_and(|p| p.task.mode == ExecutionMode::Serial)
+            && visible.contains(&"resume") && visible.contains(&"takeover") {
+            let pending=r.batches.last().is_some_and(|b| b.control.pending_takeover.is_some());
+            if !pending { visible.retain(|v| *v != "resume"); }
+        }
+        if allowed.is_empty() { visible.retain(|v| !matches!(*v,"takeover"|"resume")); }
+        data["actions"] = json!(visible);
     }
     if let Some(t) = r
         .batches
@@ -310,11 +324,14 @@ pub(crate) fn project_root(p: &Project) -> Option<PathBuf> {
         .canonicalize()
         .ok();
     if repo.is_some_and(|repo| root.starts_with(&repo) || repo.starts_with(&root))
-        || root.join("src-tauri/src/runner.rs").is_file() && root.join("AGENTS.md").is_file()
+        || root.ancestors().any(is_harness_root)
     {
         return None;
     }
     Some(root)
+}
+pub(crate) fn is_harness_root(path: &Path) -> bool {
+    path.join("AGENTS.md").is_file() && path.join("src-tauri/src/runner.rs").is_file()
 }
 fn valid_file(root: &Path, file: &str) -> bool {
     let p = Path::new(file);
@@ -361,10 +378,25 @@ pub fn catalog(g: &SharedInner) -> Value {
         .map(|p| json!({"id":p.id,"name":clean_mobile(&g.config,&p.name)}))
         .collect();
     let sessions:Vec<_>=g.persisted.sessions.iter().filter(|s| s.project_id.as_ref().is_none_or(|id|projects.iter().any(|p|p["id"]==*id)))
-        .map(|s|json!({"id":s.id,"project":s.project_id.as_deref().unwrap_or_default(),"name":clean_mobile(&g.config,s.mobile_title.as_ref().unwrap_or(&s.title)),
-            "allowed":normalize_allowed_agents(Some(s.allowed_agents.clone()))})).collect();
+        .filter_map(|s|{
+            let allowed = session_participants(s);
+            (!allowed.is_empty()).then(||json!({"id":s.id,"project":s.project_id.as_deref().unwrap_or_default(),
+                "name":clean_mobile(&g.config,s.mobile_title.as_ref().unwrap_or(&s.title)),"allowed":allowed}))
+        }).collect();
     let mut models = vec![];
+    let mut live = HashMap::new();
+    let mut notes = HashMap::new();
     for cap in &g.capabilities {
+        if cap.agent == AgentKind::DeepSeek { continue; }
+        live.insert(cap.agent.key_name(), cap.queried_live);
+        if !cap.queried_live {
+            if let Some(note) = cap.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let cleaned = clean_mobile(&g.config, note);
+                if !cleaned.is_empty() {
+                    notes.insert(cap.agent.key_name(), cleaned);
+                }
+            }
+        }
         let default = router::resolve_effort_and_model(cap.agent, None).1;
         for m in &cap.models {
             if !model_allowed(m)
@@ -380,7 +412,7 @@ pub fn catalog(g: &SharedInner) -> Value {
             models.push(json!({"agent":cap.agent,"model":m,"efforts":efforts,"preferred":default.as_ref()==Some(m)}));
         }
     }
-    json!({"projects":projects,"sessions":sessions,"models":models})
+    json!({"projects":projects,"sessions":sessions,"models":models,"live":live,"notes":notes})
 }
 fn mapped(cap: &AgentCapability, m: &str, e: &str) -> Option<String> {
     if !crate::models::PROTOCOL_EFFORTS.contains(&e)
@@ -399,6 +431,8 @@ fn mapped(cap: &AgentCapability, m: &str, e: &str) -> Option<String> {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ChatOptions {
+    #[serde(default)]
+    reverse: bool,
     mode: Option<ExecutionMode>,
     #[serde(default)]
     selections: HashMap<AgentKind, ChatSelection>,
@@ -417,6 +451,7 @@ pub(super) fn chat_roster(input: Option<Vec<AgentKind>>) -> Result<Vec<AgentKind
     match input {
         None => Ok(vec![AgentKind::Gpt, AgentKind::Gemini]),
         Some(list) if list.is_empty() => Err("至少选择一个准入成员".into()),
+        Some(list) if list.contains(&AgentKind::DeepSeek) => Err("DeepSeek 在线调用已停用".into()),
         Some(list) => Ok(normalize_allowed_agents(Some(list))),
     }
 }
@@ -426,8 +461,20 @@ pub(super) fn chat_participants(allowed: &[AgentKind]) -> Vec<AgentKind> {
         .filter(|a| allowed.contains(a)).collect()
 }
 
+pub(super) fn session_participants(session: &Session) -> Vec<AgentKind> {
+    // Only an originally empty legacy roster has implicit admission. Filtering
+    // a disabled-only roster must never grant another member access.
+    chat_participants(&normalize_allowed_agents(Some(session.allowed_agents.clone())))
+}
+
 impl ChatOptions {
     pub(super) fn validate(&mut self, g: &SharedInner, allowed: &[AgentKind], target: &str) -> Result<(), String> {
+        if self.reverse && (target != "All" || self.mode != Some(ExecutionMode::Serial) || chat_participants(allowed).len() != 2) {
+            return Err("反向串行需要同时准入 GPT 和 Gemini".into());
+        }
+        if self.selections.contains_key(&AgentKind::DeepSeek) || parse_mode_agent(target) == Some(AgentKind::DeepSeek) {
+            return Err("DeepSeek 在线调用已停用".into());
+        }
         if target == "All" && chat_participants(allowed).is_empty()
             || parse_mode_agent(target).is_some_and(|a| !allowed.contains(&a))
         {
@@ -455,6 +502,12 @@ impl ChatOptions {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn order<T>(&self, targets: &mut [T]) {
+        if self.reverse && self.mode == Some(ExecutionMode::Serial) && targets.len() == 2 {
+            targets.reverse();
+        }
     }
 
     pub(super) fn mode(&self, count: usize) -> ExecutionMode {
@@ -554,7 +607,7 @@ fn prepare_dispatch(
     };
     let allowed = match (session, req.allowed) {
         (Some(s), None) => normalize_allowed_agents(Some(s.allowed_agents.clone())),
-        (None, Some(list)) if !list.is_empty() => normalize_allowed_agents(Some(list)),
+        (None, Some(list)) if !list.is_empty() => chat_roster(Some(list))?,
         _ => return Err("新会话必须指定准入，已有会话不可修改准入".into()),
     };
     if req.title.trim().is_empty()
@@ -568,6 +621,7 @@ fn prepare_dispatch(
     let mut steps = vec![];
     for (i, line) in req.steps.into_iter().enumerate() {
         let index = i + 1;
+        if line.agent == AgentKind::DeepSeek { return Err("DeepSeek 在线调用已停用".into()); }
         if !allowed.contains(&line.agent) || line.instruction.trim().is_empty() {
             return Err(format!("第 {index} 步未准入或缺少指令"));
         }
@@ -580,7 +634,7 @@ fn prepare_dispatch(
             .find(|c| c.agent == line.agent)
             .and_then(|c| mapped(c, &line.model, &line.effort))
             .ok_or_else(|| format!("第 {index} 步模型或档位不可用"))?;
-        steps.push(TaskStep {
+        let step = TaskStep {
             index,
             agent: line.agent,
             instruction: line.instruction,
@@ -590,7 +644,14 @@ fn prepare_dispatch(
             auto_routed: false,
             explicit_model: Some(line.model),
             explicit_effort: Some(line.effort),
-        });
+        };
+        crate::parser::validate_ultra_step_subagent_policy(
+            step.index,
+            step.effective_effort.as_deref(),
+            step.effort,
+            &[&step.instruction, &req.requirements],
+        )?;
+        steps.push(step);
     }
     let review_files=req.files==["审查所需"];
     for (i, file) in req.files.iter().enumerate() {
@@ -790,6 +851,7 @@ fn takeover_config(
     caps: &[AgentCapability],
 ) -> Result<(Option<String>, Option<String>), String> {
     let agent = a.agent.ok_or("请选择接手 Agent")?;
+    if agent == AgentKind::DeepSeek { return Err("DeepSeek 在线调用已停用".into()); }
     let model = a.model.clone().or_else(|| {
         if agent == original.agent {
             original.model.clone()
@@ -861,6 +923,16 @@ fn validate_claim(
         {
             return Err("接手配置已变化，请重新选择接手配置并确认".into());
         }
+        crate::parser::validate_ultra_step_subagent_policy(
+            original.index,
+            mapped.as_deref(),
+            original.effort,
+            &[
+                &original.instruction,
+                &p.task.requirements,
+                a.extra.as_deref().unwrap_or(""),
+            ],
+        )?;
         Some(PendingTakeover {
             request: a.clone(),
             model,
@@ -873,7 +945,7 @@ fn validate_claim(
         if i == p.failed_step_pos && takeover.is_some() {
             continue;
         }
-        if !allowed.contains(&step.agent) {
+        if step.agent == AgentKind::DeepSeek || !allowed.contains(&step.agent) {
             return Err(format!("第 {} 步未准入", step.index));
         }
     }
@@ -1079,6 +1151,7 @@ pub fn submit(
     let mut next = g.persisted.clone();
     let mut receipt = Receipt {
         settings_at: None,
+        usage_epoch: None,
         order: None,
         hash: fingerprint,
         id: id.into(),
@@ -1460,6 +1533,59 @@ mod tests {
     }
 
     #[test]
+    fn reverse_order_requires_two_admitted_members_and_serial_mode() {
+        use AgentKind::{Gemini, Gpt};
+        let mut options: ChatOptions = serde_json::from_value(json!({"mode":"Serial","reverse":true})).unwrap();
+        let g=state();
+        assert!(options.validate(&g, &[Gpt], "All").is_err());
+        assert!(options.validate(&g, &[Gpt,Gemini], "Auto").is_err());
+        options.validate(&g, &[Gpt,Gemini], "All").unwrap();
+        let mut targets=chat_participants(&[Gemini,Gpt]);
+        options.order(&mut targets);
+        assert_eq!(targets, [Gemini,Gpt]);
+        options.mode=Some(ExecutionMode::Parallel);
+        assert!(options.validate(&g, &[Gpt,Gemini], "All").is_err());
+    }
+
+    #[test]
+    fn serial_detail_offers_one_takeover_and_never_expands_legacy_admission() {
+        let mut g=state();
+        post(&mut g,"start",request());
+        act(&mut g,"pause","pause","queued");
+        let mut detail=json!({"status":"paused"});
+        describe(&mut detail,&g.persisted.tasks[0],&g.persisted.sessions[0],&g.config);
+        assert_eq!(detail["actions"],json!(["takeover"]));
+        g.persisted.sessions[0].allowed_agents=vec![AgentKind::DeepSeek];
+        describe(&mut detail,&g.persisted.tasks[0],&g.persisted.sessions[0],&g.config);
+        assert_eq!(detail["allowed"],json!([]));
+        assert_eq!(detail["actions"],json!([]));
+        let cat=catalog(&g);
+        assert_eq!(cat["sessions"],json!([]));
+        assert!(!cat.to_string().contains("DeepSeek"));
+        g.persisted.sessions[0].allowed_agents.push(AgentKind::Gemini);
+        assert_eq!(catalog(&g)["sessions"][0]["allowed"],json!(["Gemini"]));
+        let session = &mut g.persisted.sessions[0];
+        session.allowed_agents.push(AgentKind::Gpt);
+        assert_eq!(session_participants(session), [AgentKind::Gpt, AgentKind::Gemini]);
+        let rev = revision(&g.persisted.tasks[0],session);
+        session.allowed_agents.reverse();
+        assert_eq!(session_participants(session), [AgentKind::Gpt, AgentKind::Gemini]);
+        assert_ne!(rev, revision(&g.persisted.tasks[0],session));
+    }
+
+    #[test]
+    fn disabled_member_cannot_enter_mobile_dispatch() {
+        let mut g=state();
+        assert!(chat_roster(Some(vec![AgentKind::DeepSeek])).is_err());
+        for (key, allowed) in [("empty",json!([])),("disabled",json!(["Gpt","DeepSeek"]))] {
+            let mut req=request();
+            req["allowed"]=allowed;
+            assert_eq!(post(&mut g, key, req).0.state, "rejected");
+        }
+        assert!(g.persisted.tasks.is_empty());
+    }
+
+    #[test]
     fn chat_admission_and_order_are_bound_to_the_session() {
         use AgentKind::{DeepSeek, Gemini, Gpt};
         assert_eq!(chat_roster(None).unwrap(), [Gpt, Gemini]);
@@ -1655,7 +1781,13 @@ mod tests {
         ));
         assert!(!valid_file(&root, r"D:\harness\AGENTS.md"));
         g.persisted.projects[0].path = env!("CARGO_MANIFEST_DIR").into();
-        assert!(catalog(&g)["projects"].as_array().unwrap().is_empty());
+        let cat = catalog(&g);
+        assert!(cat["projects"].as_array().unwrap().is_empty());
+        assert_eq!(cat["live"]["Gpt"], json!(false));
+        assert_eq!(cat["live"]["Gemini"], json!(false));
+        assert!(cat["notes"]["Gpt"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(cat["notes"]["Gemini"].as_str().is_some_and(|s| !s.is_empty()));
+        serde_json::from_value::<crate::mobile_protocol::TaskPage>(json!({"data": cat})).unwrap();
         assert_eq!(post(&mut g, "d", request()).0.state, "rejected");
     }
     #[test]
@@ -1765,9 +1897,11 @@ mod tests {
         assert!(check_target(r, s, &updated).is_err());
     }
 
-    fn queue_deepseek(g: &mut SharedInner) -> Job {
+    fn queue_gemini(g: &mut SharedInner) -> Job {
+        g.capabilities.iter_mut().find(|c| c.agent==AgentKind::Gemini).unwrap()
+            .model_efforts.insert("gemini-4-neon".into(), vec!["medium".into(),"high".into(),"max".into()]);
         let mut req = request();
-        req["allowed"] = json!(["Gpt", "DeepSeek"]);
+        req["allowed"] = json!(["Gpt", "Gemini"]);
         let id = post(g, "first", req).1.unwrap().id;
         act(g, "p", "pause", "queued");
         let p = g.persisted.tasks[0].paused_state.as_mut().unwrap();
@@ -1779,7 +1913,7 @@ mod tests {
         });
         p.failed_step_pos = 1;
         let rev = revision(&g.persisted.tasks[0], &g.persisted.sessions[0]);
-        let body = json!({"batch":id,"expected":2,"agent":"DeepSeek","model":"deepseek-v4-pro","effort":"medium","extra":"extra-261"}).to_string();
+        let body = json!({"batch":id,"expected":2,"agent":"Gemini","model":"gemini-4-neon","effort":"xhigh","extra":"extra-261"}).to_string();
         let enqueue = |g: &mut SharedInner| {
             submit(
                 g,
@@ -1802,7 +1936,7 @@ mod tests {
     fn mobile_queued_takeover_survives_pause_restart_and_save_failure_once() {
         for restart in [false, true] {
             let mut g = state();
-            let old = queue_deepseek(&mut g);
+            let old = queue_gemini(&mut g);
             if !restart {
                 act(&mut g, "p2", "pause", "queued");
             }
@@ -1821,8 +1955,9 @@ mod tests {
             );
             assert_eq!(
                 detail["original"],
-                json!({"pending":true,"agent":"DeepSeek","model":"deepseek-v4-pro","requested":"medium","effort":"high","supplement":true})
+                json!({"pending":true,"agent":"Gemini","model":"gemini-4-neon","requested":"xhigh","effort":"high","supplement":true})
             );
+            assert_eq!(detail["actions"],json!(["resume","takeover"]));
             assert!(!detail.to_string().contains("extra-261"));
             let failed = act(&mut g, "r", "resume", "").1.unwrap();
             assert!(claim_saved(&mut g, &failed, true, |_| Err("disk".into())).is_none());
@@ -1836,9 +1971,9 @@ mod tests {
             .unwrap();
             assert_eq!(p.completed_outputs[0].output, "保留");
             let step = &p.task.steps[1];
-            assert_eq!(step.agent, AgentKind::DeepSeek);
-            assert_eq!(step.model.as_deref(), Some("deepseek-v4-pro"));
-            assert_eq!(step.explicit_effort.as_deref(), Some("medium"));
+            assert_eq!(step.agent, AgentKind::Gemini);
+            assert_eq!(step.model.as_deref(), Some("gemini-4-neon"));
+            assert_eq!(step.explicit_effort.as_deref(), Some("xhigh"));
             assert_eq!(step.effective_effort.as_deref(), Some("high"));
             assert_eq!(step.instruction.matches("extra-261").count(), 1);
             assert!(claim_saved(&mut g, &retry, true, |_| Ok(())).is_none());
@@ -1849,7 +1984,7 @@ mod tests {
     fn mobile_pending_takeover_rechecks_capability_and_authorization() {
         for changed in 0..4 {
             let mut g = state();
-            queue_deepseek(&mut g);
+            queue_gemini(&mut g);
             act(&mut g, "pause", "pause", "queued");
             if changed == 0 {
                 g.persisted.tasks[0].batches[0]
@@ -1859,10 +1994,13 @@ mod tests {
                     .unwrap()
                     .mapped = Some("low".into());
                 assert_eq!(act(&mut g, "r", "resume", "").0.state, "rejected");
+                let mut detail = json!({"status":"paused"});
+                describe(&mut detail, &g.persisted.tasks[0], &g.persisted.sessions[0], &g.config);
+                assert_eq!(detail["actions"], json!(["resume","takeover"]));
             } else {
                 let j = act(&mut g, "r", "resume", "").1.unwrap();
                 if changed == 1 {
-                    g.capabilities.retain(|c| c.agent != AgentKind::DeepSeek);
+                    g.capabilities.retain(|c| c.agent != AgentKind::Gemini);
                 }
                 if changed == 2 {
                     g.persisted.sessions[0].allowed_agents = vec![AgentKind::Gpt];
@@ -1931,13 +2069,15 @@ mod tests {
     #[test]
     fn mobile_takeover_preserves_requested_and_mapped_efforts() {
         let mut g = state();
+        g.capabilities.iter_mut().find(|c| c.agent==AgentKind::Gemini).unwrap()
+            .model_efforts.insert("gemini-4-neon".into(), vec!["medium".into(),"high".into(),"max".into()]);
         let mut req = request();
-        req["allowed"] = json!(["Gpt", "DeepSeek"]);
+        req["allowed"] = json!(["Gpt", "Gemini"]);
         let (_, job) = post(&mut g, "one", req);
         let id = job.unwrap().id;
         act(&mut g, "p", "pause", "queued");
         let rev = revision(&g.persisted.tasks[0], &g.persisted.sessions[0]);
-        let body = json!({"batch":id,"expected":1,"agent":"DeepSeek","model":"deepseek-v4-pro","effort":"medium"});
+        let body = json!({"batch":id,"expected":1,"agent":"Gemini","model":"gemini-4-neon","effort":"xhigh"});
         let (_, job) = submit(
             &mut g,
             "device",
@@ -1950,7 +2090,7 @@ mod tests {
         )
         .unwrap();
         let (p, _) = claim_saved(&mut g, &job.unwrap(), true, |_| Ok(())).unwrap();
-        assert_eq!(p.task.steps[0].explicit_effort.as_deref(), Some("medium"));
+        assert_eq!(p.task.steps[0].explicit_effort.as_deref(), Some("xhigh"));
         assert_eq!(p.task.steps[0].effective_effort.as_deref(), Some("high"));
     }
 
@@ -2125,5 +2265,57 @@ mod tests {
             );
             assert_eq!(op == "cancel", r.paused_state.is_none());
         }
+    }
+
+    #[test]
+    fn mobile_ultra_dispatch_and_takeover_enforce_no_subagent_policy() {
+        let mut g = state();
+        let cap = g.capabilities.iter_mut().find(|c| c.agent == AgentKind::Gpt).unwrap();
+        cap.model_efforts.insert(
+            crate::models::DEFAULT_GPT_MODEL.into(),
+            vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into(), "ultra".into()],
+        );
+
+        let mut bad_dispatch = request();
+        bad_dispatch["steps"] = json!([{
+            "agent": "Gpt",
+            "model": crate::models::DEFAULT_GPT_MODEL,
+            "effort": "ultra",
+            "instruction": "开启子智能体并行分析"
+        }]);
+        let (r_bad, job_bad) = post(&mut g, "u1", bad_dispatch);
+        assert_eq!(r_bad.state, "rejected");
+        assert!(job_bad.is_none());
+        assert!(r_bad.reason.contains("ultra") && r_bad.reason.contains("子智能体"), "got: {}", r_bad.reason);
+
+        let mut ok_dispatch = request();
+        ok_dispatch["requirements"] = json!("ultra 步骤禁止开子智能体");
+        ok_dispatch["steps"] = json!([{
+            "agent": "Gpt",
+            "model": crate::models::DEFAULT_GPT_MODEL,
+            "effort": "ultra",
+            "instruction": "单线程排查故障"
+        }]);
+        let (r_ok, job_ok) = post(&mut g, "u2", ok_dispatch);
+        assert_eq!(r_ok.code, 202);
+        let (p, _) = claim_saved(&mut g, &job_ok.unwrap(), true, |_| Ok(())).unwrap();
+        g.persisted.tasks[0].paused_state = Some(p);
+        g.persisted.tasks[0].status = TaskStatus::Paused;
+
+        let r = &g.persisted.tasks[0];
+        let id = r.batches[0].id.clone();
+        let rev = revision(r, &g.persisted.sessions[0]);
+        let bad_takeover = json!({
+            "batch": id,
+            "expected": expected(r),
+            "agent": "Gpt",
+            "model": crate::models::DEFAULT_GPT_MODEL,
+            "effort": "ultra",
+            "extra": "请使用 subagent 并行收尾"
+        });
+        let (r_tk, job_tk) = submit(&mut g, "device", "u3", "takeover", &id, &rev, bad_takeover.to_string().as_bytes(), |_| Ok(())).unwrap();
+        assert_eq!(r_tk.state, "rejected");
+        assert!(job_tk.is_none());
+        assert!(r_tk.reason.contains("ultra") && r_tk.reason.contains("子智能体"), "got: {}", r_tk.reason);
     }
 }

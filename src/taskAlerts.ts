@@ -15,7 +15,7 @@ export function revealAlert(target: TaskAlert, nodes: HTMLElement[]) {
 }
 export type Inbox = { seen: Record<string,string>; unread: string[] };
 export const titles: Record<string,string> = {
-  completed:"任务完成", failed:"任务失败", partial:"部分步骤失败", rejected:"待补/未受理",
+  completed:"任务完成", failed:"任务失败", partial:"部分步骤失败", rejected:"待补邮件 · 尚未执行",
   interrupted:"任务中断", approval:"需要确认", takeover:"等待接手", delivery:"回信失败"
 };
 

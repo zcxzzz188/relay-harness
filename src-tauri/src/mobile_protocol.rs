@@ -2,6 +2,41 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
+pub const PROTOCOL_MINOR: u16 = 1;
+
+// A v1.0 relay phone rejects even one unfamiliar feature. Only advertise
+// extensions after the client has explicitly offered the v1.1 handshake.
+const LEGACY_FEATURES: &[&str] = &["tasks", "task_control", "accounts"];
+const EXTENSIONS: &[&str] = &[
+    "overview", "workspace", "chat_options", "grant_tasks", "results", "files",
+    "extended", "interrupt", "message", "correct", "pause", "resume", "takeover", "approval",
+    "reverse_serial", "project_browser", "sync_usage",
+];
+
+fn supported(minor: u16) -> impl Iterator<Item = &'static str> {
+    LEGACY_FEATURES.iter().chain(EXTENSIONS.iter().filter(move |_| minor >= 1)).copied()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub protocol_major: u16,
+    pub protocol_minor: u16,
+    pub features: Vec<String>,
+}
+
+impl ClientHello {
+    pub fn current() -> Self {
+        Self {
+            protocol_major: PROTOCOL_MAJOR,
+            protocol_minor: PROTOCOL_MINOR,
+            features: supported(PROTOCOL_MINOR).map(str::to_owned).collect(),
+        }
+    }
+}
+
+fn legacy_minor(minor: &u16) -> bool {
+    *minor == 0
+}
 
 /// Transport framing is independent of the v1 business API. No URLs, HTTP
 /// methods, arbitrary header maps or connection generations come from a REQ.
@@ -63,6 +98,7 @@ pub mod transport {
         candidate: Option<Slot>,
         activating: Option<Slot>,
         device: Option<Slot>,
+        devices: Option<Vec<Slot>>,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -99,17 +135,31 @@ pub mod transport {
                     serde_json::from_slice(self.payload).map_err(|_| FrameError::Metadata)?;
                 let valid = |r: &Slot| valid_id(&r.route_id) && r.expires > 0;
                 let plain = |r: &Slot| valid(r) && r.until.is_none();
+                let pending = s.activating.as_ref().or(s.candidate.as_ref());
+                let bad_devices = s.devices.as_ref().is_some_and(|list| {
+                    if list.is_empty() || list.len() > 8 {
+                        return true;
+                    }
+                    let mut seen = std::collections::HashSet::with_capacity(list.len());
+                    list.iter().any(|r| {
+                        !plain(r)
+                            || !seen.insert(r.route_id.as_str())
+                            || pending.is_some_and(|p| p.route_id == r.route_id)
+                    })
+                });
                 if s.generation == 0
                     || s.revision == 0
                     || s.candidate.is_some() && s.activating.is_some()
+                    || s.device.is_some() && s.devices.is_some()
                     || s.candidate.as_ref().is_some_and(|r| !plain(r))
                     || s.device.as_ref().is_some_and(|r| !plain(r))
+                    || bad_devices
                     || s.activating.as_ref().is_some_and(|r| {
                         !valid(r) || r.until.is_none_or(|v| v == 0 || v > r.expires)
                     })
                     || s.device
                         .as_ref()
-                        .zip(s.activating.as_ref().or(s.candidate.as_ref()))
+                        .zip(pending)
                         .is_some_and(|(a, b)| a.route_id == b.route_id)
                 {
                     return Err(FrameError::Metadata);
@@ -136,6 +186,20 @@ pub mod transport {
             out.extend((self.payload.len() as u32).to_be_bytes());
             out.extend(self.payload);
             Ok(out)
+        }
+
+        // Only the receive loop may skip a future control kind. Strict decoders
+        // (including probes and acknowledgments) still require a known kind.
+        pub fn receive(bytes: &'a [u8]) -> Result<Option<Self>, FrameError> {
+            match Self::decode(bytes) {
+                Err(FrameError::Kind) if bytes[1] > Kind::RouteError as u8 => {
+                    if bytes.len() > OUTER_HEADER + MAX_CONTROL {
+                        return Err(FrameError::Length);
+                    }
+                    Ok(None)
+                }
+                result => result.map(Some),
+            }
         }
 
         pub fn decode(bytes: &'a [u8]) -> Result<Self, FrameError> {
@@ -295,6 +359,12 @@ pub mod transport {
         Ping(Control),
         Pong(Control),
         Close(Control),
+        // Receive-only. No unknown payload or operation reaches a handler.
+        #[serde(skip)]
+        Ignored {
+            control: Control,
+            request: bool,
+        },
     }
 
     fn valid_id(id: &str) -> bool {
@@ -306,6 +376,50 @@ pub mod transport {
     }
 
     impl Message {
+        // Only unknown names are extensible. A malformed known message must
+        // never turn into a successful skip, including a duplicate type/op.
+        fn extension(data: &[u8]) -> Result<Self, FrameError> {
+            #[derive(Deserialize)]
+            struct Envelope {
+                r#type: String,
+                v: u8,
+                seq: u64,
+                rid: String,
+                op: Option<String>,
+            }
+            let e: Envelope = serde_json::from_slice(data).map_err(|_| FrameError::Metadata)?;
+            let name = |s: &str| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            };
+            let request = match e.r#type.as_str() {
+                "REQ" => {
+                    let Some(op) = e.op.as_deref().filter(|s| name(s)) else {
+                        return Err(FrameError::Metadata);
+                    };
+                    let parsed =
+                        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(op);
+                    if Op::deserialize(parsed).is_ok() {
+                        return Err(FrameError::Metadata);
+                    }
+                    true
+                }
+                "RES" | "PAIR_BEGIN" | "PAIR_PENDING" | "PAIR_GRANT" | "ACTIVATE" | "ACTIVE"
+                | "INVALIDATE" | "PING" | "PONG" | "CLOSE" => return Err(FrameError::Metadata),
+                other if name(other) => false,
+                _ => return Err(FrameError::Metadata),
+            };
+            Ok(Self::Ignored {
+                control: Control {
+                    v: e.v,
+                    seq: e.seq,
+                    rid: e.rid,
+                },
+                request,
+            })
+        }
+
         fn validate(&self) -> Result<(), FrameError> {
             let (version, seq, rid) = match self {
                 Self::Req(m) => (m.v, m.seq, &m.rid),
@@ -319,6 +433,7 @@ pub mod transport {
                 | Self::Invalidate(m)
                 | Self::Ping(m)
                 | Self::Pong(m)
+                | Self::Ignored { control: m, .. }
                 | Self::Close(m) => (m.v, m.seq, &m.rid),
             };
             if version != VERSION {
@@ -359,7 +474,7 @@ pub mod transport {
             if !data.trim_ascii_start().starts_with(b"{") {
                 return Err(FrameError::Metadata);
             }
-            let meta: Self = serde_json::from_slice(data).map_err(|_| FrameError::Metadata)?;
+            let meta: Self = serde_json::from_slice(data).or_else(|_| Self::extension(data))?;
             meta.validate()?;
             Ok((meta, &bytes[6 + n..]))
         }
@@ -487,7 +602,7 @@ impl TaskQuery {
                         }
                         headers.if_match = format!("\"{}\"", self.revision);
                         if name == "model-change"
-                            && matches!(self.id.as_str(), "GPT" | "Gemini" | "DeepSeek")
+                            && matches!(self.id.as_str(), "GPT" | "Gemini")
                         {
                             params.agent = self.id;
                             Op::ModelChange
@@ -544,6 +659,7 @@ enum TaskData {
     },
     Models {
         revision: String,
+        #[serde(default)]
         configured: bool,
         agents: Vec<AgentSettings>,
     },
@@ -551,6 +667,10 @@ enum TaskData {
         projects: Vec<Project>,
         sessions: Vec<Session>,
         models: Vec<Model>,
+        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+        live: std::collections::HashMap<String, bool>,
+        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+        notes: std::collections::HashMap<String, String>,
     },
     Receipt {
         state: String,
@@ -746,6 +866,8 @@ pub struct DesktopMeta {
     pub alerts: Option<Vec<(String, String, String)>>,
     pub desktop_version: String,
     pub protocol_major: u16,
+    #[serde(default, skip_serializing_if = "legacy_minor")]
+    pub protocol_minor: u16,
     pub instance_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_scope: Option<String>,
@@ -755,19 +877,39 @@ pub struct DesktopMeta {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Compatibility {
-    Matched,
-    CompatibleVersionMismatch,
+    Compatible,
     UpgradeRequired,
 }
 
 impl DesktopMeta {
+    // Authentication selects the device and its permissions independently.
+    // Capabilities describe protocol support only, never a grant.
+    pub fn negotiate(mut self, hello: Option<&ClientHello>) -> Result<Self, u16> {
+        if hello.is_some_and(|h| h.protocol_major != PROTOCOL_MAJOR) {
+            return Err(426);
+        }
+        self.protocol_minor = hello.map_or(0, |h| h.protocol_minor.min(PROTOCOL_MINOR));
+        self.features = supported(self.protocol_minor)
+            .filter(|name| hello.is_none_or(|h| h.features.iter().any(|f| f == name)))
+            .map(str::to_owned)
+            .collect();
+        Ok(self)
+    }
+
+    pub fn retain_supported(&mut self) {
+        self.permissions.retain(|p| matches!(p.as_str(), "view" | "tasks" | "accounts"));
+        self.protocol_minor = self.protocol_minor.min(PROTOCOL_MINOR);
+        self.features = supported(self.protocol_minor)
+            .filter(|name| self.features.iter().any(|f| f == name))
+            .map(str::to_owned)
+            .collect();
+    }
+
     pub fn compatibility(&self) -> Compatibility {
         if self.protocol_major != PROTOCOL_MAJOR {
             Compatibility::UpgradeRequired
-        } else if self.desktop_version != env!("CARGO_PKG_VERSION") {
-            Compatibility::CompatibleVersionMismatch
         } else {
-            Compatibility::Matched
+            Compatibility::Compatible
         }
     }
 }
@@ -780,6 +922,52 @@ mod tests {
     use tauri_utils::{config::parse::read_from, platform::Target};
 
     use super::transport::*;
+
+    #[test]
+    fn multi_device_snapshots_round_trip_and_reject_invalid_slots() {
+        let route = |n: u8| json!({"route_id":format!("{n:032x}"),"expires":2000000000});
+        let devices: Vec<_> = (1..=8).map(route).collect();
+        let mut activating = route(9);
+        activating["until"] = json!(1999999999);
+        for kind in [Kind::Register, Kind::Ready] {
+            let encode = |mut slots: serde_json::Value| {
+                slots["generation"] = json!(1);
+                slots["revision"] = json!(2);
+                Outer {
+                    kind,
+                    channel_id: 3u128.to_be_bytes(),
+                    payload: &serde_json::to_vec(&slots).unwrap(),
+                }.encode()
+            };
+            for slots in [
+                json!({"device":route(1)}),
+                json!({"devices":devices,"candidate":route(9)}),
+                json!({"devices":devices,"activating":activating}),
+            ] {
+                let bytes = encode(slots).unwrap();
+                assert!(bytes.len() <= MAX_CONTROL);
+                assert_eq!(Outer::decode(&bytes).unwrap().encode().unwrap(), bytes);
+            }
+            let mut late = activating.clone();
+            late["until"] = json!(2000000001);
+            for slots in [
+                json!({"devices":[]}),
+                json!({"devices":(1..=9).map(route).collect::<Vec<_>>()}),
+                json!({"devices":[route(1),route(1)]}),
+                json!({"devices":devices,"device":route(9)}),
+                json!({"devices":devices,"candidate":route(1)}),
+                json!({"devices":[route(9)],"activating":activating}),
+                json!({"devices":devices,"candidate":route(10),"activating":activating}),
+                json!({"devices":[activating]}),
+                json!({"devices":[{"route_id":"bad","expires":1}]}),
+                json!({"devices":[{"route_id":"a".repeat(32),"expires":0}]}),
+                json!({"devices":devices,"activating":late}),
+                json!({"devices":devices,"activating":route(9)}),
+            ] {
+                assert_eq!(encode(slots), Err(FrameError::Metadata));
+            }
+        }
+    }
 
     #[test]
     fn outer_vectors_and_limits() {
@@ -795,7 +983,17 @@ mod tests {
             let mut bad = *data;
             bad[index] = invalid;
             assert!(Outer::decode(&bad).is_err());
+            if index == 1 && invalid == 7 {
+                assert!(Outer::receive(&bad).unwrap().is_none());
+            } else {
+                assert!(Outer::receive(&bad).is_err());
+            }
         }
+        let mut oversized = data.to_vec();
+        oversized[1] = 7;
+        oversized.resize(OUTER_HEADER + MAX_CONTROL + 1, 0);
+        oversized[18..22].copy_from_slice(&((MAX_CONTROL + 1) as u32).to_be_bytes());
+        assert!(matches!(Outer::receive(&oversized), Err(FrameError::Length)));
         for n in 0..data.len() {
             assert!(Outer::decode(&data[..n]).is_err());
         }
@@ -844,6 +1042,35 @@ mod tests {
     }
 
     #[test]
+    fn extensions_require_a_valid_unambiguous_envelope() {
+        let meta = r#"{"type":"FUTURE_EVENT","v":2,"seq":1,"rid":"00112233445566778899aabbccddeeff","data":{"key":4}}"#;
+        let frame = raw_frame(meta.as_bytes(), &[0, 255]);
+        let (ignored, _) = Message::decode(&frame).unwrap();
+        assert!(matches!(ignored, Message::Ignored { request: false, .. }));
+        assert!(ignored.encode(&[]).is_err());
+        for (from, to) in [
+            ("FUTURE_EVENT", "REQ\",\"type\":\"FUTURE_EVENT"),
+            ("FUTURE_EVENT", "FUTURE_EVENT\",\"type\":\"ACTIVATE"),
+            ("\"v\":2", "\"v\":3"),
+            ("\"v\":2", "\"v\":2,\"v\":2"),
+            ("\"seq\":1", "\"seq\":1,\"seq\":2"),
+            ("\"seq\":1", "\"seq\":0"),
+            ("001122", "nothex"),
+            ("\"rid\"", "\"missing\""),
+        ] {
+            let bad = meta.replace(from, to);
+            assert!(
+                Message::decode(&raw_frame(bad.as_bytes(), &[])).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            Message::decode(&raw_frame(meta.as_bytes(), &vec![0; MAX_BODY + 1])),
+            Err(FrameError::Length)
+        ));
+    }
+
+    #[test]
     fn inner_vectors_retain_exact_bytes_and_reject_ambiguous_metadata() {
         let req = b"\x00\x00\x00\x6d\x00\x6b{\"type\":\"REQ\",\"v\":2,\"seq\":1,\"rid\":\"00112233445566778899aabbccddeeff\",\"op\":\"tasks\",\"params\":{},\"headers\":{}}";
         let res = b"\x00\x00\x00\x57\x00\x52{\"type\":\"RES\",\"v\":2,\"seq\":1,\"rid\":\"00112233445566778899aabbccddeeff\",\"status\":200}\x00\xff\xfe";
@@ -856,7 +1083,9 @@ mod tests {
         }
         let meta = std::str::from_utf8(&req[6..]).unwrap();
         for (from, to) in [
-            ("REQ", "UNKNOWN"),
+            ("REQ", ""),
+            ("REQ", "RES"),
+            ("REQ", "PAIR_BEGIN"),
             ("\"v\":2", "\"v\":1"),
             ("\"seq\":1", "\"seq\":0"),
             ("001122", "nothex"),
@@ -864,6 +1093,8 @@ mod tests {
             ("\"type\":\"REQ\"", "\"type\":\"REQ\",\"type\":\"REQ\""),
             ("tasks", "https://example.invalid"),
             ("tasks", "../tasks"),
+            ("tasks", "tasks\",\"op\":\"future-operation"),
+            ("tasks", "future-operation\",\"op\":\"tasks"),
             ("\"params\":{}", r#""params":[]"#),
             ("\"headers\":{}", r#""headers":[]"#),
             ("\"params\":{}", r#""params":{"id":"a","id":"b"}"#),
@@ -958,25 +1189,29 @@ mod tests {
     }
 
     #[test]
-    fn protocol_mismatch_takes_precedence_over_release_version() {
+    fn only_protocol_major_can_require_an_upgrade() {
         let mut meta = DesktopMeta {
             alerts: None,
             desktop_version: env!("CARGO_PKG_VERSION").into(),
             protocol_major: PROTOCOL_MAJOR,
+            protocol_minor: PROTOCOL_MINOR,
             instance_id: "test".into(),
             receipt_scope: None,
             permissions: vec![],
             features: vec![],
         };
-        assert_eq!(meta.compatibility(), Compatibility::Matched);
+        assert_eq!(meta.compatibility(), Compatibility::Compatible);
+        meta = meta.negotiate(Some(&ClientHello::current())).unwrap();
+        for extension in ["reverse_serial", "project_browser", "sync_usage"] {
+            assert!(meta.features.iter().any(|name| name == extension));
+        }
+        meta = meta.negotiate(None).unwrap();
+        assert_eq!(meta.features, LEGACY_FEATURES);
         meta.protocol_major += 1;
         assert_eq!(meta.compatibility(), Compatibility::UpgradeRequired);
         meta.desktop_version = "0.0.1".into();
         assert_eq!(meta.compatibility(), Compatibility::UpgradeRequired);
         meta.protocol_major = PROTOCOL_MAJOR;
-        assert_eq!(
-            meta.compatibility(),
-            Compatibility::CompatibleVersionMismatch
-        );
+        assert_eq!(meta.compatibility(), Compatibility::Compatible);
     }
 }

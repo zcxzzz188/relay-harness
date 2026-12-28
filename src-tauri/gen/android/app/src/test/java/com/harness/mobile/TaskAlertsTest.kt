@@ -4,6 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TaskAlertsTest {
+    @Test fun futureKindsDoNotDropKnownAlertsOrClearDisplacedUnread() {
+        val ignored = "a".repeat(64)
+        val completed = "b".repeat(64)
+        val approval = "c".repeat(64)
+        val rows = listOf(alertKey(completed, "completed", "1"), alertKey(ignored, "future", "2"),
+            alertKey(approval, "approval", "3"))
+        val current = rows.filterNotNull().toSet()
+        assertEquals(listOf("$completed/completed/1", "$approval/approval/3"), newAlerts(emptySet(), current, true))
+        val unread = setOf(ignored, "displaced")
+        assertEquals(setOf(ignored), remainingAlerts(unread, current, rowCount = rows.size, ignored = setOf(ignored)))
+        val full = current + (1..61).map { "$it/completed/0" }
+        assertEquals(unread, remainingAlerts(unread, full, setOf("$ignored/approval/1"), 64, setOf(ignored)))
+        assertThrows(IllegalArgumentException::class.java) { alertKey("bad", "completed", "1") }
+        assertThrows(IllegalArgumentException::class.java) { alertKey(ignored, "future", "../") }
+    }
+
     @Test fun mailNoticesPreserveV1KindAndDeduplicate() {
         val alert = setOf("a/rejected/f00")
         assertEquals(alert.toList(), newAlerts(null, alert, true))

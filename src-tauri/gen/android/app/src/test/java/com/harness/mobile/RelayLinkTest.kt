@@ -20,6 +20,26 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 class RelayLinkTest {
+    @Test fun lanCatalogIncludesConnectAndProcessCleanup() {
+        val base = OkHttpClient.Builder().connectTimeout(7, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS).build()
+        val catalog = lanRequestClient(base, "catalog")
+        assertTrue(catalog.readTimeoutMillis >= 15000)
+        assertTrue(catalog.callTimeoutMillis > catalog.connectTimeoutMillis + catalog.readTimeoutMillis)
+        assertTrue(lanRequestClient(base, "pair").readTimeoutMillis == 125000)
+        assertTrue(lanRequestClient(base, "tasks") === base)
+    }
+
+    @Test fun onlyCatalogMayOutlastDesktopCapabilityRefresh() {
+        assertTrue(remoteReplySeconds(7, "catalog") > 10L)
+        for (task in listOf(null, "", "overview", "dispatch", "takeover", "receipt", "workspace")) {
+            org.junit.Assert.assertEquals(8L, remoteReplySeconds(7, task))
+        }
+        for (operation in listOf(8, 9)) {
+            org.junit.Assert.assertEquals(8L, remoteReplySeconds(operation, "catalog"))
+        }
+    }
+
     @Test fun pendingDeadlineIncludesProxySelection() {
         val original = ProxySelector.getDefault()
         try {

@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { linked, messages, type Connection } from "./main";
+import { messages, type Connection } from "./main";
+import { isConnectionLoss, mobileCapabilities, protocolLabel } from "./protocol";
 import { PhoneNav, usePhoneBack } from "./ChatChrome";
+import { desktopBridge } from "./workspace";
 import { missingCodexWindows } from "./usageWindows";
+import { usageGroupQuotaStatus } from "../quotaWait";
 import "./accounts.css";
 
 type Desktop = NonNullable<Connection["meta"]>;
@@ -14,7 +17,7 @@ type Account = {id:string;enabled:boolean;status:string;reset:number|null;usage:
 type Settings = {permission:string;poll:number;messages:number;kb:number;percent:number;projects:number;sessions:number;mail:boolean;polling:string};
 type Pool = {settings?:Settings;revision:string;accounts:Account[];candidate:string|null;reason:string;gemini:Usage|null};
 type Agent = {agent:string;model:string|null;effort:string|null;live:boolean;choices:{model:string;efforts:string[]}[]};
-type Models = {revision:string;configured:boolean;agents:Agent[]};
+type Models = {revision:string;agents:Agent[]};
 type Receipt = {state:string;reason:string};
 type Query = {operation:string;id?:string;key?:string;revision?:string;payload?:string};
 const statuses:Record<string,string>={available:"可用",not_logged_in:"未登录",exhausted:"额度耗尽",disabled:"已停用"};
@@ -65,19 +68,22 @@ function ModelEditor({item,disabled,save}:{item:Agent;disabled:boolean;save:(mod
   </article>;
 }
 
-export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(next?:Connection)=>void;onTasks:(meta:Desktop,dispatch:boolean)=>void}) {
-  const [meta,setMeta]=useState(desktop);
+export function AccountScreen({desktop,setMeta,unread,onExit,onTasks}:{desktop:Desktop;setMeta:(meta:Desktop)=>void;unread:number;onExit:(next?:Connection)=>void;onTasks:(dispatch:boolean)=>void}) {
+  const meta=desktop;
   const [pool,setPool]=useState<Pool>();
   const [models,setModels]=useState<Models>();
   const [notice,setNotice]=useState("");
+  const [usageWarning,setUsageWarning]=useState("");
+  const initialUsage = useRef(true);
   const [last,setLast]=useState("");
-  const [online,setOnline]=useState(false);
+  const [online,setOnline]=useState<boolean|null>(null);
   const [busy,setBusy]=useState(true);
   const [waiting,setWaiting]=useState(false);
   const [missing,setMissing]=useState("");
   const [confirm,setConfirm]=useState("");
   const scope=desktop.receipt_scope;
-  const manage=!!(desktop.permissions.includes("accounts")&&desktop.features?.includes("accounts"));
+  const access=mobileCapabilities(meta);
+  const manage=access.canManage;
   const storage="settings."+desktop.instance_id+(scope?"."+scope:"");
   const original=useRef<Query>();
   const active=useRef(false);
@@ -93,7 +99,8 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
     if(!document.hidden)timer.current=window.setTimeout(()=>void sync(),delay);
   }
   function failure(r:Connection) {
-    setOnline(false);setConfirm("");
+    if(r.state==="busy"){schedule(300);return}
+    setOnline(isConnectionLoss(r.state) ? false : null);setConfirm("");
     if(desktop.receipt_scope) {
       setPool(undefined);setModels(undefined);
       if(["route_missing","unauthorized"].includes(r.state)) return exit.current(r);
@@ -106,20 +113,21 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
     schedule(Math.max(limited.current-Date.now(),backoff.current*1000+Math.random()*400));
     backoff.current=Math.min(30,backoff.current*2);
   }
-  async function sync(write?:Query) {
+  async function sync(write?:Query, force=false) {
     if(document.hidden||active.current)return;
     if(limited.current>Date.now()){schedule(limited.current-Date.now());return}
     const n=generation.current;
     const stale=()=>n!==generation.current||document.hidden;
     active.current=true;setBusy(true);clearTimeout(timer.current);
     try {
+      let current=access;
       const stored=localStorage.getItem(storage);
       let key:string|null=scope&&stored?.startsWith("{")?JSON.parse(stored).key:stored;
       const retry=!!(scope&&write&&write===original.current&&key&&key===missing&&key===write.key);
       if(write&&key&&!retry){schedule(0);return}
       if(write?.key&&!retry){schedule(0);return}
       if(write){
-        if(!online)return;
+        if(!online||!current.canManage)return;
         key=key||Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
         // Keep only the opaque account ID, agent or provider with the lookup key.
         const target=scope&&write.operation==="usage-refresh"?JSON.parse(write.payload!).provider:write.id;
@@ -131,13 +139,14 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
         const r=await invoke<Connection>("connection",{action:"refresh"});
         if(stale())return;
         if(!r.meta||r.state==="incompatible")return failure(r);
-        if(r.meta.instance_id!==desktop.instance_id||r.meta.receipt_scope!==desktop.receipt_scope||!r.meta.permissions.includes("view")||manage&&!r.meta.permissions.includes("accounts")||!manage&&!linked(r.meta)){
+        current=mobileCapabilities(r.meta);
+        if(r.meta.instance_id!==desktop.instance_id||r.meta.receipt_scope!==desktop.receipt_scope||!current.canView){
           return failure({state:"forbidden",paired:true});
         }
         setMeta(r.meta);
       }
       let pending=false;
-      if(!manage)key=null;
+      if(!current.canManage)key=null;
       if(key){
         const reply=await call<Receipt>(write?{...write,key}:{operation:"receipt",key});
         if(stale())return;
@@ -148,7 +157,7 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
             setNotice(scope&&!original.current?"暂未查到回执，手机已无原请求内容。请在桌面核实，手机将继续查询。":
               "暂未查到回执。请核对最新设置，原请求可能仍在途中，手机不会自动重发。");
           }else{
-            if(write&&!retry&&(["busy","limited","rejected","oversize"].includes(reply.state)||
+            if(write&&!retry&&(["busy","limited","rejected","oversize","incompatible"].includes(reply.state)||
               scope&&["forbidden","unauthorized"].includes(reply.state))){
               localStorage.removeItem(storage);
               original.current=undefined;
@@ -164,10 +173,27 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
           if(!pending)localStorage.removeItem(storage);
         }
       }
-      const a=await call<Pool>({operation:linked(meta)?"overview":"accounts"});
+      // The timer can retain the render from before the first overview arrived.
+      // Only entering the page, returning to it or tapping refresh forces a query.
+      if (!key && current.syncUsage && (force || initialUsage.current)) {
+        initialUsage.current=false;
+        const bridge=desktopBridge(exit.current);
+        try {
+          await bridge.invoke("sync_usage");
+          if(!stale())setUsageWarning("");
+        } catch (error) {
+          // The usage provider may be unavailable while the desktop is online.
+          // Read the overview anyway and let that request confirm connectivity.
+          const reason=error instanceof Error && /^(Codex|Gemini|Codex 和 Gemini) 官方用量同步失败$/.test(error.message)
+            ? error.message : "实时用量查询失败";
+          if(!stale())setUsageWarning(reason+"，下方为桌面已有数据，请稍后重试。");
+        } finally {bridge.close()}
+        if(stale())return;
+      }
+      const a=await call<Pool>({operation:current.overview?"overview":"accounts"});
       if(stale())return;
       if(!a.page)return failure(a);
-      const m=manage ? await call<Models>({operation:"models"}) : undefined;
+      const m=current.canManage ? await call<Models>({operation:"models"}) : undefined;
       if(stale())return;
       if(m&&!m.page)return failure(m);
       setWaiting(pending);
@@ -194,7 +220,8 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
     window.scrollTo(0,0);
     const visibility=()=>{
       clearTimeout(timer.current);generation.current++;
-      setOnline(false);setConfirm("");
+      initialUsage.current=true;
+      setOnline(null);setBusy(true);setConfirm("");
       if(document.hidden&&desktop.receipt_scope){setPool(undefined);setModels(undefined)}
       if(!document.hidden)schedule(Math.max(0,limited.current-Date.now()));
     };
@@ -211,8 +238,8 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
     }catch{failure({state:"offline",paired:true})}
   }
   const blocked=busy||!online||waiting;
-  const canList=online && meta.permissions.includes("view") && !!meta.features?.includes("tasks");
-  const canDispatch=canList && meta.permissions.includes("tasks") && !!meta.features?.includes("task_control");
+  const canList=access.canList;
+  const canDispatch=access.canDispatch;
   usePhoneBack(()=>{
     if(confirm) setConfirm("");
     else onExit();
@@ -221,11 +248,11 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
   const available=pool?.accounts.filter(a=>a.status==="available").length;
   const refresh=(provider:string)=>void sync({operation:"usage-refresh",payload:JSON.stringify({provider})});
   return <div className="mobile-shell tasks accounts">
-    <header><strong>桌面 {meta.instance_id.slice(0,8)}</strong><span className="status">{online?"已连接":busy?"同步中":"离线"}</span>
+    <header><strong>桌面 {meta.instance_id.slice(0,8)}</strong><span className="status">{online?"已连接":online===false?"离线":busy||!notice?"同步中":"等待同步"}</span>
       <small>{manage?"账号调整":"查看权限"} · 最后同步 {last||"等待同步"}</small></header>
     <main>
       <h1>电脑额度与设置</h1>
-      {!manage&&<p>当前为只读，自动同步桌面用量。账号调整需在桌面配对时授权。</p>}
+      {!manage&&<p>{access.syncUsage ? "打开本页或点同步用量时实时查询。" : "当前桌面仅支持读取已有用量，更新桌面后可实时查询。"}账号调整需在桌面配对时授权。</p>}
       {!pool&&!notice&&<p>正在读取桌面用量…</p>}
       {pool?.settings&&<details className="basic"><summary>桌面基本设置</summary>
         <p>执行权限 · {pool.settings.permission==="AskApproval"?"请求批准":"完全控制"}<br/>
@@ -235,12 +262,13 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
         {pool.settings.projects} 个项目 · {pool.settings.sessions} 个会话</p>
       </details>}
       {notice&&<div role="status">{notice}</div>}
-      {missing&&scope&&original.current?.key===missing&&<button disabled={busy||!online}
+      {usageWarning&&<div role="status">{usageWarning}</div>}
+      {manage&&missing&&scope&&original.current?.key===missing&&<button disabled={busy||!online}
         onClick={()=>void sync(original.current)}>已核对配置，按原内容和请求键重试</button>}
-      {missing&&!scope&&<button disabled={busy||!online} onClick={acknowledgeMissing}>已核对配置，停止查询本次回执</button>}
+      {manage&&missing&&!scope&&<button disabled={busy||!online} onClick={acknowledgeMissing}>已核对配置，停止查询本次回执</button>}
       {pool&&<>
         <div className="task-line"><h2>Codex · {available}/{pool.accounts.length} 可用</h2>
-          <button className="back" disabled={blocked} onClick={()=>manage?refresh("codex"):void sync()}>{manage?"刷新用量":"同步用量"}</button></div>
+          <button className="back" disabled={blocked} onClick={()=>manage?refresh("codex"):void sync(undefined,true)}>{manage?"刷新用量":"同步用量"}</button></div>
         <p>下次新会话{pool.candidate?" · "+pool.candidate.slice(0,8):""} · {pool.reason}</p>
         <p className="task-muted">按桌面列表顺序展示。首选为第一个可用账号，候选由桌面实时计算，调整不影响运行中的步骤。</p>
         {!pool.accounts.length&&<p>请在桌面添加并登录账号。</p>}
@@ -250,8 +278,8 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
           const change=(body:object)=>void sync({operation:"account-change",id:a.id,revision:pool.revision,payload:JSON.stringify(body)});
           return <article key={a.id}>
             <div className="task-line"><strong>{i+1}. 账号 {a.id.slice(0,8)}</strong>
-              <span className={"phase "+(a.status==="available"?"completed":"quota")}>{statuses[a.status]||"未知"}</span></div>
-            <small>{a.enabled?"已启用":"已停用"}{pool.accounts.find(x=>x.status==="available")?.id===a.id?" · 首选":""}{pool.candidate===a.id?" · 下次候选":""}{a.reset?" · 预计恢复 "+timestamp(a.reset):""}</small>
+              <span className={"phase "+(a.status==="available"?"completed":"quota")}>{protocolLabel(statuses,a.status) ?? "未知"}</span></div>
+            <small>{a.enabled?"已启用":"已停用"}{pool.accounts.find(x=>x.status==="available")?.id===a.id?" · 首选":""}{pool.candidate===a.id?" · 下次候选":""}{a.status==="exhausted"?" · 预计恢复 "+timestamp(a.reset)+" · 自动检测恢复后自动继续":""}</small>
             <UsageBars data={a.usage} codex/>
             {manage&&(confirming?<><p role="alert">这是最后一个可用账号。停用后新的 Codex 步骤将没有可用账号，已运行的步骤不迁移。</p>
               <div className="buttons"><button disabled={blocked} onClick={()=>change({enabled:false,confirm_last:true})}>确认停用</button>
@@ -262,21 +290,31 @@ export function AccountScreen({desktop,onExit,onTasks}:{desktop:Desktop;onExit:(
           </article>;
         })}
         <div className="task-line"><h2>Gemini · Antigravity</h2>
-          <button className="back" disabled={blocked} onClick={()=>manage?refresh("gemini"):void sync()}>{manage?"刷新用量":"同步用量"}</button></div>
-        <article><UsageBars data={pool.gemini}/></article>
+          <button className="back" disabled={blocked} onClick={()=>manage?refresh("gemini"):void sync(undefined,true)}>{manage?"刷新用量":"同步用量"}</button></div>
+        <article>
+          {pool.gemini && Array.from(new Set(pool.gemini.windows.map(w=>w.group))).map(group=>{
+            const info=usageGroupQuotaStatus(pool.gemini?.windows, group, pool.gemini?.failed);
+            if(!info)return null;
+            return <div key={group}>
+              <div className="task-line"><strong>{group==="Gemini Models"?"Gemini 模型池":group==="Claude and GPT models"?"伙伴模型池":group}</strong>
+                <span className={"phase "+(info.status==="available"?"completed":"quota")}>{statuses[info.status]}</span></div>
+              {info.status==="exhausted"&&<small>预计恢复 {timestamp(info.resetAt)} · 自动检测恢复后自动继续</small>}
+            </div>;
+          })}
+          <UsageBars data={pool.gemini}/>
+        </article>
       </>}
-      {models&&<>
+      {manage&&models&&<>
         <h2>默认模型</h2>
-        <p>DeepSeek 密钥{models.configured?"已配置":"未配置"}。登录与凭据设置请在桌面完成。</p>
-        {models.agents.map(item=><ModelEditor key={item.agent+models.revision+JSON.stringify(item.choices)}
+        {models.agents.filter(item=>["GPT","Gemini"].includes(item.agent)).map(item=><ModelEditor key={item.agent+models.revision+JSON.stringify(item.choices)}
           item={item} disabled={blocked} save={(model,effort)=>void sync({operation:"model-change",id:item.agent,revision:models.revision,payload:JSON.stringify({model,effort})})}/>)}
       </>}
     </main>
-    <PhoneNav current="accounts" canList={canList} canDispatch={canDispatch} canView
+    <PhoneNav current="accounts" canList={canList} canDispatch={canDispatch} canView unread={unread}
       onOpen={page=>{
         if(page==="home") onExit();
-        else if(page==="accounts") void sync();
-        else onTasks(meta,page==="dispatch");
+        else if(page==="accounts") void sync(undefined,true);
+        else onTasks(page==="dispatch");
       }}/>
   </div>;
 }

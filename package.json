@@ -1,11 +1,11 @@
 {
   "name": "harness",
   "private": true,
-  "version": "2.2.7",
+  "version": "2.2.9",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --experimental-strip-types --test src/quotaWait.test.mjs src/progress.test.mjs src/modelSettings.test.mjs src/mobile/usageWindows.test.mjs src/taskAlerts.test.mjs",
+    "test": "node --experimental-strip-types --test src/quotaWait.test.mjs src/progress.test.mjs src/modelSettings.test.mjs src/mobile/usageWindows.test.mjs src/mobile/protocol.test.mjs src/taskAlerts.test.mjs",
     "build": "tsc && vite build",
     "build:mobile": "tsc && vite build src/mobile --outDir ../../dist-mobile --emptyOutDir",
     "preview": "vite preview",

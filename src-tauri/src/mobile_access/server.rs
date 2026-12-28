@@ -1,4 +1,5 @@
 use super::*;
+use crate::mobile_protocol::ClientHello;
 use crate::mobile_protocol::transport::{self as wire, Message, Op};
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -123,7 +124,7 @@ impl Hub {
             return self.epoch == epoch
                 && self.active.is_none()
                 && desk.id.cert_expires > now()
-                && desk.id.active.as_ref().is_some_and(|b| {
+                && desk.id.devices.iter().any(|b| {
                     !b.route_id.is_empty()
                         && b.device.id == device
                         && b.device.expires > now()
@@ -133,15 +134,14 @@ impl Hub {
         }
         self.epoch == epoch
             && self.active.is_some()
-            && self
-                .id
-                .as_ref()
-                .and_then(|i| i.device.as_ref())
-                .is_some_and(|d| {
+            && self.id.as_ref().is_some_and(|i| {
+                i.devices.iter().any(|d| {
                     d.id == device
                         && d.expires > now()
+                        && d.permissions.iter().any(|p| p == "view")
                         && d.permissions.iter().any(|p| p == permission)
                 })
+            })
     }
 
     fn claim(&mut self, req: Pair) -> Api<(Instant, oneshot::Receiver<Value>)> {
@@ -178,29 +178,39 @@ impl Hub {
     }
     fn exchange(&mut self, req: Exchange) -> Api<Value> {
         self.expire();
-        let device = self
+        let (device_id, permissions) = self
             .id
             .as_ref()
-            .and_then(|id| id.device.as_ref())
-            .filter(|d| {
-                d.expires > now()
-                    && req.device_id == d.id
-                    && hex(&req.credential, 64)
-                    && digest(req.credential) == d.secret_hash
+            .and_then(|id| {
+                id.devices.iter().find(|d| {
+                    d.expires > now()
+                        && req.device_id == d.id
+                        && hex(&req.credential, 64)
+                        && digest(&req.credential) == d.secret_hash
+                })
             })
+            .map(|d| (d.id.clone(), d.permissions.clone()))
             .ok_or(Status::UNAUTHORIZED)?;
         let token = random_hex::<32>().map_err(|_| Status::INTERNAL_SERVER_ERROR)?;
-        if self.access.len() >= 8 {
-            self.access.remove(0);
+        // Cap tokens per device so one phone's refreshes cannot evict another phone.
+        let device_tokens: Vec<usize> = self
+            .access
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.device == device_id)
+            .map(|(idx, _)| idx)
+            .collect();
+        if device_tokens.len() >= 4 {
+            self.access.remove(device_tokens[0]);
         }
         self.access.push(Access {
-            device: device.id.clone(),
+            device: device_id,
             hash: digest(&token),
             deadline: Instant::now() + Duration::from_secs(ACCESS_SECONDS),
             expires: now() + ACCESS_SECONDS as i64,
         });
         Ok(
-            json!({"access_token":token,"expires_in":ACCESS_SECONDS,"permissions":device.permissions}),
+            json!({"access_token":token,"expires_in":ACCESS_SECONDS,"permissions":permissions}),
         )
     }
     fn authorize(&self, headers: &HeaderMap, permission: &str) -> Api<&Device> {
@@ -211,18 +221,18 @@ impl Hub {
             .filter(|v| hex(v, 64))
             .ok_or(Status::UNAUTHORIZED)?;
         let hash = digest(token);
+        let access = self
+            .access
+            .iter()
+            .find(|a| a.hash == hash && a.deadline > Instant::now() && a.expires > now())
+            .ok_or(Status::UNAUTHORIZED)?;
         let device = self
             .id
             .as_ref()
-            .and_then(|id| id.device.as_ref())
-            .filter(|d| {
-                d.expires > now()
-                    && self.access.iter().any(|a| {
-                        a.hash == hash
-                            && a.deadline > Instant::now()
-                            && a.expires > now()
-                            && a.device == d.id
-                    })
+            .and_then(|id| {
+                id.devices
+                    .iter()
+                    .find(|d| d.id == access.device && d.expires > now())
             })
             .ok_or(Status::UNAUTHORIZED)?;
         if !device.permissions.iter().any(|s| s == permission) {
@@ -250,15 +260,30 @@ async fn token(Extension(ctx): Extension<Context>, body: Bytes) -> Api<Json<Valu
 async fn meta(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Json<DesktopMeta>> {
     let hub = ctx.lock()?;
     let device = hub.authorize(&headers, "view")?;
-    Ok(Json(DesktopMeta {
+    let mut offers = headers.get_all("x-harness-client").iter();
+    let hello = offers.next().map(|value| {
+        let data = value.as_bytes();
+        if data.len() > 2048 || !data.trim_ascii_start().starts_with(b"{") {
+            return Err(Status::BAD_REQUEST);
+        }
+        serde_json::from_slice::<ClientHello>(data).map_err(|_| Status::BAD_REQUEST)
+    }).transpose()?;
+    if offers.next().is_some() {
+        return Err(Status::BAD_REQUEST);
+    }
+    DesktopMeta {
         alerts: tasks::phone_alerts(&hub.task_source),
         desktop_version: env!("CARGO_PKG_VERSION").into(),
         protocol_major: PROTOCOL_MAJOR,
+        protocol_minor: 0,
         instance_id: hub.id.as_ref().unwrap().id.clone(),
         receipt_scope: None,
         permissions: device.permissions.clone(),
-        features: vec!["tasks".into(), "task_control".into(), "accounts".into()],
-    }))
+        features: vec![],
+    }
+    .negotiate(hello.as_ref())
+    .map(Json)
+    .map_err(|_| Status::UPGRADE_REQUIRED)
 }
 
 async fn task_read(
@@ -355,17 +380,43 @@ async fn control_read(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Api<Json<Value>> {
-    let hub = ctx.lock()?;
     let catalog = uri.path() == "/api/v1/catalog";
-    let device = ctx.authorize(&hub, &headers, if catalog { "tasks" } else { "view" })?;
+    if catalog {
+        let (source, _cfg) = {
+            let hub = ctx.lock()?;
+            ctx.authorize(&hub, &headers, "tasks")?;
+            let source = hub
+                .task_source
+                .upgrade()
+                .ok_or(Status::SERVICE_UNAVAILABLE)?;
+            let cfg = source
+                .lock()
+                .map_err(|_| Status::SERVICE_UNAVAILABLE)?
+                .config
+                .clone();
+            (source, cfg)
+        };
+        #[cfg(not(test))]
+        if !crate::capabilities::recently_refreshed(Duration::from_secs(3)) {
+            let fresh =
+                crate::capabilities::query_all_capabilities_with_timeout(&_cfg, Duration::from_secs(10))
+                    .await;
+            if let Ok(mut g) = source.lock() {
+                g.capabilities = fresh;
+            }
+        }
+        let hub = ctx.lock()?;
+        ctx.authorize(&hub, &headers, "tasks")?;
+        let g = source.lock().map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+        return Ok(Json(crate::runner::mobile::catalog(&g)));
+    }
+    let hub = ctx.lock()?;
+    let device = ctx.authorize(&hub, &headers, "view")?;
     let source = hub
         .task_source
         .upgrade()
         .ok_or(Status::SERVICE_UNAVAILABLE)?;
     let g = source.lock().map_err(|_| Status::SERVICE_UNAVAILABLE)?;
-    if catalog {
-        return Ok(Json(crate::runner::mobile::catalog(&g)));
-    }
     let key = uri.path().rsplit('/').next().unwrap_or_default();
     if !hex(key, 32) {
         return Err(Status::BAD_REQUEST);
@@ -687,7 +738,10 @@ async fn settings_write(
                 .values()
                 .filter(|r| r.id == id && r.settings_at.is_some())
             {
-                running |= r.state == "accepted";
+                if r.usage_epoch.is_some_and(|epoch| epoch != ctx.epoch) {
+                    continue;
+                }
+                running |= r.state == "accepted" && r.usage_epoch == Some(ctx.epoch);
                 limited |= r.settings_at.is_some_and(|t| at - t < 15);
             }
             if limited && !running {
@@ -705,6 +759,9 @@ async fn settings_write(
             "model"
         };
         let mut receipt = crate::runner::mobile::Receipt::settings(hash, target.to_owned(), at);
+        if refresh {
+            receipt.usage_epoch = Some(ctx.epoch);
+        }
         g.persisted.operations.insert(key.clone(), receipt.clone());
         if (hub.save)(&g.persisted).is_err() {
             g.persisted.operations.remove(&key);
@@ -713,10 +770,9 @@ async fn settings_write(
         let operation = if refresh {
             if !running {
                 let ctx = ctx.clone();
-                let device = device.id.clone();
                 let provider = id.to_string();
                 tokio::spawn(async move {
-                    refresh_usage(ctx, device, provider).await;
+                    refresh_usage(ctx, provider).await;
                 });
             }
             "usage-refresh"
@@ -770,15 +826,32 @@ async fn settings_write(
     .map_err(|_| Status::SERVICE_UNAVAILABLE)?
 }
 
-// Share one in-flight official query per provider. No configuration locks span an await.
-async fn refresh_usage(ctx: Context, device: String, provider: String) {
-    let (source, store, save, authorized) = {
+// Joins and completion both run under the Hub and state locks. There is at
+// most one in-flight query per (service epoch, provider).
+async fn refresh_usage(ctx: Context, provider: String) {
+    let pending = |r: &crate::runner::mobile::Receipt| {
+        r.id == provider && r.usage_epoch == Some(ctx.epoch) && r.state == "accepted"
+    };
+    let authorized = |h: &Hub, key: &str| {
+        key.split_once(':')
+            .is_some_and(|(device, _)| h.authorized_job(ctx.epoch, device, "accounts"))
+    };
+    let (source, store) = {
         let Ok(h) = ctx.service.0.lock() else { return };
         let Some(source) = h.task_source.upgrade() else {
             return;
         };
-        let authorized = h.authorized_job(ctx.epoch, &device, "accounts");
-        (source, h.accounts.clone(), h.save, authorized)
+        let Ok(mut g) = source.lock() else { return };
+        // Finish an empty group under the same locks used to join it.
+        if !g.persisted.operations.iter().any(|(k, r)| pending(r) && authorized(&h, k)) {
+            for r in g.persisted.operations.values_mut().filter(|r| pending(r)) {
+                r.finish("rejected", "设备授权已失效");
+            }
+            let _ = (h.save)(&g.persisted);
+            return;
+        }
+        drop(g);
+        (source, h.accounts.clone())
     };
     let query = async {
         // Remote tests never invoke either provider, even with a synthetic login.
@@ -798,21 +871,19 @@ async fn refresh_usage(ctx: Context, device: String, provider: String) {
             store.refresh_usage(true).await.is_ok()
         }
     };
-    let success = authorized && query.await;
+    let success = query.await;
+    let Ok(h) = ctx.service.0.lock() else { return };
     let Ok(mut g) = source.lock() else { return };
-    for r in g
-        .persisted
-        .operations
-        .values_mut()
-        .filter(|r| r.id == provider && r.settings_at.is_some() && r.state == "accepted")
-    {
-        if success {
+    for (key, r) in g.persisted.operations.iter_mut().filter(|(_, r)| pending(r)) {
+        if !authorized(&h, key) {
+            r.finish("rejected", "设备授权已失效");
+        } else if success {
             r.finish("done", "已完成查询，请核对各组用量状态");
         } else {
             r.finish("rejected", "无法刷新官方用量，请回桌面检查授权或服务状态");
         }
     }
-    let _ = save(&g.persisted);
+    let _ = (h.save)(&g.persisted);
 }
 
 async fn unlink(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Status> {
@@ -825,9 +896,19 @@ async fn unlink(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<S
 
 // Bulk transfers have a separate frame budget so they do not exhaust
 // the ordinary task, authentication and pairing request window.
-type Limits = Arc<Mutex<(Instant, u32, u32, u32)>>;
+#[derive(Default)]
+struct Limits {
+    // Only a verified LAN device ID can create a bucket. Anonymous requests,
+    // including all pairing and token exchanges, share the None bucket.
+    windows: std::collections::HashMap<Option<String>, (Instant, u32, u32, u32)>,
+}
 
-async fn limit(State(limits): State<Limits>, req: Request, next: Next) -> Response {
+async fn limit(
+    State(limits): State<Arc<Mutex<Limits>>>,
+    Extension(ctx): Extension<Context>,
+    req: Request,
+    next: Next,
+) -> Response {
     let path = req.uri().path();
     if req.uri().query().is_some()
         && (req.method() != axum::http::Method::GET
@@ -835,14 +916,24 @@ async fn limit(State(limits): State<Limits>, req: Request, next: Next) -> Respon
     {
         return Status::BAD_REQUEST.into_response();
     }
-    let limited = {
-        let Ok(mut count) = limits.lock() else {
+    // Remote requests already consumed the route's budget in Desk::data.
+    if ctx.remote.is_none() {
+        let device = if matches!(path, "/api/v1/pair" | "/api/v1/sessions/token") {
+            None
+        } else {
+            let hub = match ctx.lock() {
+                Ok(hub) => hub,
+                Err(status) => return status.into_response(),
+            };
+            hub.authorize(req.headers(), "view").ok().map(|d| d.id.clone())
+        };
+        let Ok(mut limits) = limits.lock() else {
             return Status::SERVICE_UNAVAILABLE.into_response();
         };
-        if count.0.elapsed() >= Duration::from_secs(60) {
-            *count = (Instant::now(), 0, 0, 0)
-        }
-        if path == "/api/v1/workspace" {
+        let t = Instant::now();
+        limits.windows.retain(|_, w| t.duration_since(w.0) < Duration::from_secs(60));
+        let count = limits.windows.entry(device).or_insert((t, 0, 0, 0));
+        let limited = if path == "/api/v1/workspace" {
             count.3 = count.3.saturating_add(1);
             count.3 > 600
         } else {
@@ -851,10 +942,17 @@ async fn limit(State(limits): State<Limits>, req: Request, next: Next) -> Respon
                 count.2 = count.2.saturating_add(1);
             }
             count.1 > 90 || (path == "/api/v1/pair" && count.2 > 6)
+        };
+        if limited {
+            return (Status::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response();
         }
-    };
-    if limited {
-        return (Status::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response();
+    }
+    // A legacy request has only the /api/v1 prefix. Reject an explicit
+    // incompatible major before any write, including a cached-token request.
+    for version in req.headers().get_all("x-harness-protocol-major") {
+        if version.to_str().ok().and_then(|v| v.parse::<u16>().ok()) != Some(PROTOCOL_MAJOR) {
+            return Status::UPGRADE_REQUIRED.into_response();
+        }
     }
     let operation = match path {
         "/api/v1/pair" => "pair",
@@ -876,7 +974,7 @@ async fn limit(State(limits): State<Limits>, req: Request, next: Next) -> Respon
 }
 
 pub(super) fn routes() -> Router {
-    let limits: Limits = Arc::new(Mutex::new((Instant::now(), 0, 0, 0)));
+    let limits = Arc::new(Mutex::new(Limits::default()));
     Router::new()
         .route("/api/v1/pair", post(pair))
         .route("/api/v1/sessions/token", post(token))
@@ -963,8 +1061,7 @@ impl Reply<'_> {
             let device = hub
                 .id
                 .as_ref()
-                .and_then(|i| i.device.as_ref())
-                .filter(|d| d.id == *id && d.expires > now())
+                .and_then(|i| i.devices.iter().find(|d| d.id == *id && d.expires > now()))
                 .ok_or(Status::UNAUTHORIZED)?;
             if !device.retains(permissions) {
                 return Err(Status::FORBIDDEN);
@@ -993,7 +1090,7 @@ pub(super) fn request_for(req: &wire::Request, body: &[u8]) -> Api<Request> {
         p.key.is_empty()
     };
     let valid_agent = if req.op == ModelChange {
-        matches!(p.agent.as_str(), "GPT" | "Gemini" | "DeepSeek")
+        matches!(p.agent.as_str(), "GPT" | "Gemini")
     } else {
         p.agent.is_empty()
     };
@@ -1128,10 +1225,23 @@ impl Channel {
         if hub.listener_stop.is_some() {
             return Err(Status::CONFLICT);
         }
-        let grant = hub
-            .id
-            .as_ref()
-            .and_then(|i| i.device.as_ref())
+        let grant = req
+            .headers
+            .authorization
+            .strip_prefix("Bearer ")
+            .filter(|v| hex(v, 64))
+            .and_then(|token| {
+                let hash = digest(token);
+                hub.access
+                    .iter()
+                    .find(|a| a.hash == hash && a.deadline > Instant::now() && a.expires > now())
+                    .map(|a| a.device.as_str())
+            })
+            .and_then(|device_id| {
+                hub.id
+                    .as_ref()
+                    .and_then(|i| i.devices.iter().find(|d| d.id == device_id))
+            })
             .map(|d| (d.id.clone(), d.permissions.clone()));
         let flow = &mut hub.active.as_mut().unwrap().flow;
         if flow.received.checked_add(1) != Some(req.seq) || flow.pending.contains(&req.rid) {

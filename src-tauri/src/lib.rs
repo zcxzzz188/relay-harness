@@ -42,6 +42,8 @@ mod mobile_access;
 
 #[cfg(desktop)]
 mod desktop;
+#[cfg(desktop)]
+mod update_check;
 #[cfg(windows)]
 mod notifications;
 #[cfg(desktop)]

@@ -83,7 +83,7 @@ fn one_time_expiry_reissue_and_approval_binding() {
     let id = h.pending.as_ref().unwrap().request_id.clone();
     h.decide(&id, false, false, false).unwrap();
     assert!(reply.try_recv().is_err());
-    assert!(h.id.as_ref().unwrap().device.is_none());
+    assert!(h.id.as_ref().unwrap().devices.is_empty());
     let req = issue(&mut h);
     let (_, _reply) = h.claim(req).unwrap();
     let p = h.pending.as_mut().unwrap();
@@ -95,36 +95,50 @@ fn one_time_expiry_reissue_and_approval_binding() {
 fn scopes_and_immediate_revocation() {
     let (mut h, _rx) = fixture();
     assert!(h.authorize(&HeaderMap::new(), "view").is_err());
-    let pair = approve(&mut h, false);
-    let headers = login(&mut h, &pair);
-    assert!(h.authorize(&headers, "view").is_ok());
+    let first = approve(&mut h, false);
+    let first_headers = login(&mut h, &first);
+    assert!(h.authorize(&first_headers, "view").is_ok());
     assert_eq!(
-        h.authorize(&headers, "tasks").err(),
+        h.authorize(&first_headers, "tasks").err(),
         Some(Status::FORBIDDEN)
     );
     assert_eq!(
-        h.authorize(&headers, "accounts").err(),
+        h.authorize(&first_headers, "accounts").err(),
         Some(Status::FORBIDDEN)
     );
-    let replacement = approve(&mut h, true);
-    assert!(h.authorize(&headers, "view").is_err());
-    assert!(h.exchange(exchange_data(&pair)).is_err());
-    let headers = login(&mut h, &replacement);
-    let id = h.authorize(&headers, "tasks").unwrap().id.clone();
+    let second = approve(&mut h, true);
+    // Pairing a second phone keeps the first phone online and valid.
+    assert!(h.authorize(&first_headers, "view").is_ok());
+    assert!(h.exchange(exchange_data(&first)).is_ok());
+    let second_headers = login(&mut h, &second);
+    let second_id = h.authorize(&second_headers, "tasks").unwrap().id.clone();
     assert!(h.change("another", None).is_err());
-    h.change(&id, Some("tasks")).unwrap();
+    h.change(&second_id, Some("tasks")).unwrap();
     assert_eq!(
-        h.authorize(&headers, "tasks").err(),
+        h.authorize(&second_headers, "tasks").err(),
         Some(Status::FORBIDDEN)
     );
-    assert!(h.authorize(&headers, "view").is_ok());
-    h.change(&id, None).unwrap();
+    assert!(h.authorize(&second_headers, "view").is_ok());
+    assert!(h.authorize(&first_headers, "view").is_ok());
+    h.change(&second_id, None).unwrap();
     assert_eq!(
-        h.authorize(&headers, "view").err(),
+        h.authorize(&second_headers, "view").err(),
         Some(Status::UNAUTHORIZED)
     );
     assert_eq!(
-        h.exchange(exchange_data(&replacement)).err(),
+        h.exchange(exchange_data(&second)).err(),
+        Some(Status::UNAUTHORIZED)
+    );
+    // Revoking the second phone does not kick the first phone.
+    assert!(h.authorize(&first_headers, "view").is_ok());
+    let first_id = first["device_id"].as_str().unwrap();
+    h.change(first_id, None).unwrap();
+    assert_eq!(
+        h.authorize(&first_headers, "view").err(),
+        Some(Status::UNAUTHORIZED)
+    );
+    assert_eq!(
+        h.exchange(exchange_data(&first)).err(),
         Some(Status::UNAUTHORIZED)
     );
 }
@@ -152,7 +166,7 @@ fn desktop_task_grant_is_device_bound_and_never_available_over_workspace() {
     assert_eq!(h.authorize(&headers, "accounts").err(), Some(Status::FORBIDDEN));
     h.change(id, Some("tasks")).unwrap();
     assert_eq!(h.authorize(&headers, "tasks").err(), Some(Status::FORBIDDEN));
-    h.id.as_mut().unwrap().device.as_mut().unwrap().expires = now();
+    h.id.as_mut().unwrap().devices[0].expires = now();
     assert!(h.grant_tasks(id, false).is_err());
     h.change(id, None).unwrap();
     assert!(h.grant_tasks(id, false).is_err());
@@ -166,7 +180,7 @@ fn expired_tokens_device_expiry_and_shutdown() {
     h.access[0].deadline = Instant::now();
     assert!(h.authorize(&headers, "view").is_err());
     let headers = login(&mut h, &pair);
-    h.id.as_mut().unwrap().device.as_mut().unwrap().expires = now();
+    h.id.as_mut().unwrap().devices[0].expires = now();
     assert!(h.authorize(&headers, "view").is_err());
     assert!(h.exchange(exchange_data(&pair)).is_err());
     h.stop().unwrap();
@@ -187,7 +201,7 @@ fn interrupted_or_unsaved_pair_never_returns_a_credential() {
     h.storage = Ok(storage::Store::Memory(Err("unavailable".into())));
     assert!(h.decide(&id, true, false, false).is_err());
     assert!(reader.try_recv().is_err());
-    assert!(h.id.as_ref().unwrap().device.is_none());
+    assert!(h.id.as_ref().unwrap().devices.is_empty());
 }
 
 #[test]
@@ -243,9 +257,45 @@ mod management {
 
     impl Drop for TestFile {
         fn drop(&mut self) {
-            for ext in ["dpapi.tmp", "dpapi", "lock"] {
+            for ext in ["dpapi.tmp", "dpapi", "remote.dpapi.tmp", "remote.dpapi", "lock"] {
                 let _ = fs::remove_file(self.0.with_extension(ext));
             }
+        }
+    }
+
+    #[test]
+    fn legacy_dpapi_files_migrate_and_reopen_without_losing_credentials() {
+        let file = TestFile::new();
+        let (mut h, _stop) = fixture();
+        let pair = approve(&mut h, true);
+        let mut lan = serde_json::to_value(h.id.as_ref().unwrap()).unwrap();
+        let mut device = lan.as_object_mut().unwrap().remove("devices").unwrap()[0].clone();
+        device.as_object_mut().unwrap().remove("name");
+        lan["device"] = device.clone();
+        let mut remote = serde_json::to_value(storage::RemoteId::new(
+            "wss://test.workers.dev/relay/v2".into(), "test.workers.dev".into(),
+        ).unwrap()).unwrap();
+        remote.as_object_mut().unwrap().remove("devices");
+        let route = random_hex::<16>().unwrap();
+        remote["active"] = json!({
+            "device":device, "route_id":route, "grant_id":random_hex::<16>().unwrap(),
+            "activate_by":now() - 1,
+        });
+        fs::write(&file.0, storage::seal_legacy(&lan)).unwrap();
+        fs::write(file.0.with_extension("remote.dpapi"), storage::seal_legacy(&remote)).unwrap();
+        for _ in 0..2 {
+            let store = storage::Store::acquire(file.0.clone()).unwrap();
+            let lan = store.load().unwrap().unwrap();
+            let remote = store.load_remote().unwrap().unwrap();
+            assert!(lan.device.is_none() && remote.active.is_none());
+            assert_eq!((lan.devices.len(), remote.devices.len()), (1, 1));
+            assert_eq!(lan.devices[0].name, "");
+            assert_eq!(remote.devices[0].route_id, route);
+            assert_eq!(remote.devices[0].device.secret_hash, lan.devices[0].secret_hash);
+            store.save(&lan).unwrap();
+            store.save_remote(&remote).unwrap();
+            h.id = Some(lan);
+            login(&mut h, &pair);
         }
     }
 
@@ -423,7 +473,7 @@ mod management {
         assert_blocked(&blocked, device);
         let last = file.open();
         let mut hub = last.0.lock().unwrap();
-        assert!(hub.id.as_ref().unwrap().device.is_none());
+        assert!(hub.id.as_ref().unwrap().devices.is_empty());
         assert_eq!(
             hub.exchange(exchange_data(&pair)).err(),
             Some(Status::UNAUTHORIZED)
@@ -467,7 +517,7 @@ mod management {
         let next = file.open();
         let hub = next.0.lock().unwrap();
         let id = hub.id.as_ref().unwrap();
-        assert!(!id.enabled && id.device.is_none());
+        assert!(!id.enabled && id.devices.is_empty());
     }
 }
 
@@ -525,6 +575,125 @@ mod memory {
         Request::post("/api/v1/pair")
             .body(Body::from(body))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn lan_business_limits_follow_the_device_across_token_rotation() {
+        let (mut client, _source, _jobs) = open();
+        let a = client.pair().await;
+        let b = client.pair().await;
+        client.login(&a).await;
+        for (op, limit) in [(Op::Tasks, 90), (Op::Workspace, 600)] {
+            for i in 0..=limit {
+                if i == limit {
+                    client.login(&a).await;
+                }
+                let status = if op == Op::Tasks {
+                    client.simple(op, b"").await.0.status
+                } else {
+                    client.send(op, json!({}), json!({"Idempotency-Key":format!("{i:032x}")}),
+                        br#"{"offset":0,"data":"YQ==","more":true}"#).await.0.status
+                };
+                assert_eq!(status, if i == limit { 429 } else { 200 }, "{op:?} {i}");
+            }
+        }
+        client.login(&b).await;
+        assert_eq!(client.simple(Op::Tasks, b"").await.0.status, 200);
+        let workspace = client.send(Op::Workspace, json!({}), json!({"Idempotency-Key":"a".repeat(32)}),
+            br#"{"offset":0,"data":"YQ==","more":true}"#).await;
+        assert_eq!(workspace.0.status, 200);
+    }
+
+    #[tokio::test]
+    async fn usage_refresh_after_lan_restart_finishes_in_its_own_epoch() {
+        let (mut client, source, _jobs) = open();
+        let pool = crate::codex_accounts::tests::Fixture::new();
+        pool.accounts(&[]);
+        let a = client.pair().await;
+        let b = client.pair().await;
+        let service = client.channel.ctx.service.clone();
+        service.0.lock().unwrap().accounts = pool.0.clone();
+        let keys = [&a, &b].map(|d| format!("{}:{}", d["device_id"].as_str().unwrap(), "1".repeat(32)));
+        let gate = crate::usage::REFRESH_LOCK.lock().await;
+        for device in [&a, &b] {
+            client.login(device).await;
+            let (res, value) = client.send(
+                Op::UsageRefresh, json!({}), json!({"Idempotency-Key":"1".repeat(32)}),
+                br#"{"provider":"codex"}"#,
+            ).await;
+            assert_eq!(res.status, 202);
+            assert_eq!(value["state"], "accepted");
+            if device == &a {
+                tokio::task::yield_now().await;
+                let mut hub = service.0.lock().unwrap();
+                hub.stop().unwrap();
+                hub.id.as_mut().unwrap().enabled = true;
+                hub.enable().unwrap();
+                client.channel = hub.channel(service.clone());
+                client.seq = 0;
+            }
+        }
+        drop(gate);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                {
+                    let g = source.lock().unwrap();
+                    let [old, new] = keys.each_ref().map(|k| &g.persisted.operations[k].state);
+                    if old != "accepted" && new != "accepted" {
+                        assert_eq!(old, "rejected");
+                        assert_eq!(new, "done");
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(client.receipt(&"1".repeat(32)).await.1["state"], "done");
+    }
+
+    #[tokio::test]
+    async fn shared_usage_refresh_checks_each_receipt_before_and_after_query() {
+        use crate::runner::mobile::Receipt;
+        let (client, source, _jobs) = open();
+        let pool = crate::codex_accounts::tests::Fixture::new();
+        pool.accounts(&[]);
+        let a = client.pair().await;
+        let b = client.pair().await;
+        let ctx = &client.channel.ctx;
+        let provider = "usage:codex";
+        let receipt = || {
+            let mut r = Receipt::settings("hash".into(), provider.into(), now());
+            r.usage_epoch = Some(ctx.epoch);
+            r
+        };
+        let keys = [&a, &b].map(|d| format!("{}:{}", d["device_id"].as_str().unwrap(), "1".repeat(32)));
+        {
+            let mut hub = ctx.lock().unwrap();
+            hub.accounts = pool.0.clone();
+            hub.change(a["device_id"].as_str().unwrap(), None).unwrap();
+            let mut g = source.lock().unwrap();
+            for key in &keys {
+                g.persisted.operations.insert(key.clone(), receipt());
+            }
+        }
+        refresh_usage(ctx.clone(), provider.into()).await;
+        {
+            let mut g = source.lock().unwrap();
+            assert_eq!(g.persisted.operations[&keys[0]].state, "rejected");
+            assert_eq!(g.persisted.operations[&keys[1]].state, "done");
+            g.persisted.operations.insert(keys[1].clone(), receipt());
+        }
+        let gate = crate::usage::REFRESH_LOCK.lock().await;
+        let mut query = Box::pin(refresh_usage(ctx.clone(), provider.into()));
+        tokio::select! {
+            biased;
+            _ = &mut query => panic!("query completed before the provider was released"),
+            _ = tokio::task::yield_now() => {}
+        }
+        ctx.lock().unwrap().change(b["device_id"].as_str().unwrap(), Some("accounts")).unwrap();
+        drop(gate);
+        query.await;
+        assert_eq!(source.lock().unwrap().persisted.operations[&keys[1]].state, "rejected");
     }
 
     fn pair_body(ctx: &Context) -> String {
@@ -828,18 +997,73 @@ mod memory {
                     "replace" => {
                         approve(&mut hub, true);
                     }
-                    "expire" => hub.id.as_mut().unwrap().device.as_mut().unwrap().expires = now(),
+                    "expire" => hub.id.as_mut().unwrap().devices[0].expires = now(),
                     _ => unreachable!(),
                 }
             }
-            let denied = if event == "downgrade" { 403 } else { 401 };
-            assert_eq!(reply.bytes().unwrap_err(), denied, "{event}");
+            if event == "replace" {
+                assert!(reply.bytes().is_ok());
+            } else {
+                let denied = if event == "downgrade" { 403 } else { 401 };
+                assert_eq!(reply.bytes().unwrap_err(), denied, "{event}");
+            }
         }
     }
 
     fn payload() -> Vec<u8> {
         serde_json::to_vec(&json!({"project":"p","allowed":["Gpt"],"title":"请求","requirements":"检查","files":[],
             "steps":[{"agent":"Gpt","model":crate::models::DEFAULT_GPT_MODEL,"effort":"high","instruction":"检查"}]})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn private_meta_negotiates_without_changing_grants_or_legacy_shape() {
+        let (mut client, _source, jobs) = open();
+        let pair = client.pair().await;
+        client.login(&pair).await;
+        client.channel.ctx.lock().unwrap()
+            .change(pair["device_id"].as_str().unwrap(), Some("tasks")).unwrap();
+        let get = || Request::get("/api/v1/meta").header(header::AUTHORIZATION, &client.auth);
+        let channel = &client.channel;
+        let read = |req: Request| async move {
+            let res = channel.call(req).await.unwrap();
+            assert_eq!(res.status(), Status::OK);
+            serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 8192).await.unwrap()).unwrap()
+        };
+        let legacy = read(get().body(Body::empty()).unwrap()).await;
+        assert_eq!(legacy["protocol_major"], 1);
+        assert!(legacy.get("protocol_minor").is_none());
+        assert_eq!(legacy["features"], json!(["tasks", "task_control", "accounts"]));
+
+        let header = "x-harness-client";
+        let offer = json!({"protocol_major":1, "protocol_minor":8, "future":true,
+            "features":["tasks","future","task_control","interrupt","tasks"]});
+        let negotiated = read(get().header("x-harness-protocol-major", "1")
+            .header(header, offer.to_string()).body(Body::empty()).unwrap()).await;
+        assert_eq!(negotiated["protocol_minor"], crate::mobile_protocol::PROTOCOL_MINOR);
+        assert_eq!(negotiated["features"], json!(["tasks", "task_control", "interrupt"]));
+        assert_eq!(negotiated["permissions"], legacy["permissions"]);
+        assert!(!negotiated["permissions"].as_array().unwrap().contains(&json!("tasks")));
+        let empty = json!({"protocol_major":1, "protocol_minor":1, "features":[]});
+        let none = read(get().header(header, empty.to_string()).body(Body::empty()).unwrap()).await;
+        assert_eq!(none["features"], json!([]));
+
+        let other = json!({"protocol_major":2, "protocol_minor":0, "features":[]});
+        for (builder, expected) in [
+            (get().header(header, other.to_string()), Status::UPGRADE_REQUIRED),
+            (get().header(header, "[]"), Status::BAD_REQUEST),
+            (get().header(header, "{}"), Status::BAD_REQUEST),
+            (get().header(header, "x".repeat(2049)), Status::BAD_REQUEST),
+            (get().header(header, offer.to_string()).header(header, empty.to_string()), Status::BAD_REQUEST),
+            (Request::get("/api/v1/tasks").header(header::AUTHORIZATION, &client.auth)
+                .header("x-harness-protocol-major", "2"), Status::UPGRADE_REQUIRED),
+            (Request::delete("/api/v1/devices/self").header(header::AUTHORIZATION, &client.auth)
+                .header("x-harness-protocol-major", "2"), Status::UPGRADE_REQUIRED),
+        ] {
+            let res = client.channel.call(builder.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), expected);
+        }
+        assert_eq!(read(get().body(Body::empty()).unwrap()).await, legacy);
+        assert!(jobs.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -927,7 +1151,7 @@ mod memory {
                 match event {
                     "downgrade" => hub.change(&device, Some("tasks")).unwrap(),
                     "revoke" => hub.change(&device, None).unwrap(),
-                    "expire" => hub.id.as_mut().unwrap().device.as_mut().unwrap().expires = now(),
+                    "expire" => hub.id.as_mut().unwrap().devices[0].expires = now(),
                     "replace" => {
                         approve(&mut hub, true);
                     }
@@ -952,6 +1176,16 @@ mod memory {
                 client.seq = 0;
                 client.login(&pair).await;
                 assert_eq!(client.simple(Op::Meta, b"").await.0.status, 200);
+            } else if event == "replace" {
+                assert_eq!(client.submit(&"e".repeat(32), &payload()).await.0.status, 202);
+                assert!(claim_queued(&service, epoch, &device, &source, &job, |_| Ok(())).is_some());
+                let state = source.lock().unwrap();
+                assert_eq!(
+                    state.persisted.operations[&format!("{device}:{key}")].state,
+                    "done",
+                    "{event}"
+                );
+                continue;
             } else {
                 let expected = if event == "downgrade" { 403 } else { 401 };
                 assert_eq!(client.submit(&key, &payload()).await.0.status, expected);
@@ -1437,9 +1671,7 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
         .id
         .as_mut()
         .unwrap()
-        .device
-        .as_mut()
-        .unwrap()
+        .devices[0]
         .permissions
         .push("accounts".into());
     let (code, pool_view) = https(addr, &cert, host, "GET", "accounts", token, "")
@@ -1688,4 +1920,92 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
     );
     service.0.lock().unwrap().stop().unwrap();
     task.await.unwrap();
+}
+
+#[test]
+fn lan_multi_device_coexist_independent_scopes_limits_and_migration() {
+    let (mut h, _rx) = fixture();
+    let approve_named = |hub: &mut Hub, name: &str, tasks: bool, accounts: bool| {
+        let mut req = issue(hub);
+        req.name = name.into();
+        let (_, mut rx) = hub.claim(req).unwrap();
+        let request = hub.pending.as_ref().unwrap().request_id.clone();
+        hub.decide(&request, true, tasks, accounts).unwrap();
+        rx.try_recv().unwrap()
+    };
+    let phone = approve_named(&mut h, "RealPhone", true, false);
+    let emu = approve_named(&mut h, "Pixel7-Emulator", false, false);
+    let phone_id = phone["device_id"].as_str().unwrap().to_string();
+    let emu_id = emu["device_id"].as_str().unwrap().to_string();
+    let phone_h_old = login(&mut h, &phone);
+    let emu_h = login(&mut h, &emu);
+
+    // Refreshing one device's access token repeatedly rotates only its own tokens, never another device's.
+    let mut phone_h = phone_h_old.clone();
+    for _ in 0..6 {
+        phone_h = login(&mut h, &phone);
+    }
+    assert_eq!(h.authorize(&phone_h_old, "view").err(), Some(Status::UNAUTHORIZED));
+    assert!(h.authorize(&emu_h, "view").is_ok());
+    assert_eq!(h.authorize(&emu_h, "tasks").err(), Some(Status::FORBIDDEN));
+    assert!(h.authorize(&phone_h, "tasks").is_ok());
+
+    let view = h.view();
+    assert_eq!(view["max_devices"], MAX_DEVICES);
+    assert_eq!(view["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(view["devices"][0]["name"], "RealPhone");
+    assert_eq!(view["devices"][1]["name"], "Pixel7-Emulator");
+
+    // Grant tasks only to emulator; revoke phone without affecting emulator.
+    h.grant_tasks(&emu_id, false).unwrap();
+    assert!(h.authorize(&emu_h, "tasks").is_ok());
+    h.change(&phone_id, Some("tasks")).unwrap();
+    assert_eq!(h.authorize(&phone_h, "tasks").err(), Some(Status::FORBIDDEN));
+    assert!(h.authorize(&emu_h, "tasks").is_ok());
+    h.change(&phone_id, None).unwrap();
+    assert_eq!(h.authorize(&phone_h, "view").err(), Some(Status::UNAUTHORIZED));
+    assert!(h.authorize(&emu_h, "tasks").is_ok());
+
+    // Enforce MAX_DEVICES cap and allow pairing again after revoking one slot.
+    let mut extras = vec![];
+    for idx in 1..MAX_DEVICES {
+        extras.push(approve_named(&mut h, &format!("Dev{idx}"), false, false));
+    }
+    assert_eq!(h.id.as_ref().unwrap().devices.len(), MAX_DEVICES);
+    assert!(h.qr().is_err());
+    h.change(extras[0]["device_id"].as_str().unwrap(), None).unwrap();
+    assert!(h.qr().is_ok());
+    approve_named(&mut h, "Replacement", false, false);
+    h.id.as_mut().unwrap().devices[0].expires = now();
+    assert_eq!(h.view()["devices"].as_array().unwrap().len(), MAX_DEVICES - 1);
+    assert!(h.qr().is_ok());
+    approve_named(&mut h, "NewPhone", false, false);
+
+    // Legacy single-device JSON migrates cleanly into `devices`.
+    let mut legacy_id = Identity::new(Ipv4Addr::LOCALHOST, "127.0.0.1".into()).unwrap();
+    let legacy_cred = random_hex::<32>().unwrap();
+    legacy_id.device = Some(Device {
+        id: random_hex::<16>().unwrap(),
+        name: String::new(),
+        secret_hash: digest(&legacy_cred),
+        expires: now() + 3600,
+        permissions: vec!["view".into(), "tasks".into()],
+    });
+    let mut raw = serde_json::to_value(&legacy_id).unwrap();
+    raw.as_object_mut().unwrap().remove("devices");
+    let mut migrated: Identity = serde_json::from_value(raw).unwrap();
+    migrated.normalize();
+    assert!(migrated.device.is_none());
+    assert_eq!(migrated.devices.len(), 1);
+    assert_eq!(migrated.devices[0].permissions, ["view", "tasks"]);
+    let first = migrated.devices[0].clone();
+    migrated.device = Some(first.clone());
+    migrated.devices.push(first.clone());
+    migrated.devices.extend(h.id.unwrap().devices);
+    migrated.devices[0].expires = now();
+    migrated.normalize();
+    assert_eq!(migrated.devices.len(), MAX_DEVICES);
+    assert_eq!(migrated.devices.iter().map(|d| &d.id).collect::<std::collections::HashSet<_>>().len(), MAX_DEVICES);
+    assert_eq!(migrated.devices.iter().filter(|d| d.id == first.id).count(), 1);
+    assert!(migrated.devices.iter().all(|d| d.expires > now()));
 }

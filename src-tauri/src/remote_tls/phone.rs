@@ -3,7 +3,7 @@
 use super::*;
 use crate::mobile_protocol::{
     transport::{Headers, Kind, Op, Outer, Request},
-    DesktopMeta, TaskQuery, PROTOCOL_MAJOR,
+    ClientHello, DesktopMeta, TaskQuery, PROTOCOL_MAJOR,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::{
@@ -100,6 +100,7 @@ pub(crate) struct Phone {
     unlink: bool,
     refreshed: bool,
     token: String,
+    meta_hello: bool,
     query: Option<Vec<u8>>,
 }
 #[derive(Default)]
@@ -165,6 +166,7 @@ impl Phone {
             unlink: op == 3,
             refreshed: false,
             token: String::new(),
+            meta_hello: false,
             query: None,
         })
     }
@@ -202,6 +204,20 @@ impl Phone {
             body,
         )
     }
+    fn request_meta_or_unlink(&mut self) -> Result<()> {
+        if self.unlink {
+            self.phase = Phase::Unlink;
+            return self.request(Op::Unlink, self.token.clone(), &());
+        }
+        self.phase = Phase::Meta;
+        // Older desktops reject non-empty META bodies. Only send a hello
+        // after the current authenticated token response advertises support.
+        if self.meta_hello {
+            self.request(Op::Meta, self.token.clone(), &ClientHello::current())
+        } else {
+            self.request(Op::Meta, self.token.clone(), &())
+        }
+    }
     // One outstanding command on the native worker. Keep the original UTF-8
     // body intact. A missing reply never triggers another submission.
     pub(crate) fn command(&mut self, op: i32, bytes: &[u8]) -> Result<Event> {
@@ -237,16 +253,7 @@ impl Phone {
             }
             8 | 9 if bytes.is_empty() => {
                 self.unlink = op == 9;
-                self.phase = if self.unlink {
-                    Phase::Unlink
-                } else {
-                    Phase::Meta
-                };
-                self.request(
-                    if self.unlink { Op::Unlink } else { Op::Meta },
-                    self.token.clone(),
-                    &(),
-                )?;
+                self.request_meta_or_unlink()?;
             }
             _ => return Err(INVALID),
         }
@@ -278,7 +285,9 @@ impl Phone {
         result
     }
     fn receive(&mut self, frame: &[u8]) -> Result<Event> {
-        let f = Outer::decode(frame).map_err(|_| INVALID)?;
+        let Some(f) = Outer::receive(frame).map_err(|_| INVALID)? else {
+            return Ok(Event::default());
+        };
         if self.channel.is_none() {
             if f.kind != Kind::Ready || f.payload != b"{}" {
                 return Err(INVALID);
@@ -410,22 +419,16 @@ impl Phone {
                 struct Token {
                     access_token: String,
                     expires_in: u64,
+                    #[serde(default)]
+                    protocol_minor: u16,
                 }
                 let t: Token = decode(&body)?;
                 if r.status != 200 || !hex(&t.access_token, 64) || t.expires_in != 900 {
                     return Err(INVALID);
                 }
                 self.token = format!("Bearer {}", t.access_token);
-                self.phase = if self.unlink {
-                    Phase::Unlink
-                } else {
-                    Phase::Meta
-                };
-                self.request(
-                    if self.unlink { Op::Unlink } else { Op::Meta },
-                    self.token.clone(),
-                    &(),
-                )?;
+                self.meta_hello = t.protocol_minor >= 1;
+                self.request_meta_or_unlink()?;
                 Ok(Event::default())
             }
             (Phase::Meta, Message::Res(r)) if r.rid == self.rid => {
@@ -435,7 +438,7 @@ impl Phone {
                     self.prove()?;
                     return Ok(Event::default());
                 }
-                let meta: DesktopMeta = decode(&body)?;
+                let mut meta: DesktopMeta = decode(&body)?;
                 if meta.protocol_major != PROTOCOL_MAJOR {
                     return Err("incompatible");
                 }
@@ -445,18 +448,11 @@ impl Phone {
                             hash(&self.record.as_ref().ok_or(INVALID)?.grant.device_id).as_str(),
                         )
                     || meta.instance_id != self.record.as_ref().ok_or(INVALID)?.instance_id
-                    || meta
-                        .features
-                        .iter()
-                        .any(|s| !matches!(s.as_str(), "tasks" | "accounts" | "task_control"))
                     || !meta.permissions.iter().any(|s| s == "view")
-                    || meta
-                        .permissions
-                        .iter()
-                        .any(|s| !matches!(s.as_str(), "view" | "tasks" | "accounts"))
                 {
                     return Err(INVALID);
                 }
+                meta.retain_supported();
                 self.phase = Phase::Ready;
                 if let Some(query) = self.query.take() {
                     let event = self.command(7, &query)?;

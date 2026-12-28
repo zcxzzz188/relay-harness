@@ -47,6 +47,7 @@ export interface CompletedStepOutput {
 
 export interface QuotaWait {
   account: string;
+  pool?: string | null;
   reset_at?: number | null;
   next_check_at: number;
   checks: number;

@@ -11,15 +11,27 @@ type Ticket = {
   jti: string, iat: number, exp: number, generation: number
 }
 type Route = { route_id: string, expires: number, until?: number }
+type Slots = { candidate?: Route, activating?: Route, device?: Route, devices?: Route[] }
 type Connection = { generation: number, second?: number, count?: number }
-type Desktop = Connection & { role: "desktop", slots: Partial<Record<Slot, Route>>, revision?: number }
-type Phone = Connection & Route & { role: Slot, channel: string }
+type Desktop = Connection & { role: "desktop", slots: Slots, revision?: number }
+type Phone = Connection & Route & { role: Slot, channel: string, departed?: boolean }
 type Attachment = Desktop | Phone
+
+const MAX_DEVICES = 8
+// The foreground phone refreshes at least every 15s. A lost network can
+// leave the proxy's WebSocket open long after the phone has disconnected.
+// Leave room for a missed foreground tick and scheduling jitter. This is
+// checked only on a competing authenticated request, never an idle eviction.
+const DEVICE_IDLE_SECONDS = 24
+const activeDevices = (slots: Slots): Route[] => slots.devices ?? (slots.device ? [slots.device] : [])
 
 const utf8 = new TextEncoder()
 const decode = new TextDecoder("utf-8", { fatal: true })
 const id = (s: unknown) => typeof s === "string" && /^[0-9a-f]{32}$/.test(s)
 const now = () => Math.floor(Date.now() / 1000)
+// Older desktops backdate by only 5 s. Allow the same residual skew on
+// signed issue times and registration bounds, never on expiration.
+const CLOCK_SKEW = 15
 const hex = (a: Uint8Array) => Array.from(a, n => n.toString(16).padStart(2, "0")).join("")
 const deny = (status: number, reason = "UNAUTHORIZED") =>
   new Response(reason, { status, headers: { "Cache-Control": "no-store", "Relay-Error": reason } })
@@ -46,7 +58,7 @@ async function verify(auth: string, env: Env): Promise<Ticket> {
   const t = now()
   if (body !== JSON.stringify(claims) || v !== 2 || aud !== env.RELAY_HOST ||
       room !== env.ROOM_ID || !id(room) || !id(jti) || !Number.isSafeInteger(iat) ||
-      !Number.isSafeInteger(exp) || iat > t || exp <= t || exp - iat > ttl ||
+      !Number.isSafeInteger(exp) || iat > t + CLOCK_SKEW || exp <= Math.max(t, iat) || exp - iat > ttl ||
       !Number.isSafeInteger(generation) || (role === "desktop" ? generation < 1 : generation !== 0))
     throw Error()
   return claims
@@ -71,7 +83,7 @@ export default {
   }
 }
 
-const REGISTER = 1, OPEN = 2, READY = 3, DATA = 4, CLOSE = 5
+const REGISTER = 1, OPEN = 2, READY = 3, DATA = 4, CLOSE = 5, ROUTE_ERROR = 6
 // Registration and its ACK address a control slot. Live data channels are random.
 const selectors = { candidate: "0".repeat(31) + "1", device: "0".repeat(31) + "2", snapshot: "0".repeat(31) + "3" }
 function control(kind: number, channel: string, value: object) {
@@ -101,6 +113,7 @@ export class Room {
     for (const ws of this.state.getWebSockets()) {
       if (ws === except || ws.readyState !== 1) continue
       const a: Attachment = ws.deserializeAttachment()
+      if (a.role !== "desktop" && a.departed) continue
       if (a.role === "desktop") desktop = ws
       peers.set(ws, a)
     }
@@ -111,18 +124,31 @@ export class Room {
     // Never defer expiry for a phone, a new Upgrade or a DATA frame.
     const updating = desktop !== undefined && registering === desktop
     if (desk && desktop) {
+      let changed = false
       for (const key of ["candidate", "activating", "device"] as const) {
         const route = desk.slots[key]
         if (route && (route.until ?? route.expires) <= t && !updating) {
           delete desk.slots[key]
-          desktop.serializeAttachment(desk)
+          changed = true
         }
       }
+      if (desk.slots.devices && !updating) {
+        const kept = desk.slots.devices.filter(route => route.expires > t)
+        if (kept.length !== desk.slots.devices.length) {
+          if (kept.length > 0) desk.slots.devices = kept
+          else delete desk.slots.devices
+          changed = true
+        }
+      }
+      if (changed) desktop.serializeAttachment(desk)
     }
+    const liveDevices = desk ? activeDevices(desk.slots) : []
     const phones = new Map<WebSocket, Phone>()
     for (const [ws, a] of peers) {
       if (a.role === "desktop") continue
-      const slot = desk?.slots[a.role]
+      const slot = a.role === "device"
+        ? liveDevices.find(route => route.route_id === a.route_id)
+        : desk?.slots[a.role]
       if (!desk || desk.generation !== a.generation || slot?.route_id !== a.route_id ||
           (!updating && a.expires <= t) || a.expires > slot.expires) {
         close(ws, desk ? "EXPIRED" : "DESKTOP_OFFLINE")
@@ -150,12 +176,31 @@ export class Room {
       attachment = { role, generation, slots: {} }
     } else {
       if (!desktop || !desk) return deny(503, "DESKTOP_OFFLINE")
-      const key = role === "device" && desk.slots.activating?.route_id === jti ? "activating" : role
-      const slot = desk.slots[key]
+      let key: Slot
+      let slot: Route | undefined
+      if (role === "device" && desk.slots.activating?.route_id === jti) {
+        key = "activating"
+        slot = desk.slots.activating
+      } else if (role === "device") {
+        key = "device"
+        slot = activeDevices(desk.slots).find(route => route.route_id === jti)
+      } else {
+        key = role
+        slot = desk.slots[role]
+      }
       if (!slot || slot.route_id !== jti || exp !== slot.expires) return deny(403)
-      for (const phone of phones.values()) if (phone.role === key) return deny(409)
+      for (const [peer, phone] of phones) {
+        if (phone.role !== key) continue
+        if (key !== "device") return deny(409)
+        if (phone.route_id !== jti) continue
+        // Only a verified reconnect to the same active slot can retire a
+        // silent channel. Keep pairing, activation and live sessions exclusive.
+        if (!desk.revision || phone.second === undefined || now() - phone.second < DEVICE_IDLE_SECONDS)
+          return deny(409)
+        this.depart(peer, "CLOSED")
+      }
       const channel = hex(crypto.getRandomValues(new Uint8Array(16)))
-      attachment = { role: key, generation: desk.generation, channel, ...slot }
+      attachment = { role: key, generation: desk.generation, channel, second: now(), ...slot }
       desktop.send(control(OPEN, channel, { generation: desk.generation, route_id: jti, expires: exp }))
     }
     const [client, server] = Object.values(new WebSocketPair())
@@ -170,6 +215,7 @@ export class Room {
       new Uint8Array(message)[1] === REGISTER && hex(new Uint8Array(message, 2, 16)) === selectors.snapshot
     const { desktop, desk, phones } = this.live(undefined, snapshot ? ws : undefined)
     const a = ws === desktop ? desk : phones.get(ws)
+    let downlink: WebSocket | undefined
     try {
       if (!desktop || !desk || !a || typeof message === "string" ||
           message.byteLength < 22 || message.byteLength > 22 + 16384) throw Error()
@@ -179,13 +225,14 @@ export class Room {
       a.count = a.second === t ? (a.count ?? 0) + 1 : 1
       a.second = t
       if (a.count > 32) {
-        close(ws, "LIMITED")
-        this.live(ws)
+        this.depart(ws, "LIMITED")
         return
       }
       ws.serializeAttachment(a)
       const channel = hex(frame.subarray(2, 18))
       if (frame[1] !== DATA && frame.length > 22 + 1024) throw Error()
+      // Count future control frames against the budget, but never route them.
+      if (frame[1] > ROUTE_ERROR) return
       if (frame[1] === CLOSE && a.role === "desktop") {
         for (const [peer, p] of phones) if (p.channel === channel) close(peer)
         return
@@ -195,28 +242,46 @@ export class Room {
           // Whole-route snapshots are fenced by the desktop connection and revision.
           // A retry after a lost ACK must not transfer a second channel.
           const body = decode.decode(frame.subarray(22))
-          const { generation, revision, candidate, activating, device } = JSON.parse(body)
-          const slots: Desktop["slots"] = {}
-          for (const key of ["candidate", "activating", "device"] as const) {
-            const value = { candidate, activating, device }[key]
-            if (value === undefined) continue
-            const { route_id, expires, until } = value
+          const { generation, revision, candidate, activating, device, devices } = JSON.parse(body)
+          if (device !== undefined && devices !== undefined) throw Error()
+          const slots: Slots = {}
+          const checkRoute = (value: unknown, kind: Slot): Route => {
+            if (!value || typeof value !== "object" || Array.isArray(value)) throw Error()
+            const { route_id, expires, until } = value as Route
             if (!id(route_id) || !Number.isSafeInteger(expires) || expires <= t ||
-                expires - t > (key === "candidate" ? 120 : 90 * 86400) ||
-                (key === "activating" ? (!Number.isSafeInteger(until) || until <= t || until > t + 120 ||
+                expires - t > CLOCK_SKEW + (kind === "candidate" ? 120 : 90 * 86400) ||
+                (kind === "activating" ? (!Number.isSafeInteger(until) || until <= t || until > t + 120 + CLOCK_SKEW ||
                   until > expires) : until !== undefined)) throw Error()
-            slots[key] = { route_id, expires, until }
+            return until === undefined ? { route_id, expires } : { route_id, expires, until }
           }
+          if (candidate !== undefined) slots.candidate = checkRoute(candidate, "candidate")
+          if (activating !== undefined) slots.activating = checkRoute(activating, "activating")
+          if (device !== undefined) slots.device = checkRoute(device, "device")
+          if (devices !== undefined) {
+            if (!Array.isArray(devices) || devices.length === 0 || devices.length > MAX_DEVICES) throw Error()
+            const seen = new Set<string>()
+            slots.devices = devices.map(entry => {
+              const route = checkRoute(entry, "device")
+              if (seen.has(route.route_id)) throw Error()
+              seen.add(route.route_id)
+              return route
+            })
+          }
+          const nextDevices = activeDevices(slots)
+          const pendingRoute = (slots.candidate ?? slots.activating)?.route_id
           if (generation !== a.generation || !Number.isSafeInteger(revision) || revision <= 0 ||
-              revision < (a.revision ?? 0) || (candidate && activating) ||
-              (device && (candidate ?? activating)?.route_id === device.route_id) ||
+              revision < (a.revision ?? 0) || (slots.candidate && slots.activating) ||
+              (pendingRoute && nextDevices.some(route => route.route_id === pendingRoute)) ||
               body !== JSON.stringify({ generation, revision, ...slots }) ||
               (revision === a.revision && JSON.stringify(slots) !== JSON.stringify(a.slots))) throw Error()
           if (revision !== a.revision) {
             for (const [peer, p] of phones) {
-              const next = p.role === "candidate" && activating && activating.until - 120 < p.expires ? "activating" :
-                p.role === "activating" && device?.route_id === p.route_id ? "device" : null
-              if (next) peer.serializeAttachment({ ...p, role: next, ...slots[next], until: slots[next]?.until })
+              if (p.role === "candidate" && slots.activating && slots.activating.until! - 120 < p.expires) {
+                peer.serializeAttachment({ ...p, role: "activating", ...slots.activating })
+              } else if (p.role === "activating") {
+                const promoted = nextDevices.find(route => route.route_id === p.route_id)
+                if (promoted) peer.serializeAttachment({ ...p, role: "device", ...promoted, until: undefined })
+              }
             }
             a.slots = slots
             a.revision = revision
@@ -238,7 +303,7 @@ export class Room {
           delete a.slots[role]
         } else {
           if (!id(route_id) || !Number.isSafeInteger(expires) || expires <= t ||
-              expires - t > (role === "candidate" ? 120 : 90 * 86400)) throw Error()
+              expires - t > CLOCK_SKEW + (role === "candidate" ? 120 : 90 * 86400)) throw Error()
           a.slots[role] = { route_id, expires }
         }
         ws.serializeAttachment(a)
@@ -253,13 +318,17 @@ export class Room {
         desktop.send(message)
       } else {
         for (const [phone, peer] of phones) {
-          if (peer.channel === channel) return phone.send(message)
+          if (peer.channel !== channel) continue
+          downlink = phone
+          return phone.send(message)
         }
         // A phone may have left while its echo was in flight. Never queue the response.
       }
     } catch {
-      close(ws, "UNAUTHORIZED")
-      this.live(ws)
+      // A failed downlink belongs to the destination, never the desktop sender.
+      if (downlink) this.depart(downlink, "CLOSED")
+      else if (a) this.depart(ws, "UNAUTHORIZED")
+      else close(ws, "UNAUTHORIZED")
     }
   }
 
@@ -269,12 +338,17 @@ export class Room {
   }
 
   webSocketError(ws: WebSocket) {
-    close(ws)
-    this.depart(ws)
+    this.depart(ws, "CLOSED")
   }
 
-  private depart(ws: WebSocket) {
+  private depart(ws: WebSocket, reason?: string) {
     const a: Attachment = ws.deserializeAttachment()
+    // A server-initiated close may be followed by a delayed close/error event.
+    if (a.role !== "desktop" && a.departed) return
+    if (reason) {
+      if (a.role !== "desktop") ws.serializeAttachment({ ...a, departed: true })
+      close(ws, reason)
+    }
     const { desktop, desk } = this.live(ws)
     if (a.role !== "desktop" && desk?.revision && a.generation === desk.generation)
       desktop?.send(control(CLOSE, a.channel, {}))

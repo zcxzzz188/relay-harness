@@ -382,6 +382,9 @@ pub(super) fn route_steps(
     allowed: &[AgentKind],
     caps: &[AgentCapability],
 ) -> Result<(), String> {
+    if !allowed.iter().any(|a| a.executable()) {
+        return Err("本会话没有可用的执行成员，请新建会话".into());
+    }
     let desc = if task.steps.len() == 1 {
         &task.description[..]
     } else {
@@ -401,7 +404,7 @@ pub(super) fn route_steps(
             step.model = d.model;
             step.effective_effort = d.effective_effort;
         }
-        if !allowed.contains(&step.agent) {
+        if !step.agent.executable() || !allowed.contains(&step.agent) {
             return Err(format!(
                 "步骤 {} 的 {} 未准入本会话",
                 step.index,
@@ -564,6 +567,14 @@ pub(super) fn extend_resume(
     {
         return Err("后续步骤未准入本会话".into());
     }
+    for step in p.task.steps.iter().skip(pos) {
+        crate::parser::validate_ultra_step_subagent_policy(
+            step.index,
+            step.effective_effort.as_deref(),
+            step.effort,
+            &[&step.instruction, &p.task.requirements],
+        )?;
+    }
     p.task
         .dispatch_attachments
         .extend(t.dispatch_attachments.clone());
@@ -614,7 +625,7 @@ fn commit(
     route_steps(&mut req.task, &allowed, &g.capabilities)?;
     let mut p = match r.status {
         TaskStatus::Paused => r.paused_state.clone().ok_or("没有可恢复的暂停步骤")?,
-        _ if req.action == Action::Takeover => return Err("该任务当前未暂停".into()),
+        _ if req.action == Action::Takeover => return Err(takeover_unavailable(&r.status).into()),
         _ if suspended.is_some() => {
             paused_snapshot(&g.suspended_email_tasks[sid][suspended.unwrap()])
         }
@@ -779,6 +790,46 @@ impl SharedInner {
         std::borrow::Cow::Owned(db)
     }
 }
+fn takeover_unavailable(status: &TaskStatus) -> String {
+    let action = match status {
+        TaskStatus::Running | TaskStatus::Pending =>
+            "请在任务详情选择暂停，等状态变为已暂停后，用原任务编号重发接手 DISPATCH，并注明接手步骤。",
+        _ => "请核对任务详情。已结束的任务如需继续，请使用新编号派发新任务；接手其他暂停任务请填写对应编号和步骤。",
+    };
+    format!("目标未暂停（{}），本次接手未入队。{action}", status.as_zh())
+}
+
+// A takeover of a running or finished task cannot be fixed by supplying a step.
+// Settle the mail and its notice together, including when status changed in queue.
+fn reject_unpaused(
+    g: &mut SharedInner,
+    d: &Draft,
+    save: impl FnOnce(&PersistedState) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    if d.request.action != Action::Takeover { return Ok(None); }
+    let Some(r) = g.persisted.tasks.iter().find(|r| r.task_id == d.request.task.task_id)
+        .filter(|r| r.status != TaskStatus::Paused) else { return Ok(None) };
+    let reason = takeover_unavailable(&r.status);
+    let chain = &d.request.chain_seen_ids;
+    let mut db = g.persisted.clone();
+    db.settle_chain(chain, &reason);
+    db.processed_email_ids.extend(chain.iter().cloned());
+    if let Some(session) = db.sessions.iter_mut().find(|s| Some(&s.id) == r.session_id.as_ref()) {
+        session.updated_at = now_str();
+        session.messages.push(ChatMessage {
+            id: next_message_id(), sender: ChatSender::Muse,
+            content: format!("{} · {reason}", r.task_id),
+            timestamp: session.updated_at.clone(), task_id: Some(r.task_id.clone()),
+            attachments: vec![], is_status: true, process_events: vec![],
+            process_duration_secs: None, is_queued: false,
+        });
+    }
+    save(&db)?;
+    g.persisted = db;
+    g.remove_chain(chain);
+    Ok(Some(reason))
+}
+
 fn defer(
     g: &mut SharedInner,
     mut d: Draft,
@@ -793,7 +844,7 @@ fn defer(
     };
     d.pending_slot = Some(slot.clone());
     d.pending_issues.retain(|(s, _)| s != &slot);
-    d.pending_issues.insert(0, (slot, error.clone()));
+    d.pending_issues.insert(0, (slot.clone(), error.clone()));
     d.source.error = error.clone();
     let label = if d.request.task.task_id.is_empty() {
         d.source.subject.clone()
@@ -801,7 +852,11 @@ fn defer(
         d.request.task.task_id.clone()
     };
     let title = format!("{label} · 待补邮件");
-    let summary = format!("待补/未受理 · {}\n{error}", d.source.subject);
+    let action = match slot {
+        Slot::Retry => "请排除上述问题后重新发送 DISPATCH。",
+        _ => "请回复原邮件补齐上述信息，或回复“撤回待补稿”。",
+    };
+    let summary = format!("待补邮件 · 本次请求尚未执行 · {}\n{error}\n{action}", d.source.subject);
     let hash = |v: &str| format!("{:x}", Sha256::digest(v.as_bytes()));
     let token = hash(&format!("{}\0{}", d.source.email_id, summary))[..16].to_owned();
     let view = g.notice_view();
@@ -882,9 +937,13 @@ fn submit(
         _ if d.request.task.steps.is_empty() => Slot::Steps,
         _ => Slot::Retry,
     };
-    let result = Staging::open(root)
-        .map_err(SubmitError::Storage)
-        .and_then(|mut staging| commit(g, sid, d.request.clone(), revision, &mut staging, save));
+    let result = match reject_unpaused(g, &d, save) {
+        Ok(Some(reason)) => return Err(SubmitError::Business(reason)),
+        Err(e) => Err(SubmitError::Storage(e)),
+        Ok(None) => Staging::open(root)
+            .map_err(SubmitError::Storage)
+            .and_then(|mut staging| commit(g, sid, d.request.clone(), revision, &mut staging, save)),
+    };
     match result {
         Ok(job) => {
             g.remove_chain(&chain);
@@ -979,6 +1038,9 @@ fn accept(
         g.record_seen_ids(reply, vec![], HashMap::new(), save)?;
         return Err("原请求已办结，本次补答未重复提交".into());
     }
+    if let Some(reason) = reject_unpaused(g, &d, save)? {
+        return Err(reason);
+    }
     if let Some(slot) = d.pending_slot.clone() {
         let e = d.source.error.clone();
         defer(g, d, slot, e.clone(), Some(save));
@@ -1033,16 +1095,6 @@ fn accept(
         );
         return Err("未找到目标任务".into());
     };
-    if d.request.action == Action::Takeover && r.status != TaskStatus::Paused {
-        defer(
-            g,
-            d,
-            Slot::TaskId,
-            "目标未暂停，请核对任务编号".into(),
-            Some(save),
-        );
-        return Err("目标未暂停".into());
-    }
     let revision = (r.status == TaskStatus::Paused).then(|| mobile::revision(r, s));
     let sid = s.id.clone();
     let token = next_message_id();
@@ -1346,6 +1398,30 @@ mod tests {
         d.request.action = Action::Followup;
         (g, d)
     }
+    #[test]
+    fn unpaused_takeover_is_final_even_if_status_changed_while_queued() {
+        for queued in [false, true] {
+            let (mut g, mut d) = setup();
+            d.request.action = Action::Takeover;
+            g.persisted.tasks[0].status = TaskStatus::Running;
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            if queued {
+                g.pending(d.clone(), Some("attempt".into()));
+                assert!(matches!(submit(&mut g,"session","attempt",Some("old"),root,|_|Ok(())),
+                    Err(SubmitError::Business(e)) if e.contains("未暂停")));
+            } else {
+                d.pending_slot = Some(Slot::TakeoverStep);
+                let m = d.source.clone();
+                let result = Interpretation {cancel:false, outcome:Outcome::Work(d)};
+                assert!(matches!(accept(&mut g,m,None,result,root,|_|Ok(())),Err(e) if e.contains("未暂停")));
+            }
+            assert!(g.pending_mail.is_empty() && g.persisted.mail_notices.is_empty());
+            assert!(g.persisted.processed_email_ids.contains("<b>"));
+            let msg=&g.persisted.sessions[0].messages.last().unwrap().content;
+            assert!(msg.contains("未暂停") && !msg.ends_with('\n') && !msg.contains("待补"));
+        }
+    }
+
     #[test]
     fn cancellation_and_replacement_have_separate_receipts() {
         for order in ["cancel", "commit", "failed"] {

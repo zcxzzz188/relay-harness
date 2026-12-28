@@ -3,7 +3,7 @@ use super::{digest, tasks::clean};
 use crate::{
     capabilities,
     codex_accounts::{self, AccountStore, AccountView, PoolAction},
-    models::{AgentCapability, AgentModelSelection, AppConfig},
+    models::{AgentCapability, AgentKind, AgentModelSelection, AppConfig},
     router,
     usage::Usage,
 };
@@ -179,7 +179,7 @@ pub(super) fn models(
     caps: &[AgentCapability],
     cfg: &AppConfig,
 ) -> Value {
-    let agents: Vec<_> = caps.iter().map(|cap| {
+    let agents: Vec<_> = caps.iter().filter(|c| c.agent != AgentKind::DeepSeek).map(|cap| {
         let options = choices(cap,cfg);
         let name = cap.agent.display_name();
         let selected = roles.agents.iter().find(|r| r.name == name);
@@ -188,7 +188,8 @@ pub(super) fn models(
         let choices: Vec<_> = options.iter().map(|(m,e)| json!({"model":m,"efforts":e})).collect();
         json!({"agent":name,"model":model,"effort":effort,"choices":choices,"live":cap.queried_live})
     }).collect();
-    json!({"revision":router::settings_revision(roles),"configured":!cfg.deepseek_api_key.trim().is_empty(),"agents":agents})
+    // Older v1.1 phones require this flag. DeepSeek is unavailable to mobile clients.
+    json!({"revision":router::settings_revision(roles),"configured":false,"agents":agents})
 }
 
 #[derive(Deserialize)]
@@ -207,7 +208,7 @@ fn selection(
     let input: Selection = serde_json::from_slice(body).map_err(|_| INVALID)?;
     let cap = caps
         .iter()
-        .find(|c| c.agent.display_name() == agent)
+        .find(|c| c.agent != AgentKind::DeepSeek && c.agent.display_name() == agent)
         .ok_or(INVALID)?;
     let (model, available_efforts) = choices(cap, cfg)
         .into_iter()
@@ -485,8 +486,16 @@ mod tests {
         let roles: router::RolesConfig =
             serde_json::from_str(include_str!("../../../agent-roles.json")).unwrap();
         let view = models(&roles, &caps, &cfg);
-        assert_eq!(view["configured"], true);
+        assert_eq!(view["configured"], false);
+        assert_eq!(view["agents"].as_array().unwrap().len(),2);
+        let mut without_flag = view.clone();
+        without_flag.as_object_mut().unwrap().remove("configured");
+        for payload in [&view, &without_flag] {
+            let page: crate::mobile_protocol::TaskPage = serde_json::from_value(json!({"data":payload})).unwrap();
+            assert_eq!(serde_json::to_value(page).unwrap()["data"]["configured"], false);
+        }
         for field in [
+            "DeepSeek",
             "private",
             "semantic_router",
             "watchdog",
@@ -496,11 +505,7 @@ mod tests {
             assert!(!view.to_string().contains(field));
         }
         let valid = br#"{"model":"deepseek-v4-pro","effort":"high"}"#;
-        let good = selection("DeepSeek", valid, &caps, &cfg).unwrap();
-        assert_eq!(good.len(), 1);
-        assert!(good["DeepSeek"]
-            .available_efforts
-            .contains(&"high".to_string()));
+        assert!(selection("DeepSeek", valid, &caps, &cfg).is_err());
         assert!(selection("GPT", valid, &caps, &cfg).is_err());
         assert!(selection(
             "DeepSeek",

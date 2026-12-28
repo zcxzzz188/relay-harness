@@ -1,5 +1,6 @@
 use crate::{codex_accounts, config, context, models, router, runner, usage};
 
+#[cfg(desktop_assets)]
 #[test]
 fn production_context_embeds_frontend_assets() {
     assert!(!tauri::is_dev(), "默认构建必须启用生产协议");
@@ -17,6 +18,29 @@ use crate::models::{
     SaveModelResult, SemanticRouterConfig, SendMessageResult,
 };
 use crate::runner::AppController;
+
+#[tauri::command]
+fn network_restored(controller: State<'_, AppController>) {
+    controller.network_restored();
+}
+
+#[tauri::command]
+async fn check_desktop_update(webview: tauri::Webview) -> Result<Option<serde_json::Value>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let config = &webview.config().plugins.0["updater"];
+    let endpoint = config["endpoints"][0].as_str().ok_or("缺少更新清单地址")?;
+    let updater = crate::update_check::fresh_manifest(webview.updater_builder(), endpoint)?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    // Keep the plugin resource for its signed download and install commands.
+    let mut metadata = serde_json::json!({
+        "currentVersion": update.current_version, "version": update.version,
+        "body": update.body, "date": update.raw_json.get("pub_date"), "rawJson": update.raw_json,
+    });
+    metadata["rid"] = webview.resources_table().add(update).into();
+    Ok(Some(metadata))
+}
 
 #[tauri::command]
 async fn notification_tasks(controller: State<'_, AppController>) -> Result<Vec<crate::mobile_access::tasks::TaskAlert>, String> {
@@ -306,7 +330,7 @@ pub fn run() {
     // Load agent-roles.json once at startup
     let _ = router::get_roles_config();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::<tauri::Wry>::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let controller = AppController::new(app.handle().clone());
@@ -326,6 +350,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            network_restored,
+            check_desktop_update,
             notification_tasks,
             task_notifications,
             crate::mobile_access::mobile_access,
@@ -351,7 +377,10 @@ pub fn run() {
             open_attachment,
             get_model_settings,
             save_model_settings
-        ])
-        .run(tauri::generate_context!())
+        ]);
+    #[cfg(test)]
+    drop(builder);
+    #[cfg(not(test))]
+    builder.run(tauri::generate_context!())
         .expect("error while running Harness Tauri application");
 }

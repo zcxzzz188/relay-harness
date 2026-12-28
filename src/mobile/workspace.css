@@ -68,6 +68,7 @@ html, body, #root { background: var(--canvas); color: var(--ink); }
 .phone-workspace .ag-session-agents { flex-wrap: wrap; }
 .phone-workspace .ag-section-add-btn { min-height: 36px; }
 .phone-workspace [role=alert] { padding: 10px; color: #9d2944; }
+.phone-workspace > [role=alert] button { min-height:40px; padding:6px 12px; border:1px solid var(--line); border-radius:12px; background:var(--soft); color:var(--highlight); font:inherit; }
 .phone-workspace .ag-main { min-height: 0; background: var(--canvas); }
 .phone-workspace .options-shade { z-index: 10; background: rgb(0 0 0 / 35%); }
 .phone-workspace .ag-topbar {
@@ -136,10 +137,12 @@ html, body, #root { background: var(--canvas); color: var(--ink); }
 .phone-workspace .ag-md :is(table, pre) { max-width: 100%; overflow-x: auto; }
 .phone-workspace .ag-md table { display: block; }
 .phone-workspace .ag-bubble-other { padding: 0; background: transparent; color: var(--ink); }
-.phone-workspace .ag-msg-head-me { display: none; }
+.phone-workspace .ag-msg-head-me { display: contents; }
+.phone-workspace .ag-msg-head-me :is(.ag-msg-sender,.ag-msg-time) { display: none; }
 .phone-workspace .ag-bubble .ag-md { font-size: inherit; }
 .phone-workspace .ag-bubble-me { background: var(--soft); color: var(--ink); border-radius: 22px; padding: 10px 16px; }
 .phone-workspace .ag-composer-wrap { position: relative; padding: 4px 12px 10px; }
+.phone-jump-anchor { position: relative; flex: none; }
 .phone-jump {
   position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(100% + 6px);
   width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%;
@@ -194,14 +197,16 @@ html, body, #root { background: var(--canvas); color: var(--ink); }
 .phone-workspace .ag-takeover-agents { flex-wrap: wrap; }
 .phone-workspace .ag-takeover-btn { min-height: 42px; background: #995007; border-color: transparent; }
 .phone-workspace .ag-modal-actions button { min-height: 44px; }
+.phone-folders { display: grid; max-height: 32dvh; overflow: auto; gap: 4px; }
+.phone-folders button { min-height: 44px; text-align: left; padding: 8px; color: var(--ink); background: var(--soft); border: none; border-radius: 8px; overflow-wrap: anywhere; }
 
 .phone-workspace .phone-nav, .mobile-shell .phone-nav {
   display: flex; flex: none; align-items: center; gap: 4px; padding: 5px 12px;
   background: var(--canvas); border-top: 1px solid var(--line);
 }
 .mobile-shell .phone-nav { padding-bottom: calc(5px + env(safe-area-inset-bottom)); }
-.phone-workspace .ag-composer-wrap:has(.ag-textarea:focus) + .phone-nav,
-.mobile-shell:has(:is(input,textarea):focus) .phone-nav { display: none; }
+html[data-ime="true"] :is(.phone-workspace,.mobile-shell) .phone-nav { display: none; }
+html:has(.mobile-shell.tasks) { scroll-padding-block: 90px calc(72px + env(safe-area-inset-bottom)); }
 .phone-workspace .phone-nav button, .mobile-shell .phone-nav button:not(:disabled) {
   position: relative; flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: center;
   min-height: 48px; padding: 4px; gap: 3px; font: inherit; font-size: 12px; line-height: 1.25;
@@ -225,24 +230,41 @@ html, body, #root { background: var(--canvas); color: var(--ink); }
     --ink: #f4f4f4; --muted: #b3b3b3; --line: #393939; --highlight: #89bfff;
   }
   .phone-workspace :is(.ag-brand-name,.ag-project-name,.ag-msg-sender,.ag-md,.ag-textarea,.ag-modal-title,
-    .ag-live-head,.ag-live-label,.ag-step-title,.ag-process-toggle,.ag-pending-name,.ag-settings-page .section-title,
+    .ag-live-head,.ag-live-status-text,.ag-live-label,.ag-step-title,.ag-proc-title,.ag-file-name,.ag-pending-name,.ag-settings-page .section-title,
     .ag-settings-page label,.ag-settings-page strong,.ag-settings-page p,.model-agent-name,.ag-modal label) { color: var(--ink); }
   .phone-workspace :is(.ag-modal-desc,.ag-msg-time,.phone-title svg,.phone-links small,.ag-section-label,
     .ag-session-time,.ag-project-folder,.ag-proj-action-btn,.ag-session-icon-btn,.ag-session-delete,
-    .ag-step-dur,.ag-live-elapsed,.ag-section-add-btn,.ag-session-summary,.ag-pending-size) { color: var(--muted); }
+    .ag-step-dur,.ag-live-elapsed,.ag-section-add-btn,.ag-session-summary,.ag-pending-size,.ag-file-size) { color: var(--muted); }
+  .phone-workspace .ag-section-add-btn:is(:hover,:focus-visible,:active) {
+    background: var(--soft);
+    color: var(--ink);
+  }
   .phone-workspace :is(.ag-new-chat-btn,.ag-project-row:hover,.ag-session-item:hover,.ag-card,.ag-project-chip,
-    .ag-md-pre,.ag-md-code,.ag-process-body,.ag-step-detail,.ag-pending-chip,.ag-modal,.ag-btn-ghost,.ag-att-file,
+    .ag-process-toggle,.ag-process-body,.ag-step-detail,.ag-step-row-clickable:hover,.ag-pending-chip,.ag-modal,.ag-btn-ghost,.ag-file-card,
     .ag-modal input,.ag-modal select,.ag-modal textarea,.ag-settings-page input,.ag-settings-page select,
     .ag-settings-page textarea,.model-agent-row,.ag-settings-page fieldset,.codex-account-list article,.ag-settings-page dialog) {
     background: var(--surface); color: var(--ink); border-color: var(--line);
   }
+  .phone-workspace .ag-md :is(h1,h2,h3,h4,h5,h6) { color: inherit; }
+  .phone-workspace .ag-md :is(pre,code,blockquote,th,.ag-md-local-ref) {
+    background: var(--surface); color: var(--ink); border-color: var(--line);
+  }
+  .phone-workspace .ag-md :is(td,hr) { border-color: var(--line); }
+  .phone-workspace .ag-md .ag-md-link { color: var(--highlight); }
+  .phone-workspace .ag-step-row { color: var(--ink); }
+  .phone-workspace .ag-step-placeholder { color: var(--muted); }
+  .phone-workspace .ag-proc-detail-item { border-color: var(--line); }
+  .phone-workspace :is(.ag-proc-kind-tag,.ag-proc-status,.ag-step-denied) { background: var(--soft); color: var(--ink); }
+  .phone-workspace :is(.ag-step-ok,.ag-proc-status-done) { color: #77e5b2; }
+  .phone-workspace :is(.ag-step-err,.ag-proc-status-error) { color: #ffa2a2; }
+  .phone-workspace :is(.ag-step-denied,.ag-proc-status-denied) { color: #ffdaa0; }
   .phone-workspace .ag-composer-box:focus-within { border-color: #656565; }
   .phone-workspace input::placeholder, .mobile-shell :is(input, textarea)::placeholder { color: var(--muted); }
   .mobile-shell main button:disabled { background: var(--soft); color: var(--muted); }
   .accounts article .buttons button:not(:disabled) { background: var(--soft); color: var(--highlight); }
   .phone-workspace .ag-project-sessions { border-color: var(--line); }
   .phone-workspace :is(.ag-poller-text,.ag-sidebar-empty,.ag-projects-empty,.ag-project-sessions-empty,.ag-project-count,.ag-section-count) { color: var(--muted); }
-  .phone-workspace :is(.ag-running-tag,.ag-queued-tag,.ag-paused-tag) { background: var(--soft); color: var(--ink); border-color: var(--line); }
+  .phone-workspace :is(.ag-running-tag,.ag-queued-tag,.ag-paused-tag,.ag-queued-pill) { background: var(--soft); color: var(--ink); border-color: var(--line); }
   .phone-workspace :is(.ag-paused-card,.ag-approval-box,.ag-approval-detail,.ag-paused-steps) {
     background: #30271b; color: #ffebce; border-color: #72532c;
   }
@@ -252,9 +274,17 @@ html, body, #root { background: var(--canvas); color: var(--ink); }
     background: #533a1f; color: #ffdaa0; border-color: #806038;
   }
   .phone-workspace .ag-takeover-btn { background: #ffdaa0; color: #37240c; }
+  .phone-workspace :is(.ag-mini-pill,.ag-agent-toggle-on) {
+    background: #20364d !important; color: #b6d9ff !important; border-color: #5984b0 !important;
+  }
+  .phone-workspace .ag-takeover-refresh-btn { background: var(--soft); color: var(--highlight); border-color: var(--line); }
+  .phone-workspace .ag-takeover-status { color: var(--muted); }
+  .phone-workspace .ag-takeover-alert { background: #3b1c1c; color: #ffb4b4; border-color: #7f2d2d; }
   .phone-workspace .ag-modal-backdrop { background: #0009; }
   .phone-workspace [role=alert], .phone-workspace .phone-access [role=alert],
   .mobile-shell [role=alert], .mobile-shell article [role=alert] { color: #ffa2a2; }
+  .mobile-shell .takeover-alert { background: #3b1c1c; color: #ffb4b4; border: 1px solid #7f2d2d; }
+  .mobile-shell .takeover-status { color: var(--muted); }
   .mobile-shell :is(.task-card:not(:disabled),article,.basic,.live-run,.return-file,
     input,select,textarea,.control fieldset:disabled :is(input,textarea,select)) {
     background: var(--surface); color: var(--ink); border-color: var(--line);

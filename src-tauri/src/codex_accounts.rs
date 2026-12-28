@@ -355,6 +355,22 @@ fn main_codex_home() -> Result<PathBuf, String> {
         .ok_or_else(|| "无法定位用户主 Codex 配置目录".into())
 }
 
+pub(crate) fn is_main_codex_home(path: &Path) -> bool {
+    let Ok(main) = main_codex_home() else {
+        return false;
+    };
+    let normalize = |p: &Path| {
+        fs::canonicalize(p)
+            .or_else(|_| std::path::absolute(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    let target = normalize(path);
+    let protected = normalize(&main);
+    target == protected || target.starts_with(&(protected + std::path::MAIN_SEPARATOR_STR))
+}
+
 fn has_auth(home: &Path) -> bool {
     let path = home.join("auth.json");
     if reject_link(&path).is_err() {
@@ -824,6 +840,34 @@ impl AccountStore {
         Ok(!self.load()?.accounts.is_empty())
     }
 
+    /// Return `(pool_configured, candidate_homes)` for read-only live metadata queries
+    /// (`model/list`), keeping pool priority order with available accounts first and
+    /// never touching default `~/.codex`.
+    pub(crate) fn model_query_homes(&self) -> Result<(bool, Vec<(String, PathBuf)>), String> {
+        let _lock = POOL_LOCK.lock().map_err(io_error)?;
+        let pool = self.load()?;
+        let configured = !pool.accounts.is_empty();
+        let now = Utc::now().timestamp();
+        let mut available = Vec::new();
+        let mut fallback = Vec::new();
+        for a in &pool.accounts {
+            if !a.enabled {
+                continue;
+            }
+            let home = self.home(&a.name)?;
+            if !has_auth(&home) {
+                continue;
+            }
+            if self.status(a, now)? == "available" {
+                available.push((a.name.clone(), home));
+            } else {
+                fallback.push((a.name.clone(), home));
+            }
+        }
+        available.extend(fallback);
+        Ok((configured, available))
+    }
+
     pub fn next_account(&self, tried: &mut HashSet<String>) -> Result<Option<Account>, String> {
         self.select_account(tried, false, None)
     }
@@ -991,7 +1035,11 @@ pub fn classify_quota_error(error: &str, now: i64) -> Option<QuotaError> {
             .replace('’', "'")
             .replace("\\u2019", "'")
             .to_ascii_lowercase();
-        if lower.contains("mcp") {
+        if lower.contains("mcp")
+            || lower.contains("disk quota")
+            || lower.contains("storage quota")
+            || lower.contains("filesystem")
+        {
             continue;
         }
         let usage = [
@@ -1006,6 +1054,21 @@ pub fn classify_quota_error(error: &str, now: i64) -> Option<QuotaError> {
             "usage_limit_exceeded",
             "insufficient_quota",
             "you exceeded your current quota",
+            "individual quota reached",
+            "model quota reached",
+            "quota reached",
+            "quota exhausted",
+            "quota_exhausted",
+            "quota exceeded",
+            "resource_exhausted",
+            "resource exhausted",
+            "weekly limit reached",
+            "weekly limit exceeded",
+            "five hour limit reached",
+            "5-hour limit reached",
+            "5 hour limit reached",
+            "额度耗尽",
+            "配额耗尽",
         ]
         .iter()
         .any(|s| lower.contains(s));
@@ -1023,7 +1086,7 @@ pub fn classify_quota_error(error: &str, now: i64) -> Option<QuotaError> {
         let reset_at = parse_reset_time(line, now).or_else(|| parse_reset_time(error, now));
         let quota = QuotaError {
             raw_line: line.to_string(), reset_at,
-            retry_at: reset_at.unwrap_or(now + if usage { 3600 } else { 60 }),
+            retry_at: reset_at.unwrap_or(now + 60),
             short_rate_limit: !usage,
         };
         if usage { return Some(quota); }
@@ -1056,21 +1119,20 @@ fn parse_reset_time(line: &str, now: i64) -> Option<i64> {
             }
         }
     }
-    let relative = Regex::new(r#"(?i)(?:try again|retry|resets?) in ([^";\r\n]+)"#).unwrap();
+    let relative = Regex::new(r#"(?i)(?:try again|retry|resets?) in ([^".;\r\n]+)"#).unwrap();
     if let Some(c) = relative.captures(line) {
-        let units =
-            Regex::new(r"(?i)(\d{1,6})\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b")
-                .unwrap();
+        let units = Regex::new(r"(?i)(\d{1,6})\s*([a-z]+)").unwrap();
         let seconds: i64 = units
             .captures_iter(&c[1])
             .map(|m| {
-                m[1].parse::<i64>().unwrap_or(0).saturating_mul(
-                    match &m[2].to_ascii_lowercase()[..1] {
-                        "h" => 3600,
-                        "m" => 60,
-                        _ => 1,
-                    },
-                )
+                let mult = match m[2].to_ascii_lowercase().as_str() {
+                    "d" | "day" | "days" => 86_400,
+                    "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+                    "m" | "min" | "mins" | "minute" | "minutes" => 60,
+                    "s" | "sec" | "secs" | "second" | "seconds" => 1,
+                    _ => 0,
+                };
+                m[1].parse::<i64>().unwrap_or(0).saturating_mul(mult)
             })
             .sum();
         if seconds > 0 {
@@ -1439,7 +1501,7 @@ pub(crate) mod tests {
         ] {
             let q = classify_quota_error(line, now).unwrap();
             assert_eq!(q.raw_line, line);
-            assert_eq!(q.retry_at, now + 3600);
+            assert_eq!(q.retry_at, now + 60);
             assert!(!q.short_rate_limit);
         }
         for line in [
@@ -1499,6 +1561,45 @@ pub(crate) mod tests {
         let q = classify_quota_error(&format!("usage limit reached; try again at {reset}"), now)
             .unwrap();
         assert!(q.retry_at > now && q.retry_at <= now + 3600);
+    }
+
+    #[test]
+    fn gemini_quota_errors_and_compact_reset_durations_are_parsed_accurately() {
+        let now = 1_800_000_000;
+        let real_agy = concat!(
+            "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h35m37s.\n",
+            r#"AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h35m37s.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}"#,
+        );
+        let q = classify_quota_error(real_agy, now).unwrap();
+        assert!(!q.short_rate_limit);
+        assert_eq!(q.reset_at, Some(now + 3 * 3600 + 35 * 60 + 37));
+        assert_eq!(q.retry_at, now + 3 * 3600 + 35 * 60 + 37);
+
+        let days = classify_quota_error(
+            "RESOURCE_EXHAUSTED: You have reached your weekly limit. Resets in 6 days, 23 hours.",
+            now,
+        )
+        .unwrap();
+        assert_eq!(days.reset_at, Some(now + 6 * 86_400 + 23 * 3600));
+
+        let compact_days = classify_quota_error(
+            "Quota exhausted. Resets in 1d2h3m4s. (response may be truncated)",
+            now,
+        )
+        .unwrap();
+        assert_eq!(compact_days.reset_at, Some(now + 86_400 + 2 * 3600 + 3 * 60 + 4));
+
+        let unknown_unit = classify_quota_error("RESOURCE_EXHAUSTED: resets in 1 month", now).unwrap();
+        assert_eq!(unknown_unit.reset_at, None);
+        assert_eq!(unknown_unit.retry_at, now + 60);
+
+        for negative in [
+            "disk quota exceeded",
+            "storage quota reached",
+            "MCP server error: RESOURCE_EXHAUSTED",
+        ] {
+            assert!(classify_quota_error(negative, now).is_none(), "{negative}");
+        }
     }
 
     #[test]

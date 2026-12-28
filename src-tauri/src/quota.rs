@@ -1,14 +1,16 @@
 //! Quota scheduling is independent of agent-specific usage queries and the email poller.
-use crate::models::{AgentKind, PauseReason, PausedTaskState, TaskRecord, TaskStatus};
+use crate::models::{AgentKind, ExecutionMode, PauseReason, PausedTaskState, TaskRecord, TaskStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const RESET_BUFFER: i64 = 30;
-const MAX_BACKOFF: i64 = 3600;
+const MAX_BACKOFF: i64 = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParallelStep {
     pub account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
     pub native_session_id: Option<String>,
     pub actions: Vec<String>,
 }
@@ -16,6 +18,8 @@ pub struct ParallelStep {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaWait {
     pub account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
     pub native_session_id: Option<String>,
     pub reset_at: Option<i64>,
     pub next_check_at: i64,
@@ -24,6 +28,12 @@ pub struct QuotaWait {
     // Other unfinished parallel steps have independent threads, but share the pool timer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parallel: BTreeMap<usize, ParallelStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum QuotaTarget {
+    Gpt,
+    Gemini { pool: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +65,7 @@ impl QuotaWait {
         };
         Self {
             account,
+            pool: None,
             native_session_id,
             reset_at,
             next_check_at,
@@ -62,6 +73,20 @@ impl QuotaWait {
             checking: false,
             parallel: BTreeMap::new(),
         }
+    }
+
+    pub fn new_for_pool(
+        account: String,
+        pool: String,
+        native_session_id: Option<String>,
+        now: i64,
+        reset_at: Option<i64>,
+        unknown: bool,
+        checks: u32,
+    ) -> Self {
+        let mut wait = Self::new(account, native_session_id, now, reset_at, unknown, checks);
+        wait.pool = Some(pool);
+        wait
     }
 
     pub fn notice(&self) -> String {
@@ -74,9 +99,13 @@ impl QuotaWait {
                 })
                 .unwrap_or_else(|| "未知".to_owned())
         };
+        let subject = if self.pool.is_some() {
+            self.account.clone()
+        } else {
+            format!("账号 {}", self.account)
+        };
         format!(
-            "等待额度重置 · 账号 {} · 预计重置 {} · 下次检测 {}",
-            self.account,
+            "等待额度恢复 · {subject} · 预计恢复 {} · 下次检测 {}（恢复后自动继续）",
             self.reset_at.map(local).unwrap_or_else(|| "未知".into()),
             local(self.next_check_at)
         )
@@ -95,11 +124,53 @@ pub fn waiting(record: &TaskRecord) -> Option<&QuotaWait> {
             .completed_outputs
             .iter()
             .any(|o| o.step_index == failed.index)
-        || paused.failed_agent != AgentKind::Gpt
+        || !matches!(paused.failed_agent, AgentKind::Gpt | AgentKind::Gemini)
     {
         return None;
     }
     paused.quota_wait.as_ref()
+}
+
+fn target_for_step(step: &crate::models::TaskStep, pool: Option<&str>) -> Option<QuotaTarget> {
+    match step.agent {
+        AgentKind::Gpt => Some(QuotaTarget::Gpt),
+        AgentKind::Gemini => Some(QuotaTarget::Gemini {
+            pool: pool
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or_else(|| crate::usage::gemini_pool_for_model(step.model.as_deref()))
+                .to_owned(),
+        }),
+        AgentKind::DeepSeek => None,
+    }
+}
+
+fn collect_targets(paused: &PausedTaskState, wait: &QuotaWait) -> Vec<QuotaTarget> {
+    let mut targets = Vec::new();
+    let mut push_unique = |target: Option<QuotaTarget>| {
+        if let Some(target) = target {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    };
+    if let Some(failed) = paused.task.steps.get(paused.failed_step_pos) {
+        push_unique(target_for_step(failed, wait.pool.as_deref()));
+    }
+    if paused.task.mode == ExecutionMode::Parallel {
+        for (&index, extra) in &wait.parallel {
+            if paused
+                .completed_outputs
+                .iter()
+                .any(|o| o.step_index == index)
+            {
+                continue;
+            }
+            if let Some(step) = paused.task.steps.iter().find(|s| s.index == index) {
+                push_unique(target_for_step(step, extra.pool.as_deref()));
+            }
+        }
+    }
+    targets
 }
 
 // Only the checker holding this exact snapshot may advance the task after the async query.
@@ -109,23 +180,33 @@ pub struct Check {
     pub session_id: String,
     pub step: usize,
     pub wait: QuotaWait,
+    pub targets: Vec<QuotaTarget>,
 }
 
 impl Check {
     pub fn begin(record: &mut TaskRecord, now: i64) -> Option<Self> {
+        Self::begin_after_wake(record, now, false)
+    }
+
+    pub fn begin_after_wake(record: &mut TaskRecord, now: i64, online: bool) -> Option<Self> {
         let wait = waiting(record)?;
-        if wait.checking || wait.next_check_at > now {
+        if wait.checking || (!online && wait.next_check_at > now) {
             return None;
         }
         let paused = record.paused_state.as_mut()?;
-        let wait = paused.quota_wait.as_mut()?;
-        wait.checking = true;
+        let wait_snapshot = {
+            let wait = paused.quota_wait.as_mut()?;
+            wait.checking = true;
+            wait.clone()
+        };
+        let targets = collect_targets(paused, &wait_snapshot);
         record.current_step = "正在核对官方额度".into();
         Some(Self {
             task_id: record.task_id.clone(),
             session_id: paused.session_id.clone(),
             step: paused.failed_step_pos,
-            wait: wait.clone(),
+            wait: wait_snapshot,
+            targets,
         })
     }
 
@@ -157,6 +238,7 @@ impl Check {
             unknown,
             self.wait.checks.saturating_add(1),
         );
+        wait.pool.clone_from(&self.wait.pool);
         wait.parallel.clone_from(&self.wait.parallel);
         record.current_step = wait.notice();
         record.paused_state.as_mut()?.quota_wait = Some(wait);
@@ -235,6 +317,10 @@ pub fn on_restart(record: &mut TaskRecord) {
     match record.status {
         TaskStatus::Paused => {
             wait.checking = false;
+            // Migrate unknown and mixed-pool timers saved with the old hour-long backoff.
+            if wait.reset_at.map(|t| t.saturating_add(RESET_BUFFER)) != Some(wait.next_check_at) {
+                wait.next_check_at = wait.next_check_at.min(chrono::Utc::now().timestamp() + MAX_BACKOFF);
+            }
             record.current_step = wait.notice();
         }
         TaskStatus::Running if record.pending_done.is_none() => {

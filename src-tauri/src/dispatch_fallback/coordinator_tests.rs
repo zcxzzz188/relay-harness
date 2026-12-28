@@ -966,3 +966,48 @@ async fn fresh_number_with_quoted_work_and_step_reply_refresh_the_plan() {
     assert_eq!(done.request.task.requirements,"保留原样");
     assert!(done.pending_slot.is_none());
 }
+
+#[tokio::test]
+async fn semantic_fallback_rejects_ultra_step_requesting_subagent() {
+    let d = work(
+        run(
+            route("[HARNESS] T984 DISPATCH", "用 ultra 开子智能体排查", 1),
+            None,
+            json!({
+                "intent_note": "办理",
+                "action": "dispatch",
+                "target": {"resolved": "T984"},
+                "agent": "GPT",
+                "model": "gpt-6.3-astra",
+                "effort": "ultra",
+                "steps": [{"instruction": "开启子智能体并行排查问题", "agent": "GPT", "model": "gpt-6.3-astra", "effort": "ultra"}]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(d.pending_slot, Some(Slot::StepSlot(0)));
+    assert!(
+        d.source.error.contains("ultra") && d.source.error.contains("子智能体"),
+        "expected ultra subagent rejection, got: {}",
+        d.source.error
+    );
+
+    let ok = work(
+        run(
+            route("[HARNESS] T985 DISPATCH", "用 ultra 主线程排查，禁止开子智能体", 2),
+            None,
+            json!({
+                "intent_note": "办理",
+                "action": "dispatch",
+                "target": {"resolved": "T985"},
+                "agent": "GPT",
+                "model": "gpt-6.3-astra",
+                "effort": "ultra",
+                "requirements": "禁止开子智能体",
+                "steps": [{"instruction": "主线程排查问题", "agent": "GPT", "model": "gpt-6.3-astra", "effort": "ultra"}]
+            }),
+        )
+        .await,
+    );
+    assert!(ok.pending_slot.is_none());
+}

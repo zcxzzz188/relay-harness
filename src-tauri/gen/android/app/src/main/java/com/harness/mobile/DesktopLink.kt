@@ -88,7 +88,7 @@ internal class Vault(context: Context, candidate: Boolean = false) {
 
 // The QR fixes both the TLS name and the only allowed destination IP.
 // Even a DNS change between pairing and reconnect cannot select a different address.
-internal class DesktopLink(record: JSONObject, protocol: Int) {
+internal class DesktopLink(record: JSONObject, private val protocol: Int, private val hello: String? = null) {
     private val ip = record.getString("ip")
     private val host = record.getString("host")
     val instance = record.getString("instance_id")
@@ -142,6 +142,8 @@ internal class DesktopLink(record: JSONObject, protocol: Int) {
 
     private fun request(path: String, data: JSONObject? = null, bearer: String? = null, etag: String = "", key: String = "", revision: String = ""): JSONObject {
         val builder = Request.Builder().url("https://$host:38473/api/v1/$path")
+            .header("X-Harness-Protocol-Major", protocol.toString())
+        if (path == "meta" && hello != null) builder.header("X-Harness-Client", hello)
         if (key.isNotEmpty()) builder.header("Idempotency-Key", key)
         if (revision.isNotEmpty()) builder.header("If-Match", "\"$revision\"")
         if (etag.isNotEmpty()) {
@@ -155,8 +157,7 @@ internal class DesktopLink(record: JSONObject, protocol: Int) {
             else builder.post(body)
         }
         if (path == "devices/self") builder.delete()
-        val http = if (path == "pair") client.newBuilder().readTimeout(125,TimeUnit.SECONDS)
-            .callTimeout(130,TimeUnit.SECONDS).build() else client
+        val http = lanRequestClient(client, path)
         http.newCall(builder.build()).execute().use { response ->
             when (response.code) {
                 304 -> if (etag.isNotEmpty()) return JSONObject().put("unchanged", true) else throw IOException()
@@ -164,6 +165,7 @@ internal class DesktopLink(record: JSONObject, protocol: Int) {
                 401 -> throw LinkError("unauthorized")
                 403 -> throw LinkError("forbidden")
                 410 -> throw LinkError("expired")
+                426 -> throw LinkError("incompatible")
                 429 -> throw LinkError("limited", response.header("Retry-After")?.toIntOrNull()?.coerceIn(1,3600) ?: 60)
                 204 -> return JSONObject()
                 413 -> throw LinkError("oversize")
@@ -213,4 +215,13 @@ internal class DesktopLink(record: JSONObject, protocol: Int) {
     }
 
     fun unlink(token: String) { request("devices/self", bearer = token) }
+}
+
+internal fun lanRequestClient(client: OkHttpClient, path: String): OkHttpClient = when (path) {
+    "pair" -> client.newBuilder().readTimeout(125, TimeUnit.SECONDS)
+        .callTimeout(130, TimeUnit.SECONDS).build()
+    // Allow the full connect budget plus capability discovery and process cleanup.
+    "catalog" -> client.newBuilder().readTimeout(remoteReplySeconds(7, path), TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS).build()
+    else -> client
 }

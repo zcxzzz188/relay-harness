@@ -9,6 +9,7 @@ import { desktopBridge } from "./workspace";
 import { TaskScreen } from "./TaskScreen";
 import { AccountScreen } from "./AccountScreen";
 import { usePhoneBack, usePhoneNavigation } from "./ChatChrome";
+import { boundedRefresh, interruptedNotice, isConnectionLoss, mergeConnection, mobileCapabilities, type DesktopMeta } from "./protocol";
 // Apply the phone theme after all screen-specific styles.
 import "./workspace.css";
 
@@ -16,7 +17,7 @@ type Action = "refresh" | "scan" | "retry" | "disconnect" | "unlink";
 type Page = "home" | "tasks" | "dispatch" | "accounts" | "connection";
 export type Connection = {
   state: string; paired: boolean; code?: string; retry_after?: number;
-  meta?: { desktop_version: string; instance_id: string; receipt_scope?: string; permissions: string[]; features?: string[] };
+  meta?: DesktopMeta;
 };
 export const messages: Record<string, string> = {
   disconnected: "已断开，配对已保留。重新连接后恢复同步和通知。",
@@ -33,35 +34,32 @@ export const messages: Record<string, string> = {
   relay_error: "中继连接失败，请检查网络和中继配置。",
   relay_connect_timeout: "连接中继超时，请重试。", desktop_contact_timeout: "联系桌面超时，请重试。",
   desktop_verify_timeout: "验证桌面身份或等待桌面收件超时，请重试。",
-  offline: "连接中断，正在重试。请检查桌面和私网连接。",
+  offline: "连接中断，正在重试。请检查桌面和网络连接。",
   camera: "未获相机权限。请允许使用相机后再次扫码。",
   local: "未获局域网访问权限。请在系统设置中允许访问后重试。",
   invalid: "连接信息无效，请使用桌面端生成的配对码。",
   expired: "二维码已过期，请重新生成。", cancelled: "已取消扫码。",
   denied: "配对码无效或桌面拒绝了配对，请重新扫码。",
-  interrupted: "配对连接中断，请重新生成二维码并扫码。",
+  interrupted: interruptedNotice(false),
+  scan_interrupted: interruptedNotice(true),
   certificate: "证书校验失败。连接已停止，请在桌面核实后重新配对。",
   forbidden: "没有访问权限，请在桌面核实授权。",
   limited: "请求过于频繁，请稍后再试。",
   revoked: "设备授权已失效，请重新配对。",
   rejected: "桌面未接受请求。", storage: "无法读取或保存设备授权，请重新配对。",
-  incompatible: "协议版本不兼容，请升级后再连接。",
-  update: "两端版本不同，建议更新至相同版本。",
+  incompatible: "两端协议主版本不兼容，请更新后重新连接。",
+  update: "已连接，可用功能以双方支持的范围为准。",
   unavailable: "原生连接不可用，请在 Android 应用中重试。",
 };
-// Older phones reject unknown feature names. Keep the v1 handshake compatible.
-export function linked(meta?: NonNullable<Connection["meta"]>) {
-  const [major,minor] = (meta?.desktop_version || "").split(".").map(Number);
-  return !!meta?.permissions.includes("view") && (major>2 || major===2 && minor>=1);
-}
 export const permissions: Record<string, string> = { view: "查看", tasks: "任务控制", accounts: "账号与设置" };
 
 function ConnectionPage() {
-  type Alerts = {enabled:boolean; allowed:boolean; count:number; unread:string[]; target?:string; scope?:string};
+  type Alerts = {enabled:boolean; allowed:boolean; unread:string[]; target?:string; scope?:string};
   const [alertError,setAlertError]=useState(false);
   const [alerts,setAlerts] = useState<Alerts>();
   const [pending,setPending] = useState<Alerts>();
   const [target,setTarget] = useState<{id:string}>();
+  const canLeaveTask = useRef<(back?:boolean)=>boolean>(null);
   async function notifications(action = "status", id?:string) {
     if (document.hidden) return;
     try {
@@ -91,19 +89,23 @@ function ConnectionPage() {
   // conversation, attachment or pending send over to a different desktop.
   const [binding, setBinding] = useState({id:"", epoch:0});
   const meta = link.meta;
+  const unread = meta && alerts?.scope===meta.instance_id ? alerts.unread ?? [] : [];
   const identity = meta ? JSON.stringify([meta.instance_id,meta.receipt_scope]) : "";
   if (binding.id !== identity) setBinding({id:identity,epoch:binding.epoch + (binding.id ? 1 : 0)});
-  const [major,minor,patch]=(meta?.desktop_version||"").split(".").map(Number);
-  const full=major>2 || major===2&&minor>=2;
-  const grantOnDesktop=major>2 || major===2 && (minor>2 || minor===2 && patch>=6);
-  const supported = meta?.features?.includes("tasks") && meta.permissions.includes("view");
-  const canManage=meta?.features?.includes("accounts")&&meta.permissions.includes("accounts");
-  const canView=linked(meta)||canManage;
-  const canDispatch=supported&&meta?.permissions.includes("tasks")&&meta.features?.includes("task_control");
-  const workspace=full && !!(supported || canManage);
+  const access=mobileCapabilities(meta);
+  const {canList,canControl,canManage,canView,canDispatch,workspace,grantOnDesktop}=access;
   const bridge=React.useMemo(()=>desktopBridge(exit),[meta?.instance_id,meta?.receipt_scope]);
   useEffect(()=>()=>bridge.close(),[bridge]);
   const [busy, setBusy] = useState(false);
+  const [offline,setOffline] = useState(false);
+  const [checking,setChecking] = useState(false);
+  function updateConnection(next: Connection) {
+    const transient=isConnectionLoss(next.state);
+    setLink(prev=>mergeConnection(prev,next));
+    if (next.state==="busy" || next.state==="limited") return;
+    setChecking(false);
+    setOffline(transient);
+  }
   const [lastSync, setLastSync] = useState("");
   const [code, setCode] = useState("");
   const active = useRef(false);
@@ -117,13 +119,18 @@ function ConnectionPage() {
     if (live.current && !document.hidden) timer.current = window.setTimeout(() => void run("refresh"), delay);
   }
   async function run(action: Action) {
-    if (active.current || document.hidden) return;
+    if (document.hidden) return;
+    if (active.current) {
+      if (action==="refresh") schedule(500);
+      return;
+    }
     if (limitedUntil.current > Date.now()) { schedule(limitedUntil.current - Date.now()); return; }
     clearTimeout(timer.current);
     active.current = true;
     setBusy(true);
     let progress: number | undefined;
     if (action === "scan") {
+      setOffline(false);
       setLink(prev => ({ paired: prev.paired, state: "scanning" }));
       progress = window.setInterval(() => {
         if (document.hidden) return;
@@ -136,26 +143,34 @@ function ConnectionPage() {
       }, 400);
     }
     try {
-      const next = await invoke<Connection>("connection", { action });
+      const request = invoke<Connection>("connection", { action });
+      const next = await (action==="refresh" ? boundedRefresh(request) : request);
       if (!live.current) return;
       // A busy refresh has no desktop identity. Keep the mounted chat until the retry returns.
-      if (action !== "refresh" || next.state !== "busy") setLink(next);
+      if (action==="scan" && next.state==="interrupted" && !next.paired) {
+        updateConnection({...next,state:"scan_interrupted"});
+        return;
+      }
+      updateConnection(next);
       if (next.meta) {
         if (!meta) setPage("home");
         setLastSync(new Date().toLocaleTimeString());
         backoff.current = 1;
         schedule(15000);
       } else if (next.state === "paired" || next.state === "busy") schedule(300);
-      else if (["offline","interrupted","relay_error","desktop_offline","relay_connect_timeout","desktop_contact_timeout","desktop_verify_timeout"].includes(next.state)) {
-        schedule(Math.min(30000, backoff.current * 1000 + Math.random()*400));
-        backoff.current = Math.min(30, backoff.current * 2);
+      else if (isConnectionLoss(next.state)) {
+        schedule(backoff.current * 1000 + Math.random()*400);
+        backoff.current = Math.min(5, backoff.current * 2);
       } else if (next.state === "limited") {
         const delay = (next.retry_after || 60)*1000;
         limitedUntil.current = Date.now()+delay;
         schedule(delay);
       } else if (!next.paired) setLastSync("");
     } catch {
-      setLink(prev => ({ state: "unavailable", paired: prev.paired }));
+      if(live.current){
+        setChecking(true);
+        schedule(2500);
+      }
     } finally {
       clearInterval(progress);
       progress = undefined;
@@ -172,81 +187,97 @@ function ConnectionPage() {
       clearTimeout(timer.current);
       statusSequence.current++;
       setCode("");
-      if (!document.hidden) void run("refresh");
+      if (!document.hidden) {
+        backoff.current=1;
+        void run("refresh");
+      }
     };
     document.addEventListener("visibilitychange", resume);
+    window.addEventListener("online", resume);
     resume();
     return () => {
       live.current = false;
       clearTimeout(timer.current);
       document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", resume);
     };
   }, [monitorConnection]);
   useEffect(() => {
     if (!pending?.target || !meta || busy) return;
-    if (supported && pending.scope === meta.instance_id) {
+    if (canList && pending.scope === meta.instance_id && canLeaveTask.current?.() !== false) {
       setTarget({id:pending.target});
-      setPage(full ? "home" : "tasks");
+      setPage(workspace ? "home" : "tasks");
     }
     setPending(undefined);
-  }, [pending,meta,busy,supported,full]);
+  }, [pending,meta,busy,canList,workspace]);
   function exit(next?:Connection) {
     setTarget(undefined);
     setPage(next ? "connection" : "home");
-    if (next) setLink(next);
+    if (next) updateConnection(next);
+  }
+  // The tool pages refresh the same authenticated link. Apply a downgrade
+  // to the mounted chat immediately, even while it is hidden behind a tool.
+  function updateMeta(updated: DesktopMeta) {
+    setChecking(false);
+    setOffline(false);
+    setLink(prev=>prev.meta?.instance_id===updated.instance_id &&
+      prev.meta.receipt_scope===updated.receipt_scope ? {...prev,meta:updated} : prev);
   }
   async function refreshPermissions() {
     if (active.current || document.hidden || limitedUntil.current > Date.now()) return false;
     active.current = true;
     try {
-      const next = await invoke<Connection>("connection",{action:"refresh"});
+      const next = await boundedRefresh(invoke<Connection>("connection",{action:"refresh"}));
       if (next.state==="limited") limitedUntil.current=Date.now()+(next.retry_after||60)*1000;
       if (next.meta) {
         const updated=next.meta;
+        setChecking(false);
+        setOffline(false);
         setLink(prev=>prev.meta===meta ? next : prev);
         setLastSync(new Date().toLocaleTimeString());
         return updated.instance_id===meta?.instance_id && updated.receipt_scope===meta.receipt_scope &&
-          updated.permissions.includes("tasks") && !!updated.features?.includes("task_control");
+          mobileCapabilities(updated).canDispatch;
       }
-      if (["revoked","unpaired","unauthorized","forbidden","incompatible"].includes(next.state)) exit(next);
-    } catch { /* Keep the draft during transient network failures. */ }
+      if (["revoked","unpaired","unauthorized","forbidden","incompatible","route_missing"].includes(next.state)) exit(next);
+      else if (isConnectionLoss(next.state)) {setChecking(false);setOffline(true)}
+    } catch { setChecking(true); }
     finally { active.current=false; }
     return false;
   }
   useEffect(()=>{
     if(!workspace || page!=="home") return;
     let stopped=false,timer=0;
-    const interval=alerts?.enabled || !canDispatch ? 5000 : 15000;
+    const interval=offline || checking ? 2500 : alerts?.enabled || !canDispatch ? 5000 : 15000;
     async function sync(){
       await refreshPermissions();
       if(!stopped) timer=window.setTimeout(sync,interval);
     }
     const resume=()=>{if(!document.hidden) void refreshPermissions()};
     document.addEventListener("visibilitychange",resume);
+    window.addEventListener("online",resume);
     timer=window.setTimeout(sync,interval);
-    return ()=>{stopped=true;clearTimeout(timer);document.removeEventListener("visibilitychange",resume)};
-  },[workspace,page,alerts?.enabled,meta,canDispatch]);
-  const status = meta ? meta.receipt_scope ? "远程中继 · 在线" : "私网 · 在线"
-    : link.state==="busy" ? "连接中" : link.paired ? "离线" : "未连接";
+    return ()=>{stopped=true;clearTimeout(timer);document.removeEventListener("visibilitychange",resume);window.removeEventListener("online",resume)};
+  },[workspace,page,alerts?.enabled,meta,canDispatch,offline,checking]);
+  const status = offline ? "离线 · 正在重连" : checking ? "正在核实连接" : meta ? meta.receipt_scope ? "远程中继 · 在线" : "私网 · 在线"
+    : link.state==="disconnected" ? "已断开" : link.state==="busy" || link.state==="paired" ? "连接中" : "未连接";
   const home = <div hidden={page!=="home"}><App key={binding.epoch} phone={{
-    invoke:bridge.invoke, paused:page!=="home", ready:workspace, status,
-    refresh:refreshPermissions, grantOnDesktop,
-    tasks:workspace && !!canDispatch, accounts:full && !!canManage,
-    canView:!!canView, canList:!!supported, canDispatch:!!canDispatch,
-    open:setPage, alerts:alerts?.enabled??false,
-    notice:!meta ? messages[link.state] || status : !workspace ? "当前桌面支持任务列表和表单派发，请从菜单进入。" :
-      link.state==="update" ? messages.update : undefined,
-    target:target?.id,consumed:()=>setTarget(undefined),
-    unread:meta && alerts?.scope===meta.instance_id ? alerts.unread??[] : [], read:id=>void notifications("read",id),
+    invoke:bridge.invoke, paused:page!=="home", ready:workspace, status, offline,
+    ...access, refresh:refreshPermissions,
+    tasks:workspace && canDispatch, accounts:workspace && canManage,
+    open:next=>{setTarget(undefined);setPage(next)}, alerts:alerts?.enabled??false,
+    notice:!meta ? checking ? status : messages[link.state] || status : !workspace ?
+      (canDispatch ? "当前电脑支持表单派发，请从下方进入。" : canList || canView ? "可从下方查看已开放的功能。" : "当前电脑未开放手机功能。") :
+      !canControl ? "当前电脑未开放任务控制，可查看会话。" : undefined,
+    target:page==="home" && workspace ? target?.id : undefined,consumed:()=>setTarget(undefined),
+    unread, read:id=>void notifications("read",id),
     notify:on=>void notifications(on?"enable":"disable")}}/></div>;
   // Retain the draft, attachments and scroll position while opening a tool.
   return <>{home}
-    {page==="accounts" && meta && <AccountScreen desktop={meta} onExit={exit} onTasks={(updated,dispatch)=>{
-      setLink({state:"connected",paired:true,meta:updated});setPage(dispatch?"dispatch":"tasks");
-    }}/>}
-    {(page==="tasks" || page==="dispatch") && meta && <TaskScreen target={target} consumed={()=>setTarget(undefined)} unread={alerts?.count}
-      startDispatch={page==="dispatch"} desktop={meta} lastSync={lastSync} onExit={exit}
-      onAccounts={updated=>{setLink({state:"connected",paired:true,meta:updated});setPage("accounts")}} />}
+    {page==="accounts" && meta && <AccountScreen desktop={meta} setMeta={updateMeta} unread={unread.length}
+      onExit={exit} onTasks={dispatch=>setPage(dispatch?"dispatch":"tasks")}/>}
+    {(page==="tasks" || page==="dispatch") && meta && <TaskScreen canLeave={canLeaveTask} target={target} consumed={()=>setTarget(undefined)} unread={unread.length}
+      startDispatch={page==="dispatch"} desktop={meta} setMeta={updateMeta} lastSync={lastSync} onExit={exit}
+      onAccounts={()=>setPage("accounts")} />}
     {page==="connection" &&
     <div className="mobile-shell">
       <header>
@@ -265,18 +296,18 @@ function ConnectionPage() {
         <h1>{meta ? "桌面 " + meta.instance_id.slice(0, 8) : "连接桌面端"}</h1>
         {meta && <p>桌面端 v{meta.desktop_version}<br />{meta.permissions.map(p => permissions[p]).filter(Boolean).join(" · ")}</p>}
         {code && <strong className="check-code">确认码 {code}</strong>}
-        <p role="status">{messages[link.state]}</p>
+        <p role="status">{offline ? messages.offline : checking ? "未收到连接状态，正在重试。" : messages[link.state]}</p>
         {link.state !== "incompatible" && <>
-          {!meta && !link.paired && <p>在电脑「设置 → 手机访问」开启访问，点「配对手机」。扫码后在电脑核对确认码，勾选「任务控制」并批准。</p>}
-          {!meta && <button disabled={busy} onClick={() => run("scan")}>扫码连接</button>}
+          {!meta && !link.paired && !checking && !offline && link.state!=="busy" && <p>在电脑「设置 → 手机访问」开启访问，点「配对手机」。扫码后在电脑核对确认码，勾选「任务控制」并批准。</p>}
+          {!meta && !checking && !offline && link.state!=="busy" && <button disabled={busy} onClick={() => run("scan")}>扫码连接</button>}
           {link.paired && !meta && <button disabled={busy} onClick={() => run("retry")}>重新连接</button>}
           {meta && <>
-            {!canDispatch&&<small>{grantOnDesktop ? "在电脑「设置 → 手机访问 → 已配对手机」点「授予任务控制」，返回对话后自动生效。" : "请升级电脑端，或重新配对并在电脑上勾选「任务控制」。"}</small>}
+            {canControl&&!canDispatch&&<small>{grantOnDesktop ? "在电脑「设置 → 手机访问 → 已配对手机」点「授予任务控制」，返回对话后自动生效。" : "请重新配对并在电脑上勾选「任务控制」。"}</small>}
             <button className="secondary" disabled={busy} onClick={() => run("disconnect")}>断开连接</button>
             <button className="secondary" disabled={busy} onClick={() => {if(window.confirm("解除后需要重新扫码配对。确定解除？")) void run("unlink")}}>解除本机配对</button>
           </>}
         </>}
-        {meta && !supported && <small>当前桌面版本或权限不支持查看任务。</small>}
+        {meta && !canList && <small>当前桌面能力或权限不支持查看任务。</small>}
         {meta && !canManage && <small>管理账号和模型需要桌面支持并授予账号调整权限。</small>}
         {lastSync && <small>最后同步 {lastSync}</small>}
         {alertError&&<p role="alert">通知状态读取失败，请检查系统通知权限。</p>}

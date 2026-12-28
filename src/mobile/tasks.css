@@ -17,7 +17,9 @@
 .phase.completed { color: #136951; background: #dbf7eb; }
 .phase.quota, .phase.paused { color: #8c510c; background: #fff0d5; }
 .phase.failed, .phase.partial, .phase.rejected { color: #9d2944; background: #ffe4ec; }
-.tasks .back:not(:disabled) { width: auto; padding: 0; background: none; color: #1d5497; }
+.tasks main .back { width: auto; padding: 0; }
+.tasks main button.back:disabled { background: none; }
+.tasks .back:not(:disabled) { background: none; color: #1d5497; }
 .tasks pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tasks nav { position: sticky; bottom: 0; }
 .tasks nav button:not(:disabled) { color: #244877; }
@@ -32,6 +34,12 @@
 .control .choices { display:flex; flex-wrap:wrap; gap:12px; }
 .control input[type=checkbox] { width:auto; display:inline; }
 .control .step-edit { padding:12px 0; border-top:1px solid #d4deeb; }
+.control .step-edit-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
+.control .step-edit-head > * { flex:none; }
+.tasks main .control-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px 20px; scroll-margin-block: 96px; }
+.tasks main .control-actions button { width:auto; margin:0; padding-inline:10px; }
+.control .takeover-status { margin:0; font-size:13px; color:#536581; }
+.control .takeover-alert { margin:0; padding:8px 10px; border-radius:10px; background:#ffe4ec; color:#9d2944; font-size:13px; overflow-wrap:anywhere; }
 .control { margin-bottom:12px; }
 .control button:not(.back) { width:100%; margin:4px 0; }
 .tasks form {grid-template-columns:repeat(2,minmax(0,1fr))}

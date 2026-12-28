@@ -124,7 +124,9 @@ class ConnectionAuthTest {
     }
 
     @Test fun nonAuthFailuresPreservePairingAndPropagate() {
-        for (error in listOf(LinkError("forbidden"), LinkError("limited", 60), IOException(), SSLException("pin"))) {
+        val incompatible = remoteError("426:60")
+        assertEquals("incompatible", incompatible.state)
+        for (error in listOf(LinkError("forbidden"), LinkError("limited", 60), incompatible, IOException(), SSLException("pin"))) {
             for (stage in listOf("exchange", "meta", "unlink")) {
                 val s = Session()
                 if (stage == "exchange") s.exchange = { throw error }

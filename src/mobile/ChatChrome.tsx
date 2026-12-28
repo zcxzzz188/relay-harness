@@ -1,12 +1,13 @@
 import type { invoke } from "@tauri-apps/api/core";
 import { useLayoutEffect, useRef } from "react";
 import { flushSync } from "react-dom";
+import type { mobileCapabilities } from "./protocol";
 
-export type Phone = {
+export type Phone = ReturnType<typeof mobileCapabilities> & {
   invoke: typeof invoke;
-  ready: boolean; paused: boolean; status: string; notice?: string;
-  refresh: () => Promise<boolean>; grantOnDesktop: boolean;
-  tasks: boolean; accounts: boolean; canView: boolean; canList: boolean; canDispatch: boolean;
+  ready: boolean; paused: boolean; offline: boolean; status: string; notice?: string;
+  refresh: () => Promise<boolean>;
+  tasks: boolean; accounts: boolean;
   open: (page: "tasks" | "dispatch" | "accounts" | "connection") => void;
   unread: string[]; target?: string; consumed: () => void; read: (id: string) => void;
   alerts: boolean; notify: (on: boolean) => void;
@@ -73,10 +74,15 @@ export function usePhoneNavigation() {
     const key = (e: KeyboardEvent) => {
       if (e.key==="Escape" && !e.defaultPrevented && !e.isComposing && backAction?.()) e.preventDefault();
     };
+    const nativeBack = (event: Event) => {
+      if (backAction?.()) event.preventDefault();
+    };
+    window.addEventListener("harness-back",nativeBack);
     window.addEventListener("popstate",pop);
     window.addEventListener("keydown",key);
     syncHistory();
     return ()=>{
+      window.removeEventListener("harness-back",nativeBack);
       window.removeEventListener("popstate",pop);
       window.removeEventListener("keydown",key);
     };
@@ -89,7 +95,9 @@ export function useDrawerSwipe(enabled: boolean, open: boolean, toggle: () => vo
   return {
     onTouchStart(e: React.TouchEvent) {
       const point=e.touches[0];
-      const interactive=(e.target as Element).closest("button,input,select,textarea,a,pre,table,[contenteditable],dialog,.ag-pending-strip");
+      const target=e.target as Element;
+      const interactive=target.closest("input,select,textarea,a,pre,table,[contenteditable],dialog,.ag-pending-strip") ||
+        (!open && target.closest("button"));
       start.current=e.touches.length===1 && (open || point.clientX<=64) && !interactive ? point : null;
     },
     onTouchMove(e: React.TouchEvent) {
@@ -145,7 +153,7 @@ export function PhoneBar({phone, title, expanded, settings, menu, toggle, create
       <span>{settings ? "返回对话" : title}</span>
       {!settings && <Icon name="down"/>}
     </button>
-    <button aria-label="新建对话" onClick={create}><Icon name="new"/></button>
+    {phone.composer && <button aria-label="新建对话" onClick={create}><Icon name="new"/></button>}
   </header>;
 }
 

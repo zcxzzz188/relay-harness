@@ -33,8 +33,13 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
+    // Keep DeepSeek deserializable for historical transcripts and configuration.
+    pub fn executable(self) -> bool {
+        matches!(self, Self::Gemini | Self::Gpt)
+    }
+
     pub fn all() -> Vec<AgentKind> {
-        vec![AgentKind::Gemini, AgentKind::Gpt, AgentKind::DeepSeek]
+        vec![AgentKind::Gemini, AgentKind::Gpt]
     }
 
     pub fn display_name(&self) -> &'static str {
@@ -129,6 +134,17 @@ pub struct TaskStep {
     /// Preserves the exact named effort from DISPATCH, independent of capability mapping.
     #[serde(default)]
     pub explicit_effort: Option<String>,
+}
+
+impl TaskStep {
+    /// Returns true when the resolved reasoning effort for this step is `ultra`.
+    pub fn is_ultra_effort(&self) -> bool {
+        self.effective_effort
+            .as_deref()
+            .unwrap_or_else(|| self.effort.as_cli_str())
+            .trim()
+            .eq_ignore_ascii_case("ultra")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

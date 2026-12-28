@@ -1,4 +1,4 @@
-use crate::mobile_protocol::{Compatibility, DesktopMeta, TaskPage, TaskQuery, PROTOCOL_MAJOR};
+use crate::mobile_protocol::{ClientHello, Compatibility, DesktopMeta, TaskPage, TaskQuery, PROTOCOL_MAJOR};
 use serde::{Deserialize, Serialize};
 use tauri::{plugin::PluginHandle, Manager, Wry};
 
@@ -18,6 +18,7 @@ enum Action {
 struct Request {
     action: Action,
     protocol: u16,
+    hello: ClientHello,
     query: Option<TaskQuery>,
 }
 
@@ -137,14 +138,14 @@ async fn connection(
                 action,
                 query,
                 protocol: PROTOCOL_MAJOR,
+                hello: ClientHello::current(),
             },
         )
         .await
         .map_err(|_| "原生连接不可用".to_string())?;
-    if let Some(meta) = &result.meta {
+    if let Some(meta) = &mut result.meta {
         match meta.compatibility() {
-            Compatibility::Matched => (),
-            Compatibility::CompatibleVersionMismatch => result.state = "update".into(),
+            Compatibility::Compatible => meta.retain_supported(),
             Compatibility::UpgradeRequired => {
                 result.state = "incompatible".into();
                 result.meta = None;

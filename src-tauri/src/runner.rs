@@ -243,6 +243,37 @@ mod overhaul_tests {
     }
 
     #[test]
+    fn gemini_quota_checkpoint_survives_restart_and_respects_manual_actions() {
+        let mut r = paused_record();
+        let paused = r.paused_state.as_mut().unwrap();
+        paused.task.steps[0].agent = AgentKind::Gemini;
+        paused.task.steps[0].model = Some("gemini-4-neon".into());
+        paused.failed_agent = AgentKind::Gemini;
+        paused.quota_wait = Some(quota::QuotaWait::new_for_pool(
+            "Gemini 模型池".into(),
+            crate::usage::GEMINI_MODELS_POOL.into(),
+            Some("agy-session-1".into()),
+            100,
+            Some(200),
+            false,
+            0,
+        ));
+        let path = std::env::temp_dir().join(format!("harness-gemini-quota-state-{}.json", std::process::id()));
+        let mut state = PersistedState { tasks: vec![r], ..Default::default() };
+        config::save_state_to(&path, &state).unwrap();
+        state = config::load_state_from(&path);
+        let r = &mut state.tasks[0];
+        assert_eq!(quota::waiting(r).unwrap().pool.as_deref(), Some(crate::usage::GEMINI_MODELS_POOL));
+        assert!(quota::Check::begin(r, 229).is_none());
+        let check = quota::Check::begin(r, 230).unwrap();
+        assert_eq!(check.wait.native_session_id.as_deref(), Some("agy-session-1"));
+        assert!(quota::stop(r, quota::Stop::UserPause));
+        assert!(check.claim(r, &AgentKind::all()).is_none());
+        assert!(matches!(r.paused_state.as_ref().unwrap().pause_reason, PauseReason::ManualStop));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn parallel_quota_retries_keep_distinct_threads_and_never_skip_mixed_failures() {
         let mut record = quota_record();
         let failed = |thread: &str, quota: bool| StepFailure {
@@ -353,11 +384,25 @@ mod overhaul_tests {
     }
 
     #[test]
+    fn reconnect_rechecks_once_and_respects_manual_pause() {
+        let mut r = quota_record();
+        assert!(quota::Check::begin(&mut r, 110).is_none());
+        let check = quota::Check::begin_after_wake(&mut r, 110, true).unwrap();
+        assert!(quota::Check::begin_after_wake(&mut r, 111, true).is_none());
+        check.defer(&mut r, 112, Some(200), false).unwrap();
+        assert_eq!(quota::waiting(&r).unwrap().next_check_at, 230);
+        let check = quota::Check::begin_after_wake(&mut r, 120, true).unwrap();
+        assert!(quota::stop(&mut r, quota::Stop::UserPause));
+        assert!(check.claim(&mut r, &AgentKind::all()).is_none());
+        assert!(quota::Check::begin_after_wake(&mut r, 121, true).is_none());
+    }
+
+    #[test]
     fn unknown_quota_backoff_is_capped_and_yields_to_new_reset() {
         let mut r = quota_record();
         let mut now = 100;
         r.paused_state.as_mut().unwrap().quota_wait = Some(quota::QuotaWait::new("a".into(), None, now, None, true, 0));
-        for expected in [60,120,240,480,960,1920,3600,3600] {
+        for expected in [60,120,240,300,300,300,300,300] {
             assert_eq!(quota::waiting(&r).unwrap().next_check_at - now, expected);
             now += expected;
             assert!(quota::Check::begin(&mut r, now - 1).is_none());
@@ -602,6 +647,42 @@ mod overhaul_tests {
         step.effective_effort = Some(router::resolve_dispatch_effort(step.agent, step.model.as_deref(), step.explicit_effort.as_deref().unwrap(), &caps));
         let (logs, _) = build_dispatch_initial_logs_and_muse_text("now", "session", None, &task, None);
         assert!(logs.iter().any(|line| line.contains("请求 ultra，映射为 high")));
+        assert!(!logs.iter().any(|line| line.contains("[子智能体限制]")));
+
+        let mut ultra_task = crate::parser::parse_dispatch_body(
+            "任务编号：T108\n任务：检查\n步骤：\n1. GPT：单线程排查，模型：gpt-6.3-astra，推理强度：ultra",
+            Some("T108"),
+            None,
+            "test-ultra",
+        ).unwrap();
+        ultra_task.steps[0].effective_effort = Some("ultra".into());
+        let (u_logs, _) = build_dispatch_initial_logs_and_muse_text("now", "session", None, &ultra_task, None);
+        assert!(u_logs.iter().any(|line| line.contains("[子智能体限制]") && line.contains("ultra")));
+    }
+
+    #[tokio::test]
+    async fn ultra_takeover_and_correspondence_enforce_no_subagent_policy() {
+        let mut caps = capabilities::default_capabilities();
+        caps.iter_mut().find(|c| c.agent == AgentKind::Gpt).unwrap()
+            .model_efforts.insert("gpt-6.3-astra".into(), vec!["high".into(), "max".into(), "ultra".into()]);
+
+        // 1. Email takeover inheriting ultra from paused step rejects subagent request
+        let mut paused = paused_record().paused_state.unwrap();
+        paused.task = crate::parser::parse_dispatch_body(
+            "任务：检查\n步骤：1. GPT：主线程排查，模型：gpt-6.3-astra，推理强度：ultra",
+            Some("T970"), None, "orig-970").unwrap();
+        paused.task.steps[0].effective_effort = Some("ultra".into());
+        let mut tk_task = crate::parser::parse_dispatch_body(
+            "任务编号：T970\n操作：接手\n接手步骤：1\n接手Agent：GPT\n要求：请开启子智能体并行收尾",
+            Some("T970"), None, "tk-970").unwrap();
+        let err = resolve_email_takeover(&mut tk_task, &paused, &AgentKind::all(), &caps).unwrap_err();
+        assert!(err.contains("ultra") && err.contains("子智能体"), "got: {err}");
+
+        // 2. Correspondence follow-up appending subagent instruction onto ultra paused step is rejected
+        let mut paused2 = paused.clone();
+        let mut follow = resume_request("T970", "请开启子智能体并行分析剩余模块", false, 1).await;
+        let err2 = correspondence::extend_resume(&mut paused2, &mut follow, &AgentKind::all(), &caps).unwrap_err();
+        assert!(err2.contains("ultra") && err2.contains("子智能体"), "got: {err2}");
     }
 
     #[tokio::test]
@@ -985,6 +1066,7 @@ pub struct AppController {
     pub session_locks: Arc<SessionExecRegistry>,
     pub notify_poll: Arc<Notify>,
     notify_quota: Arc<Notify>,
+    quota_online: Arc<Notify>,
     // Keep full lifecycle events ordered with progress deltas without holding inner during IPC.
     live_delivery: Arc<Mutex<()>>,
     pub app_handle: AppHandle,
@@ -1204,6 +1286,7 @@ impl AppController {
             session_locks: Arc::new(SessionExecRegistry::new()),
             notify_poll: Arc::new(Notify::new()),
             notify_quota: Arc::new(Notify::new()),
+            quota_online: Arc::new(Notify::new()),
             live_delivery: Arc::new(Mutex::new(())),
             app_handle,
         }
@@ -1774,6 +1857,7 @@ impl AppController {
         effort_override: Option<String>,
         extra_instruction: Option<String>,
     ) -> Result<AppSnapshot, String> {
+        if agent == AgentKind::DeepSeek { return Err("DeepSeek 在线调用已停用".into()); }
         let allowed_agents = {
             let guard = self.inner.lock().unwrap();
             let sess = guard
@@ -1782,11 +1866,7 @@ impl AppController {
                 .iter()
                 .find(|s| s.id == session_id)
                 .ok_or_else(|| "当前会话不存在".to_string())?;
-            let allowed = if sess.allowed_agents.is_empty() {
-                AgentKind::all()
-            } else {
-                sess.allowed_agents.clone()
-            };
+            let allowed = mobile::session_participants(sess);
             if !allowed.contains(&agent) {
                 return Err(format!("{} 未准入当前会话，无法接手", agent.display_name()));
             }
@@ -1794,8 +1874,22 @@ impl AppController {
                 .ok_or("暂停任务已变化，请刷新后重新确认")?;
             mobile::check_target(record, sess, &target)?;
             let paused = paused_task_for_takeover(&guard.persisted, &session_id, &task_id)?;
-            resolve_takeover_configuration(&paused.task.steps[paused.failed_step_pos], agent,
+            if paused.task.steps.iter().skip(paused.failed_step_pos + 1).any(|step| !allowed.contains(&step.agent)) {
+                return Err("后续步骤包含未准入或已停用的成员，无法接手".into());
+            }
+            let orig_step = &paused.task.steps[paused.failed_step_pos];
+            let (_, chosen_effort) = resolve_takeover_configuration(orig_step, agent,
                 model_override.clone(), effort_override.clone(), &guard.capabilities)?;
+            crate::parser::validate_ultra_step_subagent_policy(
+                orig_step.index,
+                chosen_effort.as_deref(),
+                orig_step.effort,
+                &[
+                    &orig_step.instruction,
+                    &paused.task.requirements,
+                    extra_instruction.as_deref().unwrap_or(""),
+                ],
+            )?;
             allowed
         };
 
@@ -1902,13 +1996,7 @@ impl AppController {
             .sessions
             .iter()
             .find(|s| s.id == session_id)
-            .map(|s| {
-                if s.allowed_agents.is_empty() {
-                    AgentKind::all()
-                } else {
-                    s.allowed_agents.clone()
-                }
-            })
+            .map(|s| normalize_allowed_agents(Some(s.allowed_agents.clone())))
             .unwrap_or_else(AgentKind::all)
     }
 
@@ -2021,17 +2109,14 @@ impl AppController {
                 .iter()
                 .find(|s| s.id == *sid)
                 .ok_or_else(|| "当前会话不存在，请重新选择或新建对话".to_string())?;
-            if sess.allowed_agents.is_empty() {
-                AgentKind::all()
-            } else {
-                sess.allowed_agents.clone()
-            }
-        } else if chat_options.is_some() {
-            mobile::chat_roster(new_session_allowed_agents)?
+            mobile::session_participants(sess)
         } else {
-            normalize_allowed_agents(new_session_allowed_agents)
+            mobile::chat_roster(new_session_allowed_agents)?
         };
 
+        if allowed_agents.is_empty() && selected_mode.is_some() {
+            return Err("本会话没有可用的执行成员，请新建会话".into());
+        }
         let mode_owned = selected_mode
             .as_deref()
             .map(|s| s.trim())
@@ -2043,8 +2128,10 @@ impl AppController {
             Some(m) if m.eq_ignore_ascii_case("auto") => true,
             Some("All") if chat_options.is_some() => false,
             Some(m) => {
-                if parse_mode_agent(m).is_none() {
-                    return Err(format!("未知的派发成员: {m}"));
+                let agent = parse_mode_agent(m).ok_or_else(||format!("未知的派发成员: {m}"))?;
+                if agent == AgentKind::DeepSeek { return Err("DeepSeek 在线调用已停用".into()); }
+                if !allowed_agents.contains(&agent) {
+                    return Err(format!("{} 未准入当前会话", agent.display_name()));
                 }
                 false
             }
@@ -2332,7 +2419,7 @@ impl AppController {
         } else {
             allowed_agents
         };
-        let plan = match resolve_local_dispatch_plan_with_history(
+        let mut plan = match resolve_local_dispatch_plan_with_history(
             &content,
             mode_owned.as_deref(),
             &allowed_agents,
@@ -2352,6 +2439,7 @@ impl AppController {
                 return;
             }
         };
+        chat_options.order(&mut plan.targets);
         let route_source_note = if is_auto_mode {
             "规则匹配（语义路由已关闭）".to_string()
         } else {
@@ -2931,24 +3019,24 @@ impl AppController {
                         Some(local_gen),
                     )
                     .await;
-                (step, res)
+                (pos, step, res)
             });
         }
 
         let mut completed_count = 0usize;
         let mut preempted_any = false;
-        let mut quota_failure = None;
+        let mut quota_failures: Vec<(usize, TaskStep, StepFailure)> = Vec::new();
         let mut interrupted_steps: Vec<(usize, AgentKind)> = Vec::new();
         let mut errors: Vec<(AgentKind, String)> = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok((_, Ok(_))) => {
+                Ok((_, _, Ok(_))) => {
                     completed_count += 1;
                     self.update_task(&task_id, |rec| {
                         rec.current_step = format!("并发执行中（已完成 {}/{}）", completed_count, total);
                     });
                 }
-                Ok((step, Err(fail))) if fail.preempted => {
+                Ok((_, step, Err(fail))) if fail.preempted => {
                     self.append_log(
                         &task_id,
                         format!(
@@ -2960,7 +3048,7 @@ impl AppController {
                     );
                     preempted_any = true;
                 }
-                Ok((step, Err(fail))) if fail.interrupted => {
+                Ok((_, step, Err(fail))) if fail.interrupted => {
                     self.append_log(
                         &task_id,
                         format!(
@@ -2972,10 +3060,10 @@ impl AppController {
                     );
                     interrupted_steps.push((step.index, fail.agent));
                 }
-                Ok((step, Err(fail))) if fail.quota_wait.is_some() => {
-                    quota_failure = Some((step, fail));
+                Ok((pos, step, Err(fail))) if fail.quota_wait.is_some() => {
+                    quota_failures.push((pos, step, fail));
                 }
-                Ok((_, Err(fail))) => {
+                Ok((_, _, Err(fail))) => {
                     self.append_log(&task_id, format!("本地并发步骤执行失败: {}", fail.error));
                     let _ = self.flush_task_log_file(&task_id);
                     self.append_session_message_with_process(
@@ -3025,8 +3113,8 @@ impl AppController {
                 Batch::finish(rec, "interrupted");
                 rec.current_step = "用户中断".to_string();
             });
-        } else if let Some((step, fail)) = quota_failure {
-            self.pause_local_quota(&session_id, &task, &step, &trigger_msg_id, fail);
+        } else if !quota_failures.is_empty() {
+            self.pause_local_quota_batch(&session_id, &task, &trigger_msg_id, quota_failures);
         } else if errors.is_empty() {
             self.update_task(&task_id, |rec| {
                 rec.status = TaskStatus::Completed;
@@ -3630,6 +3718,7 @@ impl AppController {
             // Failed originals stay unread by the deduplicator. A restart
             // reconstructs this conversation context in IMAP UID order.
             let mut previous_config=None;
+            let mut mail_offline = false;
             {
                 let g=controller.inner.lock().unwrap();
                 correspondence::cleanup(&g,&[]);
@@ -3678,6 +3767,9 @@ impl AppController {
                     .await
                     {
                         Ok(outcome) => {
+                            if std::mem::take(&mut mail_offline) {
+                                controller.network_restored();
+                            }
                             let mut new_task_count = 0usize;
                             let mut failed_count = 0usize;
                             let mut warnings_to_log = outcome.warnings.clone();
@@ -3721,6 +3813,7 @@ impl AppController {
                             controller.set_poller_status(status, true);
                         }
                         Err(err) => {
+                            mail_offline = true;
                             append_poller_log_lines(&[format!("邮件轮询失败: {err}")]);
                             controller.set_poller_status(
                                 format!("轮询失败（{} 秒后重试）: {}", interval_secs, err),
@@ -3916,6 +4009,19 @@ impl AppController {
                 return;
             }
         };
+        if let Err(error) = crate::parser::validate_ultra_step_subagent_policy(
+            orig_step.index,
+            chosen_effort.as_deref(),
+            orig_step.effort,
+            &[
+                &orig_step.instruction,
+                &paused.task.requirements,
+                extra_instruction.as_deref().unwrap_or(""),
+            ],
+        ) {
+            self.append_session_message(&session_id, ChatSender::Muse, format!("[{task_id}] 接手失败：{error}"), Some(task_id), Vec::new(), true);
+            return;
+        }
 
         let (takeover_notice,resume_task) = prepare_takeover(&mut paused,takeover_agent,chosen_model,chosen_effort,extra_instruction.as_deref(),email_takeover);
 
@@ -3931,7 +4037,7 @@ impl AppController {
                     format!("[{task_id}] 暂停任务已变化，未接手，请刷新后重新确认"), Some(task_id), Vec::new(), true);
                 return;
             }
-            if normalize_allowed_agents(Some(s.allowed_agents.clone()))!=allowed_agents ||
+            if mobile::session_participants(s)!=mobile::chat_participants(&allowed_agents) ||
                 !allowed_agents.contains(&takeover_agent) ||
                 resume_task.steps.iter().skip(failed_pos).any(|step| !allowed_agents.contains(&step.agent)) ||
                 expected_revision.as_deref()!=Some(mobile::revision(rec,s).as_str()) ||
@@ -4905,7 +5011,7 @@ impl AppController {
                     return Err(primary_fail);
                 }
 
-                // Fallback per agent-roles.json: Gemini <-> DeepSeek (only if fallback agent is allowed in this session)
+                // Legacy role files may name disabled executors. Never switch to one.
                 if let Some(fb_agent) =
                     router::fallback_agent_with_allowed(step.agent, Some(allowed_agents))
                 {
@@ -5727,6 +5833,17 @@ fn resolve_email_takeover(
     let (model, effort) = resolve_takeover_configuration(
         original, agent, request.model.clone(), request.effort.clone(), caps,
     )?;
+    crate::parser::validate_ultra_step_subagent_policy(
+        original.index,
+        effort.as_deref(),
+        original.effort,
+        &[
+            &original.instruction,
+            &paused.task.requirements,
+            &task.requirements,
+            &task.description,
+        ],
+    )?;
     request.agent = Some(agent);
     request.model = model;
     request.effort = effort;
@@ -5942,10 +6059,16 @@ pub fn build_dispatch_initial_logs_and_muse_text(
             initial_logs.push(format!("[{now}] [推理强度] 接手第 {} 步请求 {}，映射为 {}",
                 request.step_index, requested, request.effort.as_deref().unwrap_or(requested)));
         }
+        if request.effort.as_deref().is_some_and(|e| e.trim().eq_ignore_ascii_case("ultra")) {
+            initial_logs.push(format!("[{now}] [子智能体限制] 接手第 {} 步（ultra）已明确禁用 subagent", request.step_index));
+        }
     } else {
         for step in &task.steps {
             if let Some(requested) = &step.explicit_effort {
                 initial_logs.push(format!("[{now}] [推理强度] 步骤 {}（{}，模型 {}）请求 {}，映射为 {}", step.index, step.agent.display_name(), step.model.as_deref().unwrap_or("默认"), requested, step.effective_effort.as_deref().unwrap_or(requested)));
+            }
+            if step.is_ultra_effort() {
+                initial_logs.push(format!("[{now}] [子智能体限制] 步骤 {}（ultra）已明确禁用 subagent", step.index));
             }
         }
     }
@@ -6177,11 +6300,7 @@ pub fn resolve_or_create_session_in_list_with_projects(
 
     if let Some(name) = requested_name {
         if let Some(existing) = sessions.iter().find(|s| s.title.trim() == name) {
-            let allowed = if existing.allowed_agents.is_empty() {
-                AgentKind::all()
-            } else {
-                existing.allowed_agents.clone()
-            };
+            let allowed = normalize_allowed_agents(Some(existing.allowed_agents.clone()));
             return (
                 existing.id.clone(),
                 existing.title.clone(),
@@ -6809,6 +6928,9 @@ pub fn validate_attachment_path(raw_path: &str) -> Result<PathBuf, String> {
 fn validate_dispatch_admission(task: &DispatchTask, session: Option<&Session>) -> Result<Vec<AgentKind>, String> {
     let allowed = normalize_allowed_agents(session.map(|s| s.allowed_agents.clone())
         .or_else(|| task.allowed_agents.clone()));
+    if allowed.is_empty() {
+        return Err("本会话没有可用的执行成员，请新建会话".into());
+    }
     for step in &task.steps {
         if !step.auto_routed && !allowed.contains(&step.agent) {
             return Err(format!("步骤 {} 的 {} 未准入本会话（准入：{}）",
@@ -6819,20 +6941,17 @@ fn validate_dispatch_admission(task: &DispatchTask, session: Option<&Session>) -
 }
 
 fn normalize_allowed_agents(raw: Option<Vec<AgentKind>>) -> Vec<AgentKind> {
-    let Some(list) = raw else {
+    let Some(list) = raw.filter(|list| !list.is_empty()) else {
         return AgentKind::all();
     };
     let mut out = Vec::new();
     for a in list {
-        if !out.contains(&a) {
+        if a.executable() && !out.contains(&a) {
             out.push(a);
         }
     }
-    if out.is_empty() {
-        AgentKind::all()
-    } else {
-        out
-    }
+    // A disabled-only historical roster is closed, never an implicit wildcard.
+    out
 }
 
 pub(crate) fn derive_new_session_titles(
@@ -8098,6 +8217,11 @@ pub fn resolve_local_dispatch_plan_with_history(
     history: &[ChatMessage],
     exclude_msg_id: Option<&str>,
 ) -> Result<LocalDispatchPlan, String> {
+    let eligible: Vec<_> = allowed_agents.iter().copied().filter(|a| a.executable()).collect();
+    let allowed_agents = eligible.as_slice();
+    if mode_str.is_some() && allowed_agents.is_empty() {
+        return Err("本会话没有可用的执行成员，请新建会话".into());
+    }
     let broadcast = |participants: &[AgentKind], auto_routed| LocalDispatchPlan {
         targets: participants.iter().map(|&agent| {
             let (effective_effort, model) = router::resolve_effort_and_model(agent, None);
@@ -8331,9 +8455,8 @@ mod tests {
 
         // Single bare mention routes to that agent when picker is Auto
         let plan_single = resolve_local_dispatch_plan("deepseek 算个题", Some("Auto"), &all).unwrap();
-        assert_eq!(plan_single.targets.len(), 1);
-        assert_eq!(plan_single.targets[0].agent, AgentKind::DeepSeek);
-        assert!(!plan_single.targets[0].auto_routed);
+        assert!(plan_single.targets.is_empty());
+        assert_eq!(plan_single.disallowed_agents, [AgentKind::DeepSeek]);
 
         // Multi mention with one disallowed agent: dispatches allowed, reports disallowed
         let restricted = vec![AgentKind::Gemini, AgentKind::DeepSeek];
@@ -8362,7 +8485,7 @@ mod tests {
         let plan_everyone = resolve_local_dispatch_plan("大家都回一下", Some("Auto"), &restricted).unwrap();
         assert_eq!(
             plan_everyone.targets.iter().map(|t| t.agent).collect::<Vec<_>>(),
-            restricted
+            [AgentKind::Gemini]
         );
 
         // Specific mention overrides collective word ("gemini和gpt 你们都回一下")
@@ -8384,8 +8507,22 @@ mod tests {
         // Picker == explicit agent -> dispatches directly to that agent regardless of text mentions
         let plan_explicit =
             resolve_local_dispatch_plan("gemini和gpt 你们回一下", Some("DeepSeek"), &all).unwrap();
-        assert_eq!(plan_explicit.targets.len(), 1);
-        assert_eq!(plan_explicit.targets[0].agent, AgentKind::DeepSeek);
+        assert!(plan_explicit.targets.is_empty());
+        assert_eq!(plan_explicit.disallowed_agents, [AgentKind::DeepSeek]);
+        assert!(resolve_local_dispatch_plan("继续", Some("Auto"), &[AgentKind::DeepSeek]).is_err());
+    }
+
+    #[test]
+    fn disabled_only_admission_never_becomes_default() {
+        use AgentKind::*;
+        assert_eq!(AgentKind::all(), [Gemini, Gpt]);
+        assert_eq!(normalize_allowed_agents(Some(vec![])), [Gemini, Gpt]);
+        assert_eq!(normalize_allowed_agents(Some(vec![DeepSeek, Gpt, Gpt])), [Gpt]);
+        let blocked = normalize_allowed_agents(Some(vec![DeepSeek]));
+        assert!(blocked.is_empty());
+        let mut task = crate::parser::parse_dispatch_body("任务：检查\n准入：DeepSeek\n步骤：1. 自动：检查", Some("T423"), None, "m").unwrap();
+        assert!(validate_dispatch_admission(&task, None).is_err());
+        assert!(correspondence::route_steps(&mut task, &blocked, &[]).is_err());
     }
 
     #[test]

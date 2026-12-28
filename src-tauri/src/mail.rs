@@ -179,7 +179,7 @@ pub(crate) async fn poll_dispatch_emails(
     }
 }
 
-fn connect_imap(addresses: &[SocketAddr], control: &PollControl, timeout: Duration) -> Result<imap::Client<native_tls::TlsStream<TcpStream>>, String> {
+fn imap_socket(addresses: &[SocketAddr], control: &PollControl, timeout: Duration) -> Result<TcpStream, String> {
     control.stage("TCP 连接")?;
     let mut connected = None;
     let mut error = "DNS 未返回地址".to_string();
@@ -194,9 +194,26 @@ fn connect_imap(addresses: &[SocketAddr], control: &PollControl, timeout: Durati
     socket.set_read_timeout(Some(timeout)).map_err(|e| format!("设置 IMAP 读取超时失败: {e}"))?;
     socket.set_write_timeout(Some(timeout)).map_err(|e| format!("设置 IMAP 写入超时失败: {e}"))?;
     control.register(&socket)?;
-    control.stage("TLS 握手")?;
+    Ok(socket)
+}
+
+fn connect_imap(addresses: &[SocketAddr], control: &PollControl, timeout: Duration) -> Result<imap::Client<native_tls::TlsStream<TcpStream>>, String> {
     let tls = native_tls::TlsConnector::builder().build().map_err(|e| format!("初始化 TLS 失败: {e}"))?;
-    let stream = tls.connect(GMAIL_IMAP_HOST, socket).map_err(|e| format!("IMAP TLS 握手失败或超时: {e}"))?;
+    let handshake = |hosts: &[SocketAddr]| {
+        let socket = imap_socket(hosts, control, timeout)?;
+        control.stage("TLS 握手")?;
+        Ok::<_, String>(tls.connect(GMAIL_IMAP_HOST, socket))
+    };
+    let stream = match handshake(addresses)? {
+        Ok(stream) => stream,
+        Err(first) => {
+            // Only retry the handshake. Never replay login or mail processing.
+            control.stage("TLS 握手失败，重新连接")?;
+            let mut hosts = addresses.to_vec();
+            hosts.rotate_left(1);
+            handshake(&hosts)?.map_err(|e| format!("IMAP TLS 握手失败或超时: {first}，重试失败: {e}"))?
+        }
+    };
     let mut client = imap::Client::new(stream);
     control.stage("服务器欢迎消息")?;
     client.read_greeting().map_err(|e| format!("读取 IMAP 欢迎消息失败或超时: {e}"))?;
@@ -1010,16 +1027,18 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut bytes = [0; 4096];
-            // Drain the ClientHello but never reply, until cancellation closes the connection.
-            loop { match stream.read(&mut bytes) { Ok(0) | Err(_) => break, Ok(_) => {} } }
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut bytes = [0; 4096];
+                assert!(stream.read(&mut bytes).unwrap() > 0);
+                std::thread::sleep(Duration::from_millis(140));
+            }
         });
         let control = Arc::new(PollControl { state: Mutex::new((false, "", None)), progress: Arc::new(|_| {}) });
         let start = std::time::Instant::now();
         let error = connect_imap(&[address], &control, Duration::from_millis(100)).err().expect("silent TLS peer must fail");
-        assert!(error.contains("TLS 握手"));
+        assert!(error.contains("TLS 握手") && error.contains("重试失败"));
         assert!(start.elapsed() < Duration::from_secs(2));
         control.cancel();
         assert!(control.stage("登录").is_err());

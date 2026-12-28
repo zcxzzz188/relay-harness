@@ -24,6 +24,7 @@ const PORT: u16 = 38473;
 const PAIR_SECONDS: u64 = 120;
 const ACCESS_SECONDS: u64 = 900;
 const DEVICE_SECONDS: i64 = 90 * 86400;
+pub(super) const MAX_DEVICES: usize = 8;
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -84,6 +85,8 @@ fn endpoint(ip: Ipv4Addr, host: &str) -> Result<String, String> {
 #[derive(Clone, Serialize, Deserialize)]
 struct Device {
     id: String,
+    #[serde(default)]
+    name: String,
     secret_hash: String,
     expires: i64,
     permissions: Vec<String>,
@@ -133,7 +136,7 @@ struct Access {
 }
 
 // An accepted job belongs to the enabled service, never to a transport connection.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ServiceEpoch(u64);
 
 type QueueCommand = Arc<
@@ -257,10 +260,10 @@ impl Hub {
             Some(old) if old.ip == ip && old.host == host && old.cert_expires > now() => {
                 old.clone()
             }
-            Some(old) if old.cert_expires <= now() && old.device.is_some() => {
+            Some(old) if old.cert_expires <= now() && !old.devices.is_empty() => {
                 return Err("证书已过期，请撤销旧设备后重新开启并配对".into())
             }
-            Some(old) if old.device.is_some() => {
+            Some(old) if !old.devices.is_empty() => {
                 return Err("切换地址前请先撤销原设备并重新配对".into())
             }
             _ => Identity::new(ip, host)?,
@@ -331,6 +334,9 @@ impl Hub {
             self.pending = None;
         }
         self.access.retain(|a| a.deadline > t && a.expires > wall);
+        if let Some(id) = &mut self.id {
+            id.devices.retain(|d| d.expires > wall);
+        }
     }
     fn qr(&mut self) -> Result<Value, String> {
         let id = self
@@ -340,6 +346,9 @@ impl Hub {
             .ok_or("请先开启手机访问")?;
         if id.cert_expires <= now() {
             return Err("证书已过期，请关闭访问并重新配对".into());
+        }
+        if id.devices.iter().filter(|d| d.expires > now()).count() >= MAX_DEVICES {
+            return Err(format!("已达最多 {MAX_DEVICES} 台设备上限，请先撤销不再使用的设备"));
         }
         let secret = random_hex::<16>()?;
         let expires = now() + PAIR_SECONDS as i64;
@@ -376,6 +385,10 @@ impl Hub {
             return Ok(());
         }
         let mut id = self.id.clone().ok_or("手机访问未启用")?;
+        id.devices.retain(|d| d.expires > now());
+        if id.devices.len() >= MAX_DEVICES {
+            return Err(format!("已达最多 {MAX_DEVICES} 台设备上限，请先撤销不再使用的设备"));
+        }
         let credential = random_hex::<32>()?;
         let mut permissions = vec!["view".to_string()];
         if tasks {
@@ -386,19 +399,15 @@ impl Hub {
         }
         let device = Device {
             id: random_hex::<16>()?,
+            name: p.name,
             secret_hash: digest(&credential),
             expires: now() + DEVICE_SECONDS,
             permissions,
         };
         let reply = json!({"device_id":device.id,"credential":credential,"expires":device.expires});
-        id.device = Some(device);
+        id.devices.push(device.clone());
         self.store(id)?;
-        self.access.clear();
-        storage::audit(
-            "approve",
-            self.id.as_ref().and_then(|i| i.device.as_ref()),
-            200,
-        );
+        storage::audit("approve", Some(&device), 200);
         p.reply
             .send(reply)
             .map_err(|_| "手机已断开，请重新扫码".to_string())
@@ -418,31 +427,32 @@ impl Hub {
             .clone()
             .filter(|id| self.active.is_some() && id.enabled && id.cert_expires > now())
             .ok_or("请先开启局域网访问")?;
-        id.device
-            .as_mut()
-            .ok_or("没有已配对设备")?
-            .grant_tasks(device_id)?;
+        let target = id
+            .devices
+            .iter_mut()
+            .find(|d| d.id == device_id)
+            .ok_or("手机授权已失效或设备已更换，请刷新")?;
+        target.grant_tasks(device_id)?;
+        let audited = target.clone();
         self.store(id)?;
-        storage::audit(
-            "grant_tasks",
-            self.id.as_ref().and_then(|i| i.device.as_ref()),
-            200,
-        );
+        storage::audit("grant_tasks", Some(&audited), 200);
         Ok(())
     }
 
     fn change(&mut self, device_id: &str, scope: Option<&str>) -> Result<(), String> {
         let mut id = self.id.clone().ok_or("没有已配对设备")?;
-        let device = id
-            .device
-            .as_mut()
-            .filter(|d| d.id == device_id)
+        let index = id
+            .devices
+            .iter()
+            .position(|d| d.id == device_id)
             .ok_or("设备已更换，请刷新")?;
-        let previous = device.clone();
+        let previous = id.devices[index].clone();
         match scope {
-            Some(s @ ("tasks" | "accounts")) => device.permissions.retain(|p| p != s),
+            Some(s @ ("tasks" | "accounts")) => id.devices[index].permissions.retain(|p| p != s),
             Some(_) => return Err("无效权限".into()),
-            None => id.device = None,
+            None => {
+                id.devices.remove(index);
+            }
         }
         self.store(id)?;
         storage::audit(
@@ -455,24 +465,42 @@ impl Hub {
             200,
         );
         if scope.is_none() {
-            self.ticket = None;
-            self.pending = None;
-            self.access.clear();
+            self.access.retain(|a| a.device != device_id);
         }
         Ok(())
     }
 
     fn view(&mut self) -> Value {
         self.expire();
+        let devices: Vec<Value> = self
+            .id
+            .as_ref()
+            .map(|id| {
+                id.devices
+                    .iter()
+                    .map(|d| {
+                        json!({
+                            "id": d.id,
+                            "name": d.name,
+                            "permissions": d.permissions,
+                            "expires": d.expires,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         json!({"remote":self.remote.as_ref().map(remote::Desk::status),
             "can_manage":self.storage.is_ok(),"addresses":addresses(),"port":PORT,
             "running":self.active.is_some(),"lan_enabled":self.id.as_ref().is_some_and(|id|id.enabled),
-            "error":self.storage.as_ref().err().or(self.warning.as_ref()),
+            "error":self.storage.as_ref().err().map(String::as_str)
+                .or_else(|| self.remote.as_ref().and_then(remote::Desk::clock_warning))
+                .or(self.warning.as_deref()),
             "ip":self.id.as_ref().map(|id|id.ip),"host":self.id.as_ref().map(|id|&id.host),
             "ticket":self.ticket.as_ref().map(|t|t.expires),
             "pending":self.pending.as_ref().map(|p|json!({"id":p.request_id,"name":p.name,"code":p.code})),
-            "device":self.id.as_ref().and_then(|id|id.device.as_ref()).map(|d|json!({
-                "id":d.id,"permissions":d.permissions,"expires":d.expires}))})
+            "max_devices":MAX_DEVICES,
+            "devices":devices,
+            "device":devices.last().cloned()})
     }
 }
 

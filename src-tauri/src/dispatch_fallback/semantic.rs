@@ -1358,6 +1358,32 @@ fn assemble(
         };
         issues.insert(0, (Slot::TaskId, reason.into()));
     }
+    for (i, step) in task.steps.iter().enumerate() {
+        if let Err(err) = parser::validate_ultra_step_subagent_policy(
+            step.index,
+            step.effective_effort.as_deref(),
+            step.effort,
+            &[&step.instruction, &task.requirements],
+        ) {
+            issues.push((Slot::StepSlot(i), err));
+        }
+    }
+    if let Some(ref tk) = req.takeover_request {
+        if tk
+            .effort
+            .as_deref()
+            .is_some_and(|e| e.trim().eq_ignore_ascii_case("ultra"))
+            && parser::requests_subagent_in_text(&task.requirements)
+        {
+            issues.push((
+                Slot::Field("要求".into()),
+                format!(
+                    "DISPATCH 校验失败：接手步骤 {} 为 ultra 档位，禁止开启或使用子智能体（subagent）",
+                    tk.step_index.unwrap_or(1)
+                ),
+            ));
+        }
+    }
     for issue in issues {
         if !d.pending_issues.iter().any(|(s, _)| *s == issue.0) {
             d.pending_issues.push(issue);

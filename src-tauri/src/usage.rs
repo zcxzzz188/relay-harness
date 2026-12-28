@@ -147,6 +147,111 @@ pub fn parse_codex(value: &Value) -> Result<Usage, String> {
     ))
 }
 
+pub const GEMINI_MODELS_POOL: &str = "Gemini Models";
+pub const PARTNER_MODELS_POOL: &str = "Claude and GPT models";
+
+pub fn gemini_pool_for_model(model: Option<&str>) -> &'static str {
+    let lower = model.unwrap_or_default().trim().to_ascii_lowercase();
+    if lower.starts_with("claude-") || lower.starts_with("gpt-") {
+        PARTNER_MODELS_POOL
+    } else {
+        GEMINI_MODELS_POOL
+    }
+}
+
+pub fn gemini_pool_label(pool: &str) -> &'static str {
+    if pool.eq_ignore_ascii_case(PARTNER_MODELS_POOL) {
+        "伙伴模型池"
+    } else if pool.eq_ignore_ascii_case(GEMINI_MODELS_POOL) {
+        "Gemini 模型池"
+    } else {
+        "Gemini"
+    }
+}
+
+pub fn gemini_pool_availability(
+    usage: Option<&Usage>,
+    pool: &str,
+    now: i64,
+    verified: bool,
+) -> Result<crate::quota::Availability, String> {
+    use crate::quota::Availability;
+    let label = gemini_pool_label(pool).to_owned();
+    let Some(usage) = usage else {
+        return Ok(if verified {
+            Availability::Waiting {
+                account: label,
+                reset_at: None,
+                unknown: true,
+            }
+        } else {
+            Availability::Unavailable
+        });
+    };
+    if let Some(err) = &usage.error {
+        return Err(err.clone());
+    }
+    if verified && !usage.fresh() {
+        return Ok(Availability::Waiting {
+            account: label,
+            reset_at: None,
+            unknown: true,
+        });
+    }
+    let active: Vec<&Window> = usage
+        .windows
+        .iter()
+        .filter(|w| w.group.eq_ignore_ascii_case(pool) && !w.disabled)
+        .collect();
+    if active.is_empty() {
+        return Ok(if verified {
+            Availability::Waiting {
+                account: label,
+                reset_at: None,
+                unknown: true,
+            }
+        } else {
+            Availability::Unavailable
+        });
+    }
+    let mut exhausted = false;
+    let mut reset_at: Option<i64> = None;
+    let mut unknown = false;
+    let mut all_known = true;
+    for w in &active {
+        let empty = w.used_percent.is_some_and(|p| p >= 100.0)
+            || w.remaining_amount.is_some_and(|a| a <= 0.0);
+        if empty {
+            exhausted = true;
+            if let Some(t) = w.resets_at.filter(|&t| t > now) {
+                reset_at = Some(reset_at.map_or(t, |prior| prior.max(t)));
+            } else {
+                unknown = true;
+            }
+        } else if w.used_percent.is_none() && !w.remaining_amount.is_some_and(|a| a > 0.0) {
+            all_known = false;
+        }
+    }
+    if exhausted {
+        return Ok(Availability::Waiting {
+            account: label,
+            reset_at,
+            unknown,
+        });
+    }
+    if all_known {
+        Ok(Availability::Ready)
+    } else if verified {
+        Ok(Availability::Waiting {
+            account: label,
+            reset_at: None,
+            unknown: true,
+        })
+    } else {
+        Ok(Availability::Unavailable)
+    }
+}
+
 pub fn parse_gemini(value: &Value) -> Result<Usage, String> {
     let groups = value
         .pointer("/command/data/groups")
@@ -314,5 +419,95 @@ mod tests {
         assert!(u.windows[1].disabled);
         assert_eq!(u.windows[3].used_percent, None);
         assert_ne!(u.windows[0].group, u.windows[2].group);
+    }
+
+    #[test]
+    fn gemini_pool_availability_isolates_pools_and_requires_fresh_verified_data() {
+        use crate::quota::Availability;
+        assert_eq!(gemini_pool_for_model(None), GEMINI_MODELS_POOL);
+        assert_eq!(gemini_pool_for_model(Some("gemini-4-neon")), GEMINI_MODELS_POOL);
+        assert_eq!(gemini_pool_for_model(Some("claude-opus-5.5")), PARTNER_MODELS_POOL);
+        assert_eq!(gemini_pool_for_model(Some("gpt-oss-120b")), PARTNER_MODELS_POOL);
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-27T17:00:00Z")
+            .unwrap()
+            .timestamp();
+        let r5h = chrono::DateTime::parse_from_rfc3339("2026-12-27T21:43:15Z")
+            .unwrap()
+            .timestamp();
+        let rweek = chrono::DateTime::parse_from_rfc3339("2027-01-03T16:43:15Z")
+            .unwrap()
+            .timestamp();
+        let mut usage = parse_gemini(&json!({
+            "command": {"data": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": 0.95, "reset_time": "2027-01-03T16:43:15Z"},
+                    {"window": "5h", "remaining_fraction": 0.0, "reset_time": "2026-12-27T21:43:15Z"}
+                ]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": 1.0},
+                    {"window": "5h", "remaining_fraction": 1.0}
+                ]}
+            ]}}
+        }))
+        .unwrap();
+
+        assert_eq!(
+            gemini_pool_availability(Some(&usage), GEMINI_MODELS_POOL, now, true),
+            Ok(Availability::Waiting {
+                account: "Gemini 模型池".into(),
+                reset_at: Some(r5h),
+                unknown: false,
+            })
+        );
+        assert_eq!(
+            gemini_pool_availability(Some(&usage), PARTNER_MODELS_POOL, now, true),
+            Ok(Availability::Ready)
+        );
+
+        // Both windows exhausted -> wait for the latest reset timestamp.
+        usage.windows[0].used_percent = Some(100.0);
+        assert_eq!(
+            gemini_pool_availability(Some(&usage), GEMINI_MODELS_POOL, now, true),
+            Ok(Availability::Waiting {
+                account: "Gemini 模型池".into(),
+                reset_at: Some(rweek),
+                unknown: false,
+            })
+        );
+
+        // Missing data or stale cache cannot certify recovery.
+        usage.windows[0].used_percent = Some(10.0);
+        usage.windows[1].used_percent = None;
+        assert_eq!(
+            gemini_pool_availability(Some(&usage), GEMINI_MODELS_POOL, now, true),
+            Ok(Availability::Waiting {
+                account: "Gemini 模型池".into(),
+                reset_at: None,
+                unknown: true,
+            })
+        );
+        assert_eq!(
+            gemini_pool_availability(Some(&usage), GEMINI_MODELS_POOL, now, false),
+            Ok(Availability::Unavailable)
+        );
+
+        usage.windows[1].used_percent = Some(10.0);
+        assert_eq!(
+            gemini_pool_availability(Some(&usage), GEMINI_MODELS_POOL, now, true),
+            Ok(Availability::Ready)
+        );
+        usage.checked_at -= 120;
+        assert_eq!(
+            gemini_pool_availability(Some(&usage), GEMINI_MODELS_POOL, now, true),
+            Ok(Availability::Waiting {
+                account: "Gemini 模型池".into(),
+                reset_at: None,
+                unknown: true,
+            })
+        );
+
+        usage.error = Some("agy 官方用量查询失败".into());
+        assert!(gemini_pool_availability(Some(&usage), GEMINI_MODELS_POOL, now, true).is_err());
     }
 }

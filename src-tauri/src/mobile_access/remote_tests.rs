@@ -182,12 +182,13 @@ fn restart(d: &Desk) -> Desk {
     next
 }
 fn reconnect(d: &mut Desk, record: &[u8], op: i32) -> Phone {
-    let b =
-        d.id.candidate
-            .as_ref()
-            .or(d.id.active.as_ref())
-            .unwrap()
-            .clone();
+    let b = d
+        .id
+        .candidate
+        .as_ref()
+        .or_else(|| d.id.devices.last())
+        .unwrap()
+        .clone();
     let mut phone = Phone::new(op, record).unwrap();
     connect(d, &mut phone, &b.route_id, b.device.expires);
     d.receive(&mem(), &phone.drain().unwrap()).unwrap();
@@ -204,7 +205,8 @@ fn finish(d: &mut Desk, p: &mut Phone) {
     assert_eq!(ev, 5);
     let meta: DesktopMeta = parse(&b).unwrap();
     assert_eq!(meta.instance_id, d.id.id);
-    assert_eq!(meta.features, ["tasks", "task_control", "accounts"]);
+    assert_eq!(meta.protocol_minor, PROTOCOL_MINOR);
+    assert_eq!(meta.features, ClientHello::current().features);
     assert!(d.peers[&CH].access.is_some());
 }
 fn paired() -> (Desk, Vec<u8>) {
@@ -215,6 +217,122 @@ fn paired() -> (Desk, Vec<u8>) {
     drop_ack(&mut d);
     finish(&mut d, &mut p);
     (d, record)
+}
+
+fn handshake_request(d: &mut Desk, p: &mut Phone, op: Op) -> (Request, Vec<u8>) {
+    let wire = p.drain().unwrap();
+    let pipe = &mut d.peers.get_mut(&CH).unwrap().pipe;
+    pipe.feed(Outer::decode(&wire).unwrap().payload).unwrap();
+    let (Message::Req(req), body) = pipe.read().unwrap().unwrap() else {
+        panic!("expected a handshake request")
+    };
+    assert_eq!(req.op, op);
+    assert_eq!(req.protocol_major, Some(PROTOCOL_MAJOR));
+    (req, body)
+}
+
+#[test]
+fn relay_meta_negotiates_on_refresh_and_preserves_legacy_reply() {
+    let (mut d, record) = paired();
+    d.lost(CH).unwrap();
+    let mut phone = reconnect(&mut d, &record, 2);
+    let mut future = frame(Kind::Data, CH, b"future").unwrap();
+    future[1] = 7;
+    d.receive(&mem(), &future).unwrap();
+    assert_eq!(phone.feed(&future).unwrap().0, 0);
+    assert!(d.peers[&CH].access.is_some() && d.business.is_empty());
+    assert_eq!(phone.feed(&pop(&mut d, Kind::Data)).unwrap().0, 0);
+    let mut hello = ClientHello::current();
+    hello.features = vec!["tasks".into(), "future_feature".into()];
+    let subset = serde_json::to_vec(&hello).unwrap();
+    for body in [b"null".as_slice(), &[][..], subset.as_slice()] {
+        let (req, original) = handshake_request(&mut d, &mut phone, Op::Meta);
+        assert_eq!(original, serde_json::to_vec(&ClientHello::current()).unwrap());
+        d.identity(&mem(), CH, req, body).unwrap();
+        d.flush(CH).unwrap();
+        let Event(event, data) = phone.feed(&pop(&mut d, Kind::Data)).unwrap();
+        assert_eq!(event, 5);
+        let meta: DesktopMeta = parse(&data).unwrap();
+        if body == subset.as_slice() {
+            assert_eq!(meta.protocol_minor, PROTOCOL_MINOR);
+            assert_eq!(meta.features, ["tasks"]);
+        } else {
+            assert_eq!(meta.protocol_minor, 0);
+            assert_eq!(meta.features, ["tasks", "task_control", "accounts"]);
+        }
+        phone.command(8, &[]).unwrap();
+    }
+    // Mismatched business major inside an otherwise valid v2 envelope.
+    hello.protocol_major += 1;
+    let (req, _) = handshake_request(&mut d, &mut phone, Op::Meta);
+    d.identity(&mem(), CH, req, &serde_json::to_vec(&hello).unwrap())
+        .unwrap();
+    d.flush(CH).unwrap();
+    assert!(matches!(
+        phone.feed(&pop(&mut d, Kind::Data)),
+        Err("incompatible")
+    ));
+    assert!(!d.id.devices.is_empty() && d.business.is_empty());
+}
+
+#[test]
+fn relay_phone_uses_legacy_meta_until_token_refresh_and_filters_future_capabilities() {
+    let (mut d, record) = paired();
+    d.lost(CH).unwrap();
+    let active = d.id.devices[0].clone();
+    let mut phone = Phone::new(2, &record).unwrap();
+    connect(&mut d, &mut phone, &active.route_id, active.device.expires);
+    let reply = |d: &mut Desk, rid: &str, status: u16, data: Value| {
+        let pipe = &mut d.peers.get_mut(&CH).unwrap().pipe;
+        pipe.send(
+            rid,
+            |c| {
+                Message::Res(Response {
+                    seq: c.seq,
+                    v: c.v,
+                    rid: c.rid,
+                    status,
+                    etag: None,
+                    retry_after: None,
+                })
+            },
+            &data,
+        )
+        .unwrap();
+        d.flush(CH).unwrap();
+        pop(d, Kind::Data)
+    };
+    let (token, _) = handshake_request(&mut d, &mut phone, Op::Token);
+    let legacy = json!({"access_token":random_hex::<32>().unwrap(),"expires_in":900});
+    let event = phone.feed(&reply(&mut d, &token.rid, 200, legacy)).unwrap();
+    assert_eq!(event.0, 0);
+    let (req, body) = handshake_request(&mut d, &mut phone, Op::Meta);
+    assert_eq!(body.as_slice(), b"null");
+    let meta = json!({
+        "instance_id":d.id.id, "receipt_scope":digest(&active.device.id),
+        "protocol_major":PROTOCOL_MAJOR,"desktop_version":"2.1.0",
+        "permissions":["view","future_permission"],"features":["tasks","future_feature"]
+    });
+    let Event(5, data) = phone.feed(&reply(&mut d, &req.rid, 200, meta)).unwrap() else {
+        panic!("legacy desktop should remain usable")
+    };
+    let meta: DesktopMeta = parse(&data).unwrap();
+    assert_eq!(meta.features, ["tasks"]);
+    assert_eq!(meta.permissions, ["view"]);
+    phone.command(8, &[]).unwrap();
+    let (req, body) = handshake_request(&mut d, &mut phone, Op::Meta);
+    assert_eq!(body.as_slice(), b"null");
+    let event = phone
+        .feed(&reply(&mut d, &req.rid, 401, Value::Null))
+        .unwrap();
+    assert_eq!(event.0, 0);
+    d.receive(&mem(), &phone.drain().unwrap()).unwrap();
+    assert_eq!(phone.feed(&pop(&mut d, Kind::Data)).unwrap().0, 0);
+    let (req, body) = handshake_request(&mut d, &mut phone, Op::Meta);
+    assert_eq!(body, serde_json::to_vec(&ClientHello::current()).unwrap());
+    d.identity(&mem(), CH, req, &body).unwrap();
+    d.flush(CH).unwrap();
+    assert_eq!(phone.feed(&pop(&mut d, Kind::Data)).unwrap().0, 5);
 }
 
 #[tokio::test]
@@ -297,7 +415,7 @@ async fn runtime_drop_redials_after_failed_upgrade_and_stops_on_disable_or_manua
 #[test]
 fn lost_registration_ack_grant_and_phone_save_keep_old_device() {
     let (mut d, _) = paired();
-    let old = d.id.active.as_ref().unwrap().device.id.clone();
+    let old = d.id.devices[0].device.id.clone();
     for loss in ["GRANT", "save"] {
         d = restart(&d);
         let (mut p, id, code) = pending(&mut d);
@@ -308,11 +426,13 @@ fn lost_registration_ack_grant_and_phone_save_keep_old_device() {
             assert_eq!(p.feed(&bytes).unwrap().0, 3);
             assert!(p.drain().unwrap().is_empty());
         }
-        assert_eq!(d.id.active.as_ref().unwrap().device.id, old);
+        assert_eq!(d.id.devices.len(), 1);
+        assert_eq!(d.id.devices[0].device.id, old);
         d.lost(CH).unwrap();
         d.expire(&mem(), Instant::now() + WINDOW, now()).unwrap();
         assert!(d.id.candidate.is_none());
-        assert_eq!(d.id.active.as_ref().unwrap().device.id, old);
+        assert_eq!(d.id.devices.len(), 1);
+        assert_eq!(d.id.devices[0].device.id, old);
         assert!(d.routes().activating.is_none());
     }
 }
@@ -323,10 +443,11 @@ fn lost_activate_and_active_recover_after_restart_without_second_commit() {
         let mut d = restart(&old);
         let (mut p, record) = grant(&mut d);
         let new = d.id.candidate.clone().unwrap();
-        let previous = d.id.active.as_ref().unwrap().device.id.clone();
+        let previous = d.id.devices[0].device.id.clone();
         p.saved().unwrap();
         let request = p.drain().unwrap();
-        assert_eq!(d.id.active.as_ref().unwrap().device.id, previous);
+        assert_eq!(d.id.devices.len(), 1);
+        assert_eq!(d.id.devices[0].device.id, previous);
         if loss == "ACTIVE" {
             d.receive(&mem(), &request).unwrap();
             assert_eq!(d.out.len(), 1);
@@ -342,23 +463,22 @@ fn lost_activate_and_active_recover_after_restart_without_second_commit() {
             drop_ack(&mut d)
         }
         finish(&mut d, &mut phone);
-        let active = d.id.active.clone().unwrap();
+        assert_eq!(d.id.devices.len(), 2);
+        assert_eq!(d.id.devices[0].device.id, previous);
+        let active = d.id.devices[1].clone();
         assert_eq!(active.device.id, new.device.id);
         assert_eq!(active.route_id, new.route_id);
         assert_eq!(active.device.secret_hash, new.device.secret_hash);
         assert_eq!(active.grant_id, new.grant_id);
         assert!(d.routes().activating.is_none());
         d = restart(&d);
-        d.id.active.as_mut().unwrap().activate_by = now() - 1;
+        d.id.devices[1].activate_by = now() - 1;
         let mut retry = Phone::new(1, &record).unwrap();
         connect(&mut d, &mut retry, &new.route_id, new.device.expires);
         d.receive(&fail(), &retry.drain().unwrap()).unwrap();
         assert!(d.registering.is_none());
         assert_eq!(retry.feed(&pop(&mut d, Kind::Data)).unwrap().0, 4);
-        assert_eq!(
-            d.id.active.unwrap().device.secret_hash,
-            new.device.secret_hash
-        );
+        assert_eq!(d.id.devices[1].device.secret_hash, new.device.secret_hash);
     }
 }
 #[test]
@@ -393,7 +513,7 @@ fn old_wrong_expired_cancelled_and_disconnected_codes_fail_closed() {
             _ => d.lost(CH).unwrap(),
         }
         assert!(d.decide(&mem(), &id, &code, true, false, false).is_err());
-        assert!(d.scan.is_none() && d.id.candidate.is_none() && d.id.active.is_none());
+        assert!(d.scan.is_none() && d.id.candidate.is_none() && d.id.devices.is_empty());
         ack(&mut d)
     }
     let mut expired = old.clone();
@@ -405,7 +525,7 @@ fn old_wrong_expired_cancelled_and_disconnected_codes_fail_closed() {
 fn desktop_store_failures_never_emit_grant_or_replace_existing_device() {
     let (prior, _) = paired();
     let mut d = restart(&prior);
-    let old = d.id.active.as_ref().unwrap().device.id.clone();
+    let old = d.id.devices[0].device.id.clone();
     let (mut p, id, code) = pending(&mut d);
     assert!(d.decide(&fail(), &id, &code, true, true, true).is_err());
     assert!(d.id.candidate.is_none() && d.out.is_empty());
@@ -416,13 +536,15 @@ fn desktop_store_failures_never_emit_grant_or_replace_existing_device() {
     d.receive(&fail(), &p.drain().unwrap()).unwrap();
     pop(&mut d, Kind::Close);
     assert!(d.out.is_empty());
-    assert_eq!(d.id.active.as_ref().unwrap().device.id, old);
+    assert_eq!(d.id.devices.len(), 1);
+    assert_eq!(d.id.devices[0].device.id, old);
     assert!(d.id.candidate.is_some());
     d = restart(&d);
     let cutoff = d.id.candidate.as_ref().unwrap().activate_by;
     d.expire(&mem(), Instant::now(), cutoff).unwrap();
     assert!(d.id.candidate.is_none());
-    assert_eq!(d.id.active.unwrap().device.id, old);
+    assert_eq!(d.id.devices.len(), 1);
+    assert_eq!(d.id.devices[0].device.id, old);
 }
 #[test]
 fn unactivated_cannot_exchange_read_write_or_unlink() {
@@ -471,13 +593,13 @@ fn unactivated_cannot_exchange_read_write_or_unlink() {
         assert!(d
             .identity(&mem(), CH, req, &serde_json::to_vec(&proof).unwrap())
             .is_err());
-        assert!(d.id.active.is_none() && d.peers[&CH].access.is_none());
-        assert!(d.business.is_none());
+        assert!(d.id.devices.is_empty() && d.peers[&CH].access.is_none());
+        assert!(d.business.is_empty());
     }
     let mut bad = proof;
     bad.credential = random_hex::<32>().unwrap();
     assert!(d.activate(&mem(), CH, "x".into(), bad).is_err());
-    assert!(d.id.active.is_none());
+    assert!(d.id.devices.is_empty());
     let mut resumed = restart(&d);
     reconnect(&mut resumed, &record, 2);
     pop(&mut resumed, Kind::Close);
@@ -486,7 +608,7 @@ fn unactivated_cannot_exchange_read_write_or_unlink() {
 #[test]
 fn revoke_downgrade_and_authenticated_unlink_retire_routes_and_sessions() {
     let (mut d, record) = paired();
-    let old = d.id.active.as_ref().unwrap().clone();
+    let old = d.id.devices[0].clone();
     for scope in [Some("tasks"), Some("accounts"), None] {
         let mut other = restart(&d);
         let mut phone = reconnect(&mut other, &record, 2);
@@ -494,13 +616,9 @@ fn revoke_downgrade_and_authenticated_unlink_retire_routes_and_sessions() {
         let meta = phone.drain().unwrap();
         assert!(other.peers[&CH].access.is_some());
         other.change(&mem(), &old.device.id, scope, false).unwrap();
-        assert!(other.peers.is_empty() && other.routes().device.is_none());
+        assert!(other.peers.is_empty() && other.routes().device.is_none() && other.routes().devices.is_none());
         if let Some(s) = scope {
-            assert!(!other
-                .id
-                .active
-                .as_ref()
-                .unwrap()
+            assert!(!other.id.devices[0]
                 .device
                 .permissions
                 .contains(&s.to_string()))
@@ -516,7 +634,7 @@ fn revoke_downgrade_and_authenticated_unlink_retire_routes_and_sessions() {
     let mut phone = reconnect(&mut d, &record, 3);
     phone.feed(&pop(&mut d, Kind::Data)).unwrap();
     d.receive(&mem(), &phone.drain().unwrap()).unwrap();
-    assert!(d.id.active.is_none() && d.peers.is_empty() && d.routes().device.is_none());
+    assert!(d.id.devices.is_empty() && d.peers.is_empty() && d.routes().device.is_none());
     assert_eq!(phone.feed(&pop(&mut d, Kind::Data)).unwrap().0, 6);
     ack(&mut d);
     open(&mut d, &old.route_id, old.device.expires);
@@ -650,7 +768,7 @@ fn lost_channel_cannot_inherit_grant_on_a_reused_channel_number() {
     open(&mut d, &g.route_id, g.device.expires);
     ack(&mut d);
     assert!(d.out.is_empty() && d.peers[&CH].access.is_none());
-    assert!(d.id.active.is_none());
+    assert!(d.id.devices.is_empty());
 }
 
 #[test]
@@ -660,11 +778,11 @@ fn lost_active_registration_ack_blocks_token_even_on_a_fresh_channel() {
     p.saved().unwrap();
     d.receive(&mem(), &p.drain().unwrap()).unwrap();
     let registration = pop(&mut d, Kind::Register);
-    let committed = d.id.active.clone().unwrap();
+    let committed = d.id.devices[0].clone();
     d.lost(CH).unwrap();
     reconnect(&mut d, &record, 2);
     pop(&mut d, Kind::Close);
-    assert!(d.peers.is_empty() && d.acknowledged_device.is_none());
+    assert!(d.peers.is_empty() && d.acknowledged_devices.is_empty());
     let t = d.registering.as_ref().unwrap().sent;
     d.tick(&mem(), t + Duration::from_secs(2), now()).unwrap();
     assert_eq!(d.out, [registration]);
@@ -673,7 +791,7 @@ fn lost_active_registration_ack_blocks_token_even_on_a_fresh_channel() {
     let mut retry = reconnect(&mut d, &record, 1);
     finish(&mut d, &mut retry);
     assert_eq!(
-        d.id.active.unwrap().device.secret_hash,
+        d.id.devices[0].device.secret_hash,
         committed.device.secret_hash
     );
 }
@@ -684,7 +802,7 @@ fn registration_timeout_and_failed_phone_promotion_keep_the_same_commit_until_di
     let (mut p, record) = grant(&mut d);
     p.saved().unwrap();
     d.receive(&mem(), &p.drain().unwrap()).unwrap();
-    let committed = serde_json::to_vec(&d.id.active).unwrap();
+    let committed = serde_json::to_vec(&d.id.devices).unwrap();
     let snapshot = pop(&mut d, Kind::Register);
     let sent = d.registering.as_ref().unwrap().sent;
     for delay in [2, 4, 6] {
@@ -709,7 +827,7 @@ fn registration_timeout_and_failed_phone_promotion_keep_the_same_commit_until_di
     d.lost(CH).unwrap();
     let mut retry = reconnect(&mut d, &record, 1);
     finish(&mut d, &mut retry);
-    assert_eq!(serde_json::to_vec(&d.id.active).unwrap(), committed);
+    assert_eq!(serde_json::to_vec(&d.id.devices).unwrap(), committed);
 
     let mut hub = Hub::new(Ok(mem()));
     hub.remote = Some(d);
@@ -718,8 +836,8 @@ fn registration_timeout_and_failed_phone_promotion_keep_the_same_commit_until_di
     let disabled = hub.remote.unwrap();
     assert_eq!(hub.epoch.0, epoch.0 + 1);
     assert!(!disabled.connected && !disabled.id.enabled);
-    assert!(disabled.peers.is_empty() && disabled.routes().device.is_none());
-    assert!(disabled.id.active.is_none() && disabled.id.candidate.is_none());
+    assert!(disabled.peers.is_empty() && disabled.routes().device.is_none() && disabled.routes().devices.is_none());
+    assert!(disabled.id.devices.is_empty() && disabled.id.candidate.is_none());
 }
 
 #[test]
@@ -767,3 +885,360 @@ fn wrong_or_missing_alpn_and_tls12_cannot_authenticate() {
 
 #[path = "remote_business_tests.rs"]
 pub(in crate::mobile_access) mod business;
+
+#[test]
+fn activate_after_grant_survives_another_devices_pending_route_change() {
+    for action in ["revoke", "unlink", "expire"] {
+        let (mut d, _) = paired();
+        let old = d.id.devices[0].device.id.clone();
+        d.lost(CH).unwrap();
+        let (mut phone, _) = grant(&mut d);
+        let route = d.id.candidate.as_ref().unwrap().route_id.clone();
+        phone.saved().unwrap();
+        if action == "expire" {
+            // receive() discovers the expiry in the same turn as ACTIVATE.
+            d.id.devices[0].device.expires = now();
+        } else {
+            d.change(&mem(), &old, None, action == "unlink").unwrap();
+        }
+        d.receive(&mem(), &phone.drain().unwrap()).unwrap();
+        assert!(d.peers.contains_key(&CH), "{action}");
+        assert!(d.id.candidate.is_none());
+        assert_eq!(d.id.devices.len(), 1);
+        assert_eq!(d.id.devices[0].route_id, route);
+        ack(&mut d); // stale snapshot still listed B as activating
+        assert!(!d.acknowledged_devices.contains(&route));
+        assert!(d.peers[&CH].access.is_none());
+        assert_eq!(d.out.len(), 1);
+        ack(&mut d);
+        assert!(d.acknowledged_devices.contains(&route));
+        finish(&mut d, &mut phone);
+    }
+}
+
+#[test]
+fn replacing_snapshot_keeps_only_live_pairing_replies_until_latest_ack() {
+    const OLD: Channel = [10; 16];
+    for stage in ["qr", "grant", "active", "expire", "cancel", "revoke-new"] {
+        let (mut d, _) = paired();
+        let old = d.id.devices[0].device.id.clone();
+        let peer = d.peers.remove(&CH).unwrap();
+        d.peers.insert(OLD, peer);
+        if stage == "qr" {
+            let (scan, mut display) = d.scan(&mem()).unwrap();
+            d.change(&mem(), &old, None, false).unwrap();
+            assert!(!d.peers.contains_key(&OLD));
+            ack(&mut d);
+            assert!(display.try_recv().is_err());
+            ack(&mut d);
+            assert_eq!(display.try_recv().unwrap()["expires"], scan.expires);
+            continue;
+        }
+        let (mut phone, request, code) = pending(&mut d);
+        d.decide(&mem(), &request, &code, true, true, true).unwrap();
+        if stage == "grant" {
+            d.change(&mem(), &old, Some("tasks"), false).unwrap();
+            assert!(!d.peers.contains_key(&OLD));
+            ack(&mut d);
+            assert_eq!(d.out.len(), 1);
+        }
+        ack(&mut d);
+        assert_eq!(phone.feed(&pop(&mut d, Kind::Data)).unwrap().0, 3);
+        phone.saved().unwrap();
+        d.receive(&mem(), &phone.drain().unwrap()).unwrap();
+        match stage {
+            "grant" => {}
+            "expire" => {
+                d.id.devices[0].device.expires = now();
+                d.expire(&mem(), Instant::now(), now()).unwrap();
+            }
+            "cancel" => d.cancel(&mem()).unwrap(),
+            "revoke-new" => {
+                let new = d.id.devices[1].device.id.clone();
+                d.change(&mem(), &new, None, false).unwrap();
+            }
+            _ => d.change(&mem(), &old, None, false).unwrap(),
+        }
+        if stage != "grant" {
+            ack(&mut d);
+            assert_eq!(d.out.len(), 1);
+        }
+        ack(&mut d);
+        if stage == "revoke-new" {
+            assert!(d.out.is_empty() && !d.peers.contains_key(&CH));
+            assert!(d.peers.contains_key(&OLD));
+        } else {
+            assert_eq!(d.peers.contains_key(&OLD), stage == "cancel");
+            finish(&mut d, &mut phone);
+        }
+    }
+}
+
+fn synthetic_binding(template: &Binding, n: usize) -> Binding {
+    let mut b = template.clone();
+    b.device.id = format!("{n:032x}");
+    b.route_id = format!("{:032x}", n + 100);
+    b
+}
+
+#[test]
+fn full_remote_slots_reject_scan_approval_and_activation_and_clear_candidate() {
+    for stage in ["scan", "approval", "activation"] {
+        let mut d = fresh();
+        let (mut phone, request, code) = pending(&mut d);
+        d.decide(&mem(), &request, &code, true, true, false).unwrap();
+        let template = d.id.candidate.clone().unwrap();
+        ack(&mut d);
+        assert_eq!(phone.feed(&pop(&mut d, Kind::Data)).unwrap().0, 3);
+        if stage != "activation" {
+            d.cancel(&mem()).unwrap();
+            ack(&mut d);
+        }
+        let pending = (stage == "approval").then(|| pending(&mut d));
+        d.id.devices = (0..MAX_DEVICES).map(|n| synthetic_binding(&template, n)).collect();
+        d.id.devices[0].route_id.clear();
+        if let Some((_, request, code)) = pending {
+            assert!(d.decide(&mem(), &request, &code, true, true, false).unwrap_err().contains("上限"));
+            ack(&mut d);
+        } else if stage == "activation" {
+            phone.saved().unwrap();
+            d.receive(&mem(), &phone.drain().unwrap()).unwrap();
+            ack(&mut d);
+            pop(&mut d, Kind::Close);
+        }
+        assert!(d.scan.is_none() && d.id.candidate.is_none() && d.deadline.is_none());
+        assert!(d.routes().activating.is_none() && d.peers.is_empty());
+        assert_eq!(d.id.devices.len(), MAX_DEVICES);
+        assert!(d.scan(&mem()).is_err());
+        let retired = d.id.devices[0].device.id.clone();
+        d.change(&mem(), &retired, None, false).unwrap();
+        ack(&mut d);
+        assert!(d.scan(&mem()).is_ok());
+    }
+}
+
+#[test]
+fn clock_rollback_defers_routes_without_erasing_bindings_on_reload() {
+    let (mut d, _) = paired();
+    d.lost(CH).unwrap();
+    let (_, record) = grant(&mut d);
+    let original = serde_json::to_value((&d.id.devices, &d.id.candidate)).unwrap();
+    DESKTOP_OFFSET.set(-60);
+    let mut hub = Hub::new(Ok(mem()));
+    hub.remote = Some(restart(&d));
+    let paused = hub.remote.as_ref().unwrap();
+    assert_eq!(serde_json::to_value((&paused.id.devices, &paused.id.candidate)).unwrap(), original);
+    assert!(paused.routes().device.is_none() && paused.routes().activating.is_none());
+    assert!(paused.acknowledged_devices.is_empty());
+    assert!(hub.view()["error"].as_str().unwrap().contains("校准"));
+    // Reload the saved identity a second time before correcting the clock.
+    let mut d = restart(hub.remote.as_ref().unwrap());
+    DESKTOP_OFFSET.set(0);
+    d.tick(&mem(), Instant::now(), now()).unwrap();
+    assert!(d.acknowledged_devices.is_empty());
+    ack(&mut d);
+    assert!(d.acknowledged_devices.contains(&d.id.devices[0].route_id));
+    assert_eq!(serde_json::to_value((&d.id.devices, &d.id.candidate)).unwrap(), original);
+    let mut phone = reconnect(&mut d, &record, 1);
+    ack(&mut d);
+    finish(&mut d, &mut phone);
+    assert_eq!(d.id.devices.len(), 2);
+}
+
+#[test]
+fn clock_correction_before_ack_does_not_authorize_an_omitted_route() {
+    let (mut d, _) = paired();
+    let recent = d.id.devices[0].route_id.clone();
+    let mut older = synthetic_binding(&d.id.devices[0], 1);
+    older.device.expires -= 3600;
+    let unaffected = older.route_id.clone();
+    d.id.devices.push(older);
+    DESKTOP_OFFSET.set(-60);
+    let mut d = restart(&d);
+    assert_eq!(d.routes().device.unwrap().route_id, unaffected);
+    assert!(d.acknowledged_devices.contains(&unaffected));
+    assert!(!d.acknowledged_devices.contains(&recent));
+    d.refresh_routes().unwrap();
+    DESKTOP_OFFSET.set(0);
+    ack(&mut d);
+    assert!(d.acknowledged_devices.contains(&unaffected));
+    assert!(!d.acknowledged_devices.contains(&recent));
+    assert!(d.clock_warning().is_none());
+    ack(&mut d);
+    assert!(d.acknowledged_devices.contains(&recent));
+    assert!(d.acknowledged_devices.contains(&unaffected));
+}
+
+#[test]
+fn mixed_storage_and_snapshot_filter_duplicates_expired_and_overflow() {
+    let (mut d, _) = paired();
+    let template = d.id.devices[0].clone();
+    let mut retired = synthetic_binding(&template, 30);
+    retired.route_id.clear();
+    let mut expired = synthetic_binding(&template, 0);
+    expired.device.expires = now();
+    let mut duplicate = synthetic_binding(&template, 20);
+    duplicate.route_id = template.route_id.clone();
+    let mut invalid = synthetic_binding(&template, 21);
+    invalid.route_id = "bad".into();
+    d.id.devices.extend([retired, expired, duplicate, template.clone(), invalid]);
+    d.id.devices.extend((0..MAX_DEVICES).map(|i| synthetic_binding(&template, i)));
+    d.id.active = Some(synthetic_binding(&template, 40));
+    d.id.candidate = Some(template.clone());
+    for _ in 0..2 {
+        let snapshot = d.routes();
+        assert_eq!(snapshot.devices.as_ref().unwrap().len(), MAX_DEVICES);
+        assert!(snapshot.activating.is_none());
+        frame(Kind::Register, SLOTS, &serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        d.id.normalize(now());
+        assert!(d.id.candidate.is_none() && d.id.active.is_none());
+        assert_eq!(d.id.devices.len(), MAX_DEVICES);
+        assert!(d.id.devices.iter().all(|b| b.valid_route(now())));
+        assert_eq!(d.id.devices[1].device.id, format!("{:032x}", 0));
+    }
+    d.id.devices.truncate(1);
+    d.id.candidate = Some(template);
+    d.id.normalize(now());
+    assert!(d.id.candidate.is_none());
+}
+
+#[test]
+fn route_budgets_expire_and_disconnect_without_reset_on_phone_redial() {
+    let (mut d, _) = paired();
+    let route = d.id.devices[0].route_id.clone();
+    d.lost(CH).unwrap();
+    assert!(d.route_rates.contains_key(&route));
+    let t = Instant::now();
+    d.route_rates.insert("temporary".into(), (t - Duration::from_secs(60), 1, 0));
+    d.expire(&mem(), t, now()).unwrap();
+    assert_eq!(d.route_rates.len(), 1);
+    assert!(d.route_rates.contains_key(&route));
+    d.disconnect();
+    assert!(d.route_rates.is_empty());
+}
+
+#[test]
+fn remote_multi_device_coexist_without_eviction_and_revoke_independently() {
+    const CH_A: Channel = [11; 16];
+    const CH_B: Channel = [22; 16];
+
+    let open_ch = |d: &mut Desk, ch: Channel, route: &str, expires: i64| {
+        let b = serde_json::to_vec(
+            &json!({"generation":d.id.generation,"route_id":route,"expires":expires}),
+        )
+        .unwrap();
+        d.receive(&mem(), &frame(Kind::Open, ch, &b).unwrap())
+            .unwrap();
+        frame(Kind::Ready, ch, b"{}").unwrap()
+    };
+    let connect_ch = |d: &mut Desk, ch: Channel, p: &mut Phone, route: &str, exp: i64| {
+        let ready = open_ch(d, ch, route, exp);
+        assert_eq!(p.feed(&ready).unwrap().0, 1);
+        d.receive(&mem(), &p.drain().unwrap()).unwrap();
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 0);
+    };
+    let pair_on = |d: &mut Desk, ch: Channel, tasks: bool, accounts: bool| -> (Phone, Vec<u8>, String) {
+        let s = scan(d);
+        let mut p = Phone::new(0, &serde_json::to_vec(&s).unwrap()).unwrap();
+        let route = d.scan.as_ref().unwrap().route.clone();
+        connect_ch(d, ch, &mut p, &route, d.scan.as_ref().unwrap().ticket.expires);
+        d.receive(&mem(), &p.drain().unwrap()).unwrap();
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 2);
+        let check = d.scan.as_ref().unwrap().pending.as_ref().unwrap();
+        let (req, code) = (check.request.clone(), check.code.clone());
+        d.decide(&mem(), &req, &code, true, tasks, accounts).unwrap();
+        ack(d);
+        let Event(3, record) = p.feed(&pop(d, Kind::Data)).unwrap() else { panic!() };
+        p.saved().unwrap();
+        d.receive(&mem(), &p.drain().unwrap()).unwrap();
+        ack(d);
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 4);
+        p.saved().unwrap();
+        d.receive(&mem(), &p.drain().unwrap()).unwrap();
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 0);
+        d.receive(&mem(), &p.drain().unwrap()).unwrap();
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 5);
+        let id = d.id.devices.last().unwrap().device.id.clone();
+        (p, record, id)
+    };
+
+    let mut d = fresh();
+    let (mut phone_a, _rec_a, id_a) = pair_on(&mut d, CH_A, true, false);
+    assert!(d.routes().device.is_some() && d.routes().devices.is_none());
+
+    // Pair emulator while real phone remains connected on CH_A.
+    let (mut phone_b, _rec_b, id_b) = pair_on(&mut d, CH_B, false, false);
+    assert!(d.routes().device.is_none());
+    assert_eq!(d.routes().devices.as_ref().unwrap().len(), 2);
+    assert!(d.peers.contains_key(&CH_A) && d.peers.contains_key(&CH_B));
+    assert_eq!(d.status()["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(d.status()["devices"][0]["online"], true);
+    assert_eq!(d.status()["devices"][1]["online"], true);
+
+    // Both phones stay online and receive isolated permissions and receipt scopes.
+    phone_a.command(8, &[]).unwrap();
+    d.receive(&mem(), &phone_a.drain().unwrap()).unwrap();
+    let Event(5, meta_a_bytes) = phone_a.feed(&pop(&mut d, Kind::Data)).unwrap() else { panic!() };
+    let meta_a: DesktopMeta = parse(&meta_a_bytes).unwrap();
+    assert_eq!(meta_a.permissions, ["view", "tasks"]);
+    assert_eq!(meta_a.receipt_scope, Some(digest(&id_a)));
+
+    phone_b.command(8, &[]).unwrap();
+    d.receive(&mem(), &phone_b.drain().unwrap()).unwrap();
+    let Event(5, meta_b_bytes) = phone_b.feed(&pop(&mut d, Kind::Data)).unwrap() else { panic!() };
+    let meta_b: DesktopMeta = parse(&meta_b_bytes).unwrap();
+    assert_eq!(meta_b.permissions, ["view"]);
+    assert_eq!(meta_b.receipt_scope, Some(digest(&id_b)));
+
+    // Grant tasks to emulator independently.
+    d.grant_tasks(&mem(), &id_b).unwrap();
+    phone_b.command(8, &[]).unwrap();
+    d.receive(&mem(), &phone_b.drain().unwrap()).unwrap();
+    let Event(5, meta_b2) = phone_b.feed(&pop(&mut d, Kind::Data)).unwrap() else { panic!() };
+    assert_eq!(parse::<DesktopMeta>(&meta_b2).unwrap().permissions, ["view", "tasks"]);
+
+    // Rate limiting one phone does not throttle the other phone.
+    let route_a = d.id.devices[0].route_id.clone();
+    d.route_rates.insert(route_a, (Instant::now(), 90, 0));
+    phone_a.command(8, &[]).unwrap();
+    d.receive(&mem(), &phone_a.drain().unwrap()).unwrap();
+    assert_eq!(phone_a.feed(&pop(&mut d, Kind::Data)).unwrap().0, 8);
+    phone_b.command(8, &[]).unwrap();
+    d.receive(&mem(), &phone_b.drain().unwrap()).unwrap();
+    assert_eq!(phone_b.feed(&pop(&mut d, Kind::Data)).unwrap().0, 5);
+
+    // Revoking phone A leaves phone B connected and shrinks snapshot back to single `device`.
+    d.change(&mem(), &id_a, None, false).unwrap();
+    ack(&mut d);
+    assert!(!d.peers.contains_key(&CH_A) && d.peers.contains_key(&CH_B));
+    assert_eq!(d.id.devices.len(), 1);
+    assert_eq!(d.routes().device.unwrap().route_id, d.id.devices[0].route_id);
+    assert!(d.routes().devices.is_none());
+    phone_b.command(8, &[]).unwrap();
+    d.receive(&mem(), &phone_b.drain().unwrap()).unwrap();
+    assert_eq!(phone_b.feed(&pop(&mut d, Kind::Data)).unwrap().0, 5);
+
+    // Enforce MAX_DEVICES cap (reset 6/min anti-bruteforce pairing rate window for the synthetic loop).
+    for idx in 1..MAX_DEVICES {
+        d.pair_rates = (Instant::now(), 0);
+        let ch = [100 + idx as u8; 16];
+        let _ = pair_on(&mut d, ch, false, false);
+    }
+    assert_eq!(d.id.devices.len(), MAX_DEVICES);
+    assert!(d.scan(&mem()).is_err());
+
+    // Legacy single-`active` RemoteId migrates seamlessly into `devices`.
+    let mut legacy = RemoteId::new(
+        "wss://test.workers.dev/relay/v2".into(),
+        "test.workers.dev".into(),
+    )
+    .unwrap();
+    legacy.active = Some(d.id.devices[0].clone());
+    let mut raw = serde_json::to_value(&legacy).unwrap();
+    raw.as_object_mut().unwrap().remove("devices");
+    let loaded: RemoteId = serde_json::from_value(raw).unwrap();
+    let migrated = Desk::new(loaded);
+    assert!(migrated.id.active.is_none());
+    assert_eq!(migrated.id.devices.len(), 1);
+    assert_eq!(migrated.id.devices[0].device.id, d.id.devices[0].device.id);
+}

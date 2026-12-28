@@ -44,7 +44,7 @@ pub fn build_routing_prompts(
     let roles_cfg = router::get_roles_config();
 
     let mut agent_lines = Vec::new();
-    for kind in allowed_agents {
+    for kind in allowed_agents.iter().filter(|a| a.executable()) {
         let key_lower = kind.display_name().to_ascii_lowercase();
         let roles_desc = roles_cfg
             .agents
@@ -63,25 +63,14 @@ pub fn build_routing_prompts(
         }
     }
 
-    let default_target = if allowed_agents.contains(&AgentKind::Gemini) {
-        "gemini"
-    } else {
-        allowed_agents
-            .first()
-            .map(|a| match a {
-                AgentKind::Gemini => "gemini",
-                AgentKind::Gpt => "gpt",
-                AgentKind::DeepSeek => "deepseek",
-            })
-            .unwrap_or("gemini")
-    };
+    let default_target = if allowed_agents.contains(&AgentKind::Gemini) { "gemini" } else { "gpt" };
 
     let system_prompt = format!(
         "你是消息路由器，只负责决定把用户的消息派发给哪些准入 agent，不要回答问题，不要改写任务。\n\
 仅输出一个严格 JSON 对象，格式为 {{\"agents\": [...]}}，不要输出任何额外解释。\n\
 可用取值：\n\
 - \"all\"：当用户向全部/所有/大家/全体/各位/所有模型提问或广播时返回 {{\"agents\": [\"all\"]}}\n\
-- 单个或多个准入 agent 名称（小写：gemini / gpt / deepseek），按用户点名、角色指代（如写代码的、审查的、算算法的）或最近对话上下文指代（如继续、你接着说）决定。\n\
+- 单个或多个准入 agent 名称（小写：gemini / gpt），按用户点名、角色指代（如写代码的、审查的、算算法的）或最近对话上下文指代（如继续、你接着说）决定。\n\
 - 如果意思不明确，默认返回 {{\"agents\": [\"{default_target}\"]}}，不要返回空列表。"
     );
 
@@ -138,12 +127,12 @@ pub fn parse_semantic_route_json(raw: &str, allowed_agents: &[AgentKind]) -> Opt
             continue;
         }
         if matches!(norm.as_str(), "all" | "全部" | "所有" | "everyone" | "*") {
-            return Some(allowed_agents.to_vec());
+            let active: Vec<_> = allowed_agents.iter().copied().filter(|a| a.executable()).collect();
+            return (!active.is_empty()).then_some(active);
         }
         let parsed = match norm.as_str() {
             "gemini" | "agy" => Some(AgentKind::Gemini),
             "gpt" | "codex" => Some(AgentKind::Gpt),
-            "deepseek" | "claude" => Some(AgentKind::DeepSeek),
             _ => None,
         };
         if let Some(kind) = parsed {
@@ -223,7 +212,7 @@ pub async fn route_with_model(
     if !router_cfg.enabled {
         return Err("语义路由已关闭".to_string());
     }
-    if allowed_agents.is_empty() {
+    if !allowed_agents.iter().any(|a| a.executable()) {
         return Err("当前会话无准入 agent".to_string());
     }
 
@@ -370,8 +359,10 @@ mod tests {
         let restricted = vec![AgentKind::Gemini, AgentKind::DeepSeek];
         assert_eq!(
             parse_semantic_route_json(r#"{"agents": ["gpt", "unknown", "deepseek"]}"#, &restricted),
-            Some(vec![AgentKind::DeepSeek])
+            None
         );
+        assert_eq!(parse_semantic_route_json(r#"{"agents":["all"]}"#, &restricted), Some(vec![AgentKind::Gemini]));
+        assert_eq!(parse_semantic_route_json(r#"{"agents":["all"]}"#, &[AgentKind::DeepSeek]), None);
         // All returned agents disallowed -> returns None to trigger rule fallback
         assert_eq!(
             parse_semantic_route_json(r#"{"agents": ["gpt"]}"#, &restricted),

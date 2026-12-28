@@ -318,7 +318,7 @@ fn match_rules(
         return None;
     }
     let is_allowed = |kind: AgentKind| -> bool {
-        match allowed {
+        kind.executable() && match allowed {
             Some(list) if !list.is_empty() => list.contains(&kind),
             _ => true,
         }
@@ -420,7 +420,7 @@ pub fn default_model_for(agent: AgentKind, effort: Option<EffortLevel>) -> Optio
 }
 
 /// Rule-based zero-token routing (routing rules unchanged).
-/// Priority: explicit agent > routing rules in order (GPT review -> DeepSeek reasoning) > default (Gemini).
+/// Priority: explicit agent > enabled routing rules in order > default (Gemini).
 pub fn route(
     explicit_agent: Option<AgentKind>,
     step_text: &str,
@@ -461,7 +461,7 @@ pub fn route_with_allowed(
     let cfg = get_roles_config();
 
     let is_allowed = |kind: AgentKind| -> bool {
-        match allowed_agents {
+        kind.executable() && match allowed_agents {
             Some(list) if !list.is_empty() => list.contains(&kind),
             _ => true,
         }
@@ -480,7 +480,7 @@ pub fn route_with_allowed(
             .or_else(|| parse_agent_name(&cfg.default_agent).filter(|&k| is_allowed(k)))
             .or_else(|| {
                 allowed_agents
-                    .and_then(|list| list.first().copied())
+                    .and_then(|list| list.iter().copied().find(|kind| kind.executable()))
             })
             .unwrap_or(AgentKind::Gemini);
         (chosen, true)
@@ -563,7 +563,7 @@ fn nearest_effort(requested: &str, available: &[String]) -> String {
 }
 
 /// Return fallback agent from `agent-roles.json`.
-/// Gemini <-> DeepSeek; GPT never falls back and never serves as a coding fallback.
+/// GPT and disabled executors cannot participate on either side.
 pub fn fallback_agent(agent: AgentKind) -> Option<AgentKind> {
     fallback_agent_with_allowed(agent, None)
 }
@@ -572,7 +572,7 @@ pub fn fallback_agent_with_allowed(
     agent: AgentKind,
     allowed_agents: Option<&[AgentKind]>,
 ) -> Option<AgentKind> {
-    if agent == AgentKind::Gpt {
+    if !agent.executable() || agent == AgentKind::Gpt {
         return None;
     }
     let cfg = get_roles_config();
@@ -580,7 +580,7 @@ pub fn fallback_agent_with_allowed(
     cfg.fallback
         .get(key)
         .and_then(|target| parse_agent_name(target))
-        .filter(|&target| target != AgentKind::Gpt && target != agent)
+        .filter(|&target| target.executable() && target != AgentKind::Gpt && target != agent)
         .filter(|&target| match allowed_agents {
             Some(list) if !list.is_empty() => list.contains(&target),
             _ => true,
@@ -657,18 +657,20 @@ mod tests {
         let (expected_default_eff, expected_default_model) =
             resolve_effort_and_model(AgentKind::DeepSeek, None);
         // Default effort from agent-roles.json when step omits effort
-        let d_default = route(None, "用动态规划解背包问题", "", None, None);
+        assert_eq!(route(None, "用动态规划解背包问题", "", None, None).agent, AgentKind::Gemini);
+        // Explicit legacy steps retain their identity for admission rejection.
+        let d_default = route(Some(AgentKind::DeepSeek), "用动态规划解背包问题", "", None, None);
         assert_eq!(d_default.agent, AgentKind::DeepSeek);
-        assert!(d_default.auto_routed);
+        assert!(!d_default.auto_routed);
         assert_eq!(d_default.model, expected_default_model);
         assert_eq!(d_default.effective_effort, expected_default_eff);
 
         // Protocol Low -> low (not none), Medium -> high, High -> max
-        let d_low = route(None, "设计算法", "", None, Some(EffortLevel::Low));
+        let d_low = route(Some(AgentKind::DeepSeek), "设计算法", "", None, Some(EffortLevel::Low));
         assert_eq!(d_low.effective_effort.as_deref(), Some("low"));
-        let d_med = route(None, "数学推理", "", None, Some(EffortLevel::Medium));
+        let d_med = route(Some(AgentKind::DeepSeek), "数学推理", "", None, Some(EffortLevel::Medium));
         assert_eq!(d_med.effective_effort.as_deref(), Some("high"));
-        let d_high = route(None, "复杂逻辑证明", "", None, Some(EffortLevel::High));
+        let d_high = route(Some(AgentKind::DeepSeek), "复杂逻辑证明", "", None, Some(EffortLevel::High));
         assert_eq!(d_high.effective_effort.as_deref(), Some("high"));
 
         // Official string mapping helper
@@ -689,8 +691,8 @@ mod tests {
 
     #[test]
     fn fallback_rules_match_spec() {
-        assert_eq!(fallback_agent(AgentKind::Gemini), Some(AgentKind::DeepSeek));
-        assert_eq!(fallback_agent(AgentKind::DeepSeek), Some(AgentKind::Gemini));
+        assert_eq!(fallback_agent(AgentKind::Gemini), None);
+        assert_eq!(fallback_agent(AgentKind::DeepSeek), None);
         assert_eq!(fallback_agent(AgentKind::Gpt), None);
         assert_eq!(
             fallback_agent_with_allowed(AgentKind::Gemini, Some(&[AgentKind::Gemini, AgentKind::Gpt])),
@@ -712,16 +714,16 @@ mod tests {
         assert_eq!(d1.agent, AgentKind::Gemini);
         assert!(d1.auto_routed);
 
-        // Default Gemini unavailable -> pick first allowed (DeepSeek)
+        // Skip disabled entries even when they precede the only eligible agent.
         let d2 = route_with_allowed(
             None,
             "写个简单页面",
             "",
             None,
             None,
-            Some(&[AgentKind::DeepSeek]),
+            Some(&[AgentKind::DeepSeek, AgentKind::Gpt]),
         );
-        assert_eq!(d2.agent, AgentKind::DeepSeek);
+        assert_eq!(d2.agent, AgentKind::Gpt);
     }
 
     #[test]

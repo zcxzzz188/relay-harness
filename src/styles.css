@@ -2473,6 +2473,57 @@ body,
   margin-top: 4px;
 }
 
+.ag-modal-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.ag-modal-field-head label {
+  margin-bottom: 0;
+}
+
+.ag-takeover-refresh-btn {
+  padding: 3px 10px;
+  border-radius: 7px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #1e293b;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ag-takeover-refresh-btn:hover:not(:disabled) {
+  background: #e2e8f0;
+}
+
+.ag-takeover-refresh-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.ag-takeover-status {
+  margin: 4px 0 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #475569;
+}
+
+.ag-takeover-alert {
+  margin: 4px 0 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #991b1b;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .ag-modal-field select {
   width: 100%;
   padding: 7px 10px;

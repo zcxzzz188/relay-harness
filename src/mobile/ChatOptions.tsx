@@ -2,9 +2,10 @@ import { useState } from "react";
 import { settingsEfforts } from "../modelSettings";
 import type { AgentKind, AgentCapability, AgentModelSelection, DispatchTarget } from "../types";
 import { Icon, type Phone } from "./ChatChrome";
+import { collaborationSelected } from "./protocol";
 
 export const phoneAgents: AgentKind[] = ["Gpt", "Gemini"];
-export type ChatMode = "Serial" | "Parallel";
+export type ChatMode = "Serial" | "ReverseSerial" | "Parallel";
 export type Overrides = Partial<Record<AgentKind, {model?: string; effort?: string}>>;
 const label = (agent: AgentKind) => agent === "Gpt" ? "GPT" : agent;
 
@@ -20,7 +21,7 @@ export function GrantHelp({phone, close}: {phone: Phone; close: () => void}) {
     {phone.grantOnDesktop ? <ol>
       <li>在电脑打开 Harness 的「设置 → 手机访问」。</li>
       <li>在「已配对手机」找到这部手机，点「授予任务控制」。</li>
-    </ol> : <p>请将电脑端更新到 2.2.6 或更高版本。在「设置 → 手机访问 → 已配对手机」授予任务控制。旧版也可重新配对并勾选「任务控制」。</p>}
+    </ol> : <p>请重新配对，在电脑上勾选「任务控制」并批准。</p>}
     <p role="status">{state==="waiting" ? "暂未读到授权，正在自动重试。" : "授权后回到对话，点发送即可。"}</p>
     <button disabled={state==="checking"} onClick={refresh}>{state==="checking"?"正在刷新…":"已授权，刷新"}</button>
   </div>;
@@ -36,7 +37,7 @@ export function ChatOptions({phone, close, allowed, target, mode, select, suppor
   loading: boolean; error: string | null; reload: () => void;
 }) {
   const both = phoneAgents.every(a=>allowed.includes(a));
-  const agents = mode ? phoneAgents : target==="Auto" ? allowed : target ? [target] : [];
+  const agents = mode==="ReverseSerial" ? [...phoneAgents].reverse() : mode ? phoneAgents : target==="Auto" ? allowed : target ? [target] : [];
   return <div className="phone-options">
     <div className="phone-sheet-title">
       <strong>{phone.tasks ? "派发设置" : "开启任务控制"}</strong>
@@ -46,24 +47,29 @@ export function ChatOptions({phone, close, allowed, target, mode, select, suppor
       <label>派发给
         <select value={mode ?? target ?? ""} onChange={e=>{
           const value=e.target.value;
-          if(value==="Serial" || value==="Parallel") select("Auto",value);
+          if(value==="Serial" || value==="ReverseSerial" || value==="Parallel") select("Auto",value);
           else select((value||null) as DispatchTarget|null,null);
         }}>
-          <option value="Auto">自动选择</option>
+          {!!allowed.length && <option value="Auto">自动选择</option>}
           {allowed.map(a=><option key={a} value={a}>{label(a)}</option>)}
           {supported && both && <>
             <option value="Serial">串行 · GPT → Gemini</option>
+            {phone.reverseSerial && <option value="ReverseSerial">串行 · Gemini → GPT</option>}
             <option value="Parallel">并发 · GPT + Gemini</option>
           </>}
-          <option value="">仅记录，不派发</option>
+          {phone.canAct("message") ? <option value="">仅记录，不派发</option> :
+            target===null && <option value="" disabled>仅记录不可用，请重新选择</option>}
         </select>
       </label>
       {supported && both && <div className="phone-mode">
         <span>双人协作</span>
-        {(["Serial","Parallel"] as const).map(m=><button key={m} aria-pressed={mode===m}
-          onClick={()=>select("Auto",mode===m?null:m)}>{m==="Serial"?"串行":"并发"}</button>)}
+        {(["Serial","Parallel"] as const).map(m=>{
+          const active=collaborationSelected(mode,m);
+          return <button key={m} aria-pressed={active} onClick={()=>select("Auto",active?null:m)}>{m==="Serial"?"串行":"并发"}</button>;
+        })}
       </div>}
-      {mode && <small>{mode==="Serial"?"GPT 先执行，Gemini 接着处理同一要求。":"GPT 和 Gemini 同时执行同一要求。"}</small>}
+      {mode && <small>{mode==="ReverseSerial"?"Gemini 先执行，GPT 接着处理同一要求。":mode==="Serial"?"GPT 先执行，Gemini 接着处理同一要求。":"GPT 和 Gemini 同时执行同一要求。"}</small>}
+      {mode==="Serial" && !phone.reverseSerial && <small>当前桌面只支持 GPT 先执行。如需 Gemini 先执行，请在多步骤派发中按顺序添加步骤。</small>}
       {supported && !!agents.length && <>
         <div className="phone-model-caption">模型与推理强度
           <button disabled={loading} onClick={reload}>{loading?"读取中…":"刷新模型"}</button>
@@ -92,7 +98,7 @@ export function ChatOptions({phone, close, allowed, target, mode, select, suppor
           </div>;
         })}
       </>}
-      {!supported && <small>如需在对话里选择模型和串并行，请同步更新电脑端。也可在菜单中使用多步骤派发。</small>}
+      {!supported && <small>当前连接沿用电脑的模型与执行方式。也可在菜单中使用多步骤派发。</small>}
     </>}
   </div>;
 }

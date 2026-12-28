@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildEditableSelections, changedModelSelections, settingsEfforts } from "./modelSettings.ts";
+import {
+  buildEditableSelections,
+  changedModelSelections,
+  pickTakeoverDefaultEffort,
+  settingsEfforts,
+  takeoverLiveEfforts,
+  takeoverLiveModels,
+  takeoverOtherAgentsNotice,
+  takeoverQueryNotice,
+} from "./modelSettings.ts";
 
 const model = "gemini-4-neon";
 const levels = ["low", "medium", "high", "xhigh", "max"];
@@ -33,4 +42,65 @@ test("逐模型表不完整时不借用通用档位，不提交推算值", () =>
   const initial = buildEditableSelections([cap], stored);
   assert.equal(initial.Gemini.effort, "low");
   assert.deepEqual(changedModelSelections([cap], initial, structuredClone(initial)), {});
+});
+
+test("接手模型辅助函数仅展示实时查询结果，查不到时给出明确提示", () => {
+  const liveGpt = {
+    agent: "Gpt",
+    name: "GPT",
+    models: ["gpt-6.3-astra", "gpt-6-luna"],
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    model_efforts: {
+      "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+      "gpt-6-luna": ["low", "medium", "high", "xhigh", "max"],
+    },
+    model_default_efforts: { "gpt-6.3-astra": "low" },
+    queried_live: true,
+    note: null,
+  };
+  const failedGemini = {
+    agent: "Gemini",
+    name: "Gemini",
+    models: ["gemini-4-neon"],
+    efforts: ["low", "medium", "high"],
+    model_efforts: {},
+    queried_live: false,
+    note: "未能查询到（Gemini：未登录或登录已失效），显示默认值",
+  };
+
+  assert.deepEqual(takeoverLiveModels(liveGpt), ["gpt-6.3-astra", "gpt-6-luna"]);
+  assert.deepEqual(takeoverLiveEfforts(liveGpt, "gpt-6.3-astra"), [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+  ]);
+  assert.equal(pickTakeoverDefaultEffort(liveGpt, "gpt-6.3-astra"), "low");
+  assert.equal(pickTakeoverDefaultEffort(liveGpt, "gpt-6-luna"), "medium");
+
+  // Unqueried fallback capabilities must not masquerade as live dropdown options.
+  assert.deepEqual(takeoverLiveModels(failedGemini), []);
+  assert.deepEqual(takeoverLiveEfforts(failedGemini, "gemini-4-neon"), []);
+
+  assert.equal(takeoverQueryNotice("GPT", liveGpt, "ready", null), null);
+  assert.match(takeoverQueryNotice("GPT", liveGpt, "loading", null)?.text ?? "", /正在实时查询/);
+  assert.match(takeoverQueryNotice("GPT", liveGpt, "error", "网络超时")?.text ?? "", /网络超时/);
+  assert.match(
+    takeoverQueryNotice("Gemini", failedGemini, "ready", null)?.text ?? "",
+    /未能实时查询到 Gemini 可用模型.*未登录/,
+  );
+  assert.match(
+    takeoverOtherAgentsNotice(["Gpt", "Gemini"], "Gpt", [liveGpt, failedGemini], "ready") ?? "",
+    /Gemini 暂未实时查到可用模型/,
+  );
+  assert.equal(
+    takeoverOtherAgentsNotice(["Gpt", "Gemini"], "Gemini", [liveGpt, failedGemini], "ready"),
+    null,
+  );
+  // Stale or unknown model yields empty efforts without borrowing another model's levels.
+  assert.deepEqual(takeoverLiveEfforts(liveGpt, "gpt-old-removed"), []);
+  assert.equal(pickTakeoverDefaultEffort(liveGpt, "gpt-old-removed"), "");
+  assert.equal(takeoverOtherAgentsNotice(["Gpt", "Gemini"], "Gpt", [liveGpt, failedGemini], "loading"), null);
 });

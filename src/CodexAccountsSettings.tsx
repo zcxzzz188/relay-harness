@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke as native } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { usageGroupQuotaStatus } from "./quotaWait";
 
 interface Account {
   name: string;
@@ -8,6 +9,7 @@ interface Account {
   directory: string;
   status: "not_logged_in" | "available" | "exhausted" | "disabled";
   exhausted_until: number | null;
+  reset_unknown?: boolean;
   login_command: string;
   logged_in: boolean;
   official_usage: Usage | null;
@@ -64,6 +66,8 @@ interface PoolView {
 
 interface RowResult { success?: boolean; detail: string; code?: string }
 const STATUS = { not_logged_in: "未登录", available: "可用", exhausted: "额度耗尽", disabled: "已禁用" };
+const formatRecoveryTime = (seconds: number | null | undefined) =>
+  seconds ? new Date(seconds * 1000).toLocaleString("zh-CN", { hour12: false }) : "未知";
 
 export function CodexAccountsSettings({remoteInvoke}:{remoteInvoke?:typeof native}) {
   const invoke=remoteInvoke??native;
@@ -193,6 +197,11 @@ export function CodexAccountsSettings({remoteInvoke}:{remoteInvoke?:typeof nativ
               </span>
             </button>
             <UsageDetails usage={account.official_usage} />
+            {account.status === "exhausted" && (
+              <p className="settings-hint">
+                预计恢复 {formatRecoveryTime(account.reset_unknown ? null : account.exhausted_until)} · 自动检测恢复后自动继续
+              </p>
+            )}
             <div className="form-actions">
               <button type="button" disabled={saving} aria-label={`${account.enabled ? "禁用" : "解禁"} ${account.name}`}
                 onClick={() => void change({ type: "enable", name: account.name, enabled: !account.enabled })}>
@@ -213,12 +222,31 @@ export function CodexAccountsSettings({remoteInvoke}:{remoteInvoke?:typeof nativ
       </ul>
       <div className="section-title">Gemini / Antigravity 官方用量</div>
       <div className="quota-groups">
-        {["Gemini Models", "Claude and GPT models"].map((group) => <div className="quota-group" key={group}>
-          <button type="button" className="codex-account-heading" onClick={() => showQuota(group === "Gemini Models" ? "Gemini 模型池" : "伙伴模型池", group)}>
-            <strong>{group === "Gemini Models" ? "Gemini 模型池" : "伙伴模型池"}</strong><span aria-hidden="true">↗</span>
-          </button>
-          <UsageDetails usage={pool?.gemini_usage ?? null} group={group} />
-        </div>)}
+        {["Gemini Models", "Claude and GPT models"].map((group) => {
+          const groupStatus = usageGroupQuotaStatus(
+            pool?.gemini_usage?.windows,
+            group,
+            Boolean(pool?.gemini_usage?.error),
+          );
+          return <div className="quota-group" key={group}>
+            <button type="button" className="codex-account-heading" onClick={() => showQuota(group === "Gemini Models" ? "Gemini 模型池" : "伙伴模型池", group)}>
+              <strong>{group === "Gemini Models" ? "Gemini 模型池" : "伙伴模型池"}</strong>
+              {groupStatus ? (
+                <span className={`codex-account-status codex-account-status-${groupStatus.status}`}>
+                  {STATUS[groupStatus.status]}
+                </span>
+              ) : (
+                <span aria-hidden="true">↗</span>
+              )}
+            </button>
+            <UsageDetails usage={pool?.gemini_usage ?? null} group={group} />
+            {groupStatus?.status === "exhausted" && (
+              <p className="settings-hint">
+                预计恢复 {formatRecoveryTime(groupStatus.resetAt)} · 自动检测恢复后自动继续
+              </p>
+            )}
+          </div>;
+        })}
       </div>
       <dialog ref={quotaDialog} className="quota-popover" aria-labelledby="quota-dialog-title" onClose={() => setQuotaTarget(null)} onClick={(e) => { if (e.target === e.currentTarget) quotaDialog.current?.close(); }}>
         <div className="quota-popover-header"><h2 id="quota-dialog-title">{quotaTarget?.name}</h2><button type="button" autoFocus aria-label="关闭额度详情" onClick={() => quotaDialog.current?.close()}>×</button></div>

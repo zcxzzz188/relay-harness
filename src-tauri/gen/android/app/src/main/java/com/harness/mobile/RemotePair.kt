@@ -12,6 +12,11 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 
+// The desktop may spend 10 seconds refreshing model capabilities before
+// returning the catalog. Leave time for the relay round trip as well.
+internal fun remoteReplySeconds(operation: Int, task: String?): Long =
+    if (operation == 7 && task == "catalog") 15L else 8L
+
 // Callbacks enqueue ciphertext only. The plugin's single worker owns the JNI
 // session and both storage barriers, even when a socket callback races onStop.
 @Keep
@@ -78,11 +83,11 @@ internal class RemotePair : WebSocketListener() {
         }
     }
 
-    fun call(operation: Int, query: ByteArray, current: () -> Boolean): ByteArray? {
+    fun call(operation: Int, query: ByteArray, task: String? = null, current: () -> Boolean): ByteArray? {
         require(operation in 7..9 && available)
         try {
             return exchange(operation, query, current, { _, _ -> }, { error("unexpected save") },
-                { error("unexpected grant") }, { error("closed") })
+                { error("unexpected grant") }, task) { error("closed") }
         } catch (e: Exception) {
             if (e !is LinkError || e.state !in listOf("missing", "oversize", "forbidden")) close()
             throw e
@@ -93,12 +98,13 @@ internal class RemotePair : WebSocketListener() {
 
     private fun exchange(operation: Int, record: ByteArray, current: () -> Boolean,
                          status: (String, String?) -> Unit, persist: (ByteArray) -> Unit,
-                         promote: () -> Unit, open: () -> WebSocket): ByteArray? {
+                         promote: () -> Unit, task: String? = null, open: () -> WebSocket): ByteArray? {
         fun live() {
             if (!current()) throw LinkError("interrupted")
             stopped?.let { throw LinkError(it) }
         }
-        var deadline = if (operation < 7) receiveBy else System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        var deadline = if (operation < 7) receiveBy else
+            System.nanoTime() + TimeUnit.SECONDS.toNanos(remoteReplySeconds(operation, task))
         var waiting = operation == 1
         var displayed = ""
         try {

@@ -28,6 +28,11 @@ private val labels = mapOf(
 internal fun canNotify(api: Int, permission: Boolean, app: Boolean, channel: Boolean) =
     (api < 33 || permission) && app && (api < 26 || channel)
 
+internal fun alertKey(id: String, kind: String, token: String): String? {
+    require(id.matches(Regex("[0-9a-f]{64}")) && token.matches(Regex("[0-9a-f]{1,20}")))
+    return if (kind in labels) "$id/$kind/$token" else null
+}
+
 internal fun newAlerts(previous: Set<String>?, current: Set<String>, enabled: Boolean) =
     current.filter { key ->
         enabled && (previous?.let { key !in it } ?: (key.split('/')[1] in listOf("approval", "takeover", "rejected")))
@@ -35,9 +40,11 @@ internal fun newAlerts(previous: Set<String>?, current: Set<String>, enabled: Bo
 
 private fun isAction(event: String) = event.split('/')[1] in listOf("approval", "takeover", "rejected")
 
-internal fun remainingAlerts(unread: Set<String>, current: Set<String>, known: Set<String> = emptySet()): Set<String> {
-    val visible = current.map { it.substringBefore('/') }.toSet()
-    if (current.size < ALERT_LIMIT) return unread.intersect(visible)
+internal fun remainingAlerts(unread: Set<String>, current: Set<String>, known: Set<String> = emptySet(),
+                             rowCount: Int = current.size, ignored: Set<String> = emptySet()): Set<String> {
+    // An unknown kind still occupies a slot and cannot resolve an existing unread task.
+    val visible = current.map { it.substringBefore('/') }.toSet() + ignored
+    if (rowCount < ALERT_LIMIT) return unread.intersect(visible)
     // Pending actions sort before results. Only a window full of actions can displace one.
     if (current.all(::isAction)) return unread
     val resolved = known.filter(::isAction).map { it.substringBefore('/') }.toSet() - visible
@@ -136,20 +143,18 @@ internal class TaskAlerts(private val context: Context) {
         }
         val rows = meta.optJSONArray("alerts") ?: return
         require(rows.length() <= ALERT_LIMIT)
-        val current = (0 until rows.length()).map { i ->
+        val ignored = mutableSetOf<String>()
+        val current = (0 until rows.length()).mapNotNull { i ->
             val row = rows.getJSONArray(i)
             val id = row.getString(0)
-            val kind = row.getString(1)
-            val token = row.getString(2)
-            require(id.matches(Regex("[0-9a-f]{64}")) && kind in labels && token.matches(Regex("[0-9a-f]{1,20}")))
-            "$id/$kind/$token"
+            alertKey(id, row.getString(1), row.getString(2)).also { if (it == null) ignored.add(id) }
         }.toSet()
         val previous = prefs.getStringSet("seen", null)
         // An approval can temporarily displace an older result from the bounded meta response.
         val recent = prefs.getStringSet("recent", emptySet()).orEmpty()
         if (enabled && !allowed()) enable(false)
         val known = previous.orEmpty() + recent
-        clear(unread - remainingAlerts(unread, current, known))
+        clear(unread - remainingAlerts(unread, current, known, rows.length(), ignored))
         val pending = unread.toMutableSet()
         for (event in newAlerts(if (previous == null) null else known, current, enabled)) {
             val (id, kind) = event.split('/')

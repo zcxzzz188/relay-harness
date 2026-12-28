@@ -3,16 +3,25 @@ import { invoke as native } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./mobileAccess.css";
 
+type DeviceInfo = {
+  id: string; name?: string; permissions: string[]; expires: number;
+  retired?: boolean; online?: boolean;
+};
 type Status = {
   can_manage: boolean; lan_enabled: boolean;
   addresses: string[]; running: boolean; port: number; ip: string | null;
   host: string | null; ticket: number | null; error: string | null;
   pending: { id: string; name: string; code: string } | null;
-  device: { id: string; permissions: string[]; expires: number } | null;
+  max_devices?: number;
+  devices?: DeviceInfo[];
+  device: DeviceInfo | null;
   remote: {
     enabled: boolean; online: boolean; relay_url: string; instance: string; room: string;
     public_key: string; renew: boolean; activating: boolean; ticket: number | null;
-    pending: Status["pending"]; device: (NonNullable<Status["device"]> & { retired: boolean }) | null;
+    pending: Status["pending"];
+    max_devices?: number;
+    devices?: DeviceInfo[];
+    device: DeviceInfo | null;
   } | null;
 };
 type Code = { pixels: string; expires: number };
@@ -87,9 +96,14 @@ export function MobileAccessSettings({remoteInvoke,canPair=true}:{remoteInvoke?:
   }, [status?.running, status?.remote?.enabled]);
   const remote = status?.remote;
   const lan = !!status?.running || (legacy && !remote?.enabled);
-  const pending = lan ? status?.pending : remote?.pending, device = lan ? status?.device : remote?.device;
-  const activeDevice = device && device.expires > Date.now()/1000 &&
-    (lan ? status?.running : remote?.enabled && !remote.device?.retired);
+  const pending = lan ? status?.pending : remote?.pending;
+  const fallback = lan ? status?.device : remote?.device;
+  const devices: DeviceInfo[] = (lan ? status?.devices : remote?.devices) ?? (fallback ? [fallback] : []);
+  const maxDevices = (lan ? status?.max_devices : remote?.max_devices) ?? 8;
+  const nowSec = Date.now() / 1000;
+  const occupied = devices.filter(d => d.expires > nowSec);
+  const activeCount = occupied.filter(d => !d.retired).length;
+  const atLimit = occupied.length >= maxDevices;
   const decide = (approve: boolean) => pending && run(lan ? "decide" : "remote_decide", {
     request: pending.id, ...(!lan && {code: pending.code}), approve, tasks: approve && tasks, accounts: approve && accounts
   });
@@ -122,11 +136,10 @@ export function MobileAccessSettings({remoteInvoke,canPair=true}:{remoteInvoke?:
             {(!remote.enabled || (!remote.online && status.error)) &&
               <button disabled={relay !== remote.relay_url} onClick={() => run("remote_enable")}>{remote.enabled ? "重新连接" : "启用远程"}</button>}
             {remote.enabled && <button onClick={() => {
-              if (window.confirm("关闭将作废远程设备授权和配对码。继续关闭？")) void run("remote_disable");
+              if (window.confirm("关闭将作废全部远程设备授权和配对码。继续关闭？")) void run("remote_disable");
             }}>关闭远程访问</button>}
           </div>
-          {remote.activating && <p role="status">已批准，等待手机激活。激活前保留原设备。</p>}
-          {remote.device?.retired && <p>旧连接授权已作废，请重新扫码确认保留的权限。</p>}
+          {remote.activating && <p role="status">已批准，等待手机激活。激活后将与现有设备并存，不影响已在线设备。</p>}
         </>}
       </>}
       {(lan ? status.running : remote?.online) ? <>
@@ -138,23 +151,24 @@ export function MobileAccessSettings({remoteInvoke,canPair=true}:{remoteInvoke?:
         <p>只允许可信手机访问此端口。请用防火墙和 Tailscale 访问规则限制来源。</p>
         </>}
         <div className="phone-row">
-          {!canPair?<p>请在已授权任务和账号管理的设备或电脑上配对新手机。</p>:<button className="ag-btn-primary" onClick={() => run(lan ? "pair" : "remote_pair")}>{qr || pending ? "重新生成二维码" : "配对手机"}</button>}
+          {!canPair?<p>请在已授权任务和账号管理的设备或电脑上配对新手机。</p>:<button className="ag-btn-primary" disabled={atLimit} onClick={() => run(lan ? "pair" : "remote_pair")}>{qr || pending ? "重新生成二维码" : "配对手机"}</button>}
           {(qr || pending || (!lan && remote?.activating)) && <button onClick={() => run(lan ? "cancel" : "remote_cancel")}>取消配对</button>}
         </div>
+        {atLimit && <p role="status">已达最多 {maxDevices} 台设备上限，请先撤销不再使用的设备后再配对。</p>}
         {qr && remaining > 0 && !pending && <div className="phone-qr">
           <PairImage pixels={qr.pixels} />
           <p>用 Harness 手机端扫码。{remaining} 秒后失效，请勿转发。</p>
         </div>}
         {canPair && pending && <div role="group" aria-label="待确认的手机">
           <p>{pending.name} 请求配对。请核对手机上的确认码 <strong>{pending.code}</strong>。</p>
-          {device && <p>{lan ? "批准" : "手机激活"}后会替换当前手机。</p>}
+          {activeCount > 0 && <p>{lan ? "批准" : "手机激活"}后会新增设备槽位，现有 {activeCount} 台设备保持可用。</p>}
           <div className="phone-row">
             <label><input type="checkbox" checked disabled />查看项目、会话、任务、交付文件、额度和基本设置</label>
             <label><input type="checkbox" checked={tasks} onChange={e => setTasks(e.target.checked)} />任务控制（派发、追加要求、审批、打断、暂停与接手）</label>
             <label><input type="checkbox" checked={accounts} onChange={e => setAccounts(e.target.checked)} />账号调整、配置与设置</label>
           </div>
           <div className="phone-row">
-            <button className="ag-btn-primary" onClick={() => decide(true)}>确认码一致，{tasks ? "批准任务控制" : accounts ? "批准查看和账号调整" : "仅批准查看"}</button>
+            <button className="ag-btn-primary" disabled={atLimit} onClick={() => decide(true)}>确认码一致，{tasks ? "批准任务控制" : accounts ? "批准查看和账号调整" : "仅批准查看"}</button>
             <button onClick={() => decide(false)}>拒绝</button>
           </div>
         </div>}
@@ -168,22 +182,30 @@ export function MobileAccessSettings({remoteInvoke,canPair=true}:{remoteInvoke?:
           {isTail(ip) && <input aria-label="MagicDNS 名称" placeholder="可选，完整 .ts.net 名称" value={host} onChange={e => setHost(e.target.value)} />}
           <button className="ag-btn-primary" disabled={!status.addresses.includes(ip)} onClick={() => run("enable", {ip,host})}>开启访问</button>
           <button onClick={() => run("status")}>刷新</button>
-          {(status.lan_enabled || status.error || device) && <button onClick={() => run("disable")}>保存关闭状态</button>}
+          {(status.lan_enabled || status.error || devices.length > 0) && <button onClick={() => run("disable")}>保存关闭状态</button>}
         </div>
       </>}
-      {device && <>
-        <p>已配对手机 {device.id.slice(0,8)} · {new Date(device.expires*1000).toLocaleDateString()} 到期</p>
-        <div className="phone-row">
-          <span>查看</span>
-          {!remoteInvoke && activeDevice && !device.permissions.includes("tasks") &&
-            <button className="ag-btn-primary" onClick={() => run("grant_tasks", {device:device.id,remote:!lan})}>授予任务控制</button>}
-          {device.permissions.filter(p => p !== "view").map(scope =>
-            <button key={scope} onClick={() => run(lan ? "downgrade" : "remote_change", {device:device.id,scope})}>移除{labels[scope as keyof typeof labels]}</button>)}
-          <button onClick={() => run(lan ? "revoke" : "remote_change", {device:device.id})}>撤销设备</button>
-        </div>
-        {!remoteInvoke && activeDevice &&
-          <p>{device.permissions.includes("tasks") ? "已授权任务控制，手机刷新后即可派发、追加或打断任务。" : "授予后，这台手机可以在电脑上派发、追加、审批和打断任务，无需重新扫码。"}</p>}
-      </>}
+      {devices.length > 0 && <div className="phone-devices">
+        <p>已占用设备槽位（{occupied.length}/{maxDevices}） · 有效授权 {activeCount} 台</p>
+        {devices.map(item => {
+          const activeItem = item.expires > nowSec && (lan ? status?.running : remote?.enabled && !item.retired);
+          const stateLabel = lan ? "" : item.retired ? " · 授权已作废" : item.online ? " · 在线" : " · 离线";
+          return <div key={item.id} className="phone-device">
+            <p><strong>{item.name || "Android"}</strong> · {item.id.slice(0,8)} · {new Date(item.expires*1000).toLocaleDateString()} 到期{stateLabel}</p>
+            <div className="phone-row">
+              <span>查看</span>
+              {!remoteInvoke && activeItem && !item.permissions.includes("tasks") &&
+                <button className="ag-btn-primary" onClick={() => run("grant_tasks", {device:item.id,remote:!lan})}>授予任务控制</button>}
+              {item.permissions.filter(p => p !== "view").map(scope =>
+                <button key={scope} onClick={() => run(lan ? "downgrade" : "remote_change", {device:item.id,scope})}>移除{labels[scope as keyof typeof labels]}</button>)}
+              <button onClick={() => run(lan ? "revoke" : "remote_change", {device:item.id})}>撤销设备</button>
+            </div>
+            {item.retired && <p>旧授权已作废，仍占用一个槽位。请先撤销设备，再重新扫码配对。</p>}
+            {!remoteInvoke && activeItem &&
+              <p>{item.permissions.includes("tasks") ? "已授权任务控制，手机刷新后即可派发、追加或打断任务。" : "授予后，这台手机可以在电脑上派发、追加、审批和打断任务，无需重新扫码。"}</p>}
+          </div>;
+        })}
+      </div>}
     </fieldset>}
   </section>;
 }

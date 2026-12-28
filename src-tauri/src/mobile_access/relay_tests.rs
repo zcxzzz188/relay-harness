@@ -786,3 +786,177 @@ async fn local_inner_tls() {
     timeout(DEADLINE, run).await.unwrap().unwrap().unwrap();
     worker.kill().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "loopback Wrangler"]
+async fn local_wrangler_multi_device_coexist_and_revoke() {
+    use crate::mobile_access::{
+        remote,
+        storage::{RemoteId, Store},
+        Hub, Manage, MobileAccess,
+    };
+    let mut id = RemoteId::new(format!("wss://{HOST}/relay/v2"), HOST.into()).unwrap();
+    id.enabled = true;
+    id.generation = chrono::Utc::now().timestamp_millis() as u64;
+    let gen = id.generation;
+    let signer = Signer::restore(&id.signing).unwrap();
+    let upstream = listener().await.local_addr().unwrap();
+    let mut worker = wrangler(upstream, &id.room, &signer).await;
+    let ep = local_tls(upstream).await;
+    let ticket = signer
+        .issue_at(HOST, &id.room, Role::Desktop, gen, now())
+        .unwrap();
+    let desk = ProbeDesktop::connect(&ep, &ticket).await.unwrap();
+    let mut hub = Hub::new(Ok(Store::Memory(Ok(()))));
+    let mut state = crate::runner::SharedInner::default();
+    state.persisted = crate::mobile_access::tasks::tests::fixture();
+    state.persisted.projects[0].path = std::env::temp_dir().to_string_lossy().into();
+    state.capabilities = crate::capabilities::default_capabilities();
+    let source = Arc::new(std::sync::Mutex::new(state));
+    hub.task_source = Arc::downgrade(&source);
+    hub.save = |_| Ok(());
+    hub.remote = Some(remote::Desk::new(id));
+    hub.remote.as_mut().unwrap().test_connected();
+    let epoch = hub.epoch;
+    let service = MobileAccess(Arc::new(std::sync::Mutex::new(hub)));
+    let server = service.clone();
+    let run = tokio::spawn(async move { remote::drive(&server, epoch, gen, desk.socket).await });
+    let status = || service.manage(Manage::Status).unwrap()["remote"].clone();
+    let wait_online = || async {
+        timeout(DEADLINE, async {
+            while status()["online"] != true {
+                assert!(!run.is_finished());
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_online().await;
+
+    let pair_phone = |tasks: bool| {
+        let service = service.clone();
+        let ep = &ep;
+        let run = &run;
+        async move {
+            timeout(DEADLINE, async {
+                while service.manage(Manage::Status).unwrap()["remote"]["online"] != true {
+                    assert!(!run.is_finished());
+                    sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let (qr, display) = {
+                let mut h = service.0.lock().unwrap();
+                let Hub { storage, remote, .. } = &mut *h;
+                remote.as_mut().unwrap().test_start(storage.as_ref().unwrap())
+            };
+            timeout(DEADLINE, display).await.unwrap().unwrap();
+            let mut ws = ep.upgrade(&qr.route_ticket).await.unwrap();
+            let ready = read(&mut ws).await;
+            let mut phone = crate::remote_tls::phone::Phone::new(
+                0,
+                &serde_json::to_vec(&qr).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(phone.feed(&ready).unwrap().0, 1);
+            ws.send(Message::Binary(phone.drain().unwrap().into())).await.unwrap();
+            assert_eq!(phone.feed(&read(&mut ws).await).unwrap().0, 0);
+            ws.send(Message::Binary(phone.drain().unwrap().into())).await.unwrap();
+            let crate::remote_tls::phone::Event(2, shown) = phone.feed(&read(&mut ws).await).unwrap() else {
+                panic!("expected pending code");
+            };
+            let code = String::from_utf8(shown[..6].to_vec()).unwrap();
+            let pending = service.manage(Manage::Status).unwrap()["remote"]["pending"].clone();
+            assert_eq!(pending["code"], code);
+            service
+                .manage(Manage::RemoteDecide {
+                    request: pending["id"].as_str().unwrap().into(),
+                    code,
+                    approve: true,
+                    tasks,
+                    accounts: false,
+                })
+                .unwrap();
+            let crate::remote_tls::phone::Event(3, record) = phone.feed(&read(&mut ws).await).unwrap() else {
+                panic!("expected grant");
+            };
+            phone.saved().unwrap();
+            ws.send(Message::Binary(phone.drain().unwrap().into())).await.unwrap();
+            let crate::remote_tls::phone::Event(4, _) = phone.feed(&read(&mut ws).await).unwrap() else {
+                panic!("expected active");
+            };
+            phone.saved().unwrap();
+            ws.send(Message::Binary(phone.drain().unwrap().into())).await.unwrap();
+            assert_eq!(phone.feed(&read(&mut ws).await).unwrap().0, 0);
+            ws.send(Message::Binary(phone.drain().unwrap().into())).await.unwrap();
+            let crate::remote_tls::phone::Event(5, meta_bytes) = phone.feed(&read(&mut ws).await).unwrap() else {
+                panic!("expected meta");
+            };
+            let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+            let dev_id = serde_json::from_slice::<serde_json::Value>(&record).unwrap()["grant"]["device_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (ws, phone, dev_id, meta)
+        }
+    };
+
+    // 1. Pair phone 1 (real phone, view + tasks) and phone 2 (emulator, view only).
+    let (mut ws1, mut p1, id1, meta1) = pair_phone(true).await;
+    assert_eq!(meta1["permissions"], serde_json::json!(["view", "tasks"]));
+    let (mut ws2, mut p2, id2, meta2) = pair_phone(false).await;
+    assert_eq!(meta2["permissions"], serde_json::json!(["view"]));
+    wait_online().await;
+    assert_eq!(status()["devices"].as_array().unwrap().len(), 2);
+
+    // 2. Both phones remain connected through real Wrangler Room and serve independent reads.
+    for (ws, phone, expected_perms) in [
+        (&mut ws1, &mut p1, serde_json::json!(["view", "tasks"])),
+        (&mut ws2, &mut p2, serde_json::json!(["view"])),
+    ] {
+        phone.command(8, &[]).unwrap();
+        ws.send(Message::Binary(phone.drain().unwrap().into())).await.unwrap();
+        let crate::remote_tls::phone::Event(5, bytes) = phone.feed(&read(ws).await).unwrap() else {
+            panic!("expected meta refresh");
+        };
+        let meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(meta["permissions"], expected_perms);
+    }
+
+    // 3. Grant tasks to phone 2 independently and verify phone 2 sees updated permissions.
+    service.0.lock().unwrap().grant_tasks(&id2, true).unwrap();
+    p2.command(8, &[]).unwrap();
+    ws2.send(Message::Binary(p2.drain().unwrap().into())).await.unwrap();
+    let crate::remote_tls::phone::Event(5, bytes) = p2.feed(&read(&mut ws2).await).unwrap() else {
+        panic!("expected meta after grant");
+    };
+    let meta2_updated: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(meta2_updated["permissions"], serde_json::json!(["view", "tasks"]));
+
+    // 4. Revoke phone 1; phone 1 closes immediately while phone 2 stays online and reads tasks.
+    service
+        .manage(Manage::RemoteChange {
+            device: id1,
+            scope: None,
+        })
+        .unwrap();
+    closed(&mut ws1).await;
+    wait_online().await;
+    assert_eq!(status()["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(status()["devices"][0]["id"], id2);
+
+    p2.command(7, b"{}").unwrap();
+    ws2.send(Message::Binary(p2.drain().unwrap().into())).await.unwrap();
+    let crate::remote_tls::phone::Event(7, page_bytes) = p2.feed(&read(&mut ws2).await).unwrap() else {
+        panic!("expected tasks page on phone 2 after revoking phone 1");
+    };
+    let page: serde_json::Value = serde_json::from_slice(&page_bytes).unwrap();
+    assert!(page["data"]["items"].is_array());
+
+    service.manage(Manage::RemoteDisable).unwrap();
+    closed(&mut ws2).await;
+    timeout(DEADLINE, run).await.unwrap().unwrap().unwrap();
+    worker.kill().await.unwrap();
+}

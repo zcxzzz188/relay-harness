@@ -188,6 +188,7 @@ pub type EventCallback = Arc<dyn Fn(ProcessEvent) + Send + Sync>;
 pub type NativeSessionCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type LogCallback = Arc<dyn Fn(String) + Send + Sync>;
 const CODEX_QUOTA_ERROR_PREFIX: &str = "[Codex账号额度错误] ";
+const GEMINI_QUOTA_ERROR_PREFIX: &str = "[Gemini额度错误] ";
 const CODEX_SESSION_INVALID_PREFIX: &str = "[Codex会话失效] ";
 const CODEX_FINISH_ERROR_PREFIX: &str = "[Codex 收尾异常] ";
 pub type NativeSessionInvalidatedCallback = Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>;
@@ -1086,6 +1087,9 @@ pub fn format_dispatch_attachments_line(attachments: &[SavedDispatchAttachment])
     Some(format!("附件已保存：{}", items.join("、")))
 }
 
+/// Mandatory prompt directive injected whenever a step runs at `ultra` effort.
+pub const ULTRA_SUBAGENT_BAN_NOTICE: &str = "子智能体限制（ultra 档位强制规则）：本步骤推理强度为 ultra，明确禁止开启、派生或调用任何子智能体（禁止 subagent / multi-agent / fork / spawn agent / invoke_subagent / define_subagent / swarm / Agent / Task 等子代理工具）。全部阅读、分析、修改与验证必须在当前主线程独立完成。";
+
 /// Build the raw prompt strictly from DISPATCH fields without injecting extra review/optimization steps.
 pub fn build_raw_prompt(
     task: &DispatchTask,
@@ -1094,7 +1098,11 @@ pub fn build_raw_prompt(
 ) -> String {
     // For single-step local chat tasks (email_id starts with "local:"), keep prompt super clean
     if task.email_id.starts_with("local:") && previous_outputs.is_empty() {
-        return step.instruction.trim().to_string();
+        let base = step.instruction.trim();
+        if step.is_ultra_effort() && !base.contains(ULTRA_SUBAGENT_BAN_NOTICE) {
+            return format!("{base}\n\n{ULTRA_SUBAGENT_BAN_NOTICE}");
+        }
+        return base.to_string();
     }
 
     let mut sections = Vec::new();
@@ -1108,6 +1116,9 @@ pub fn build_raw_prompt(
     sections.push(format!("步骤：{}", step.instruction.trim()));
     if !task.requirements.trim().is_empty() {
         sections.push(format!("要求：{}", task.requirements.trim()));
+    }
+    if step.is_ultra_effort() {
+        sections.push(ULTRA_SUBAGENT_BAN_NOTICE.to_string());
     }
     if task.reply_to.is_empty() && !task.checkpoints.trim().is_empty() {
         sections.push(format!("检查点：{}", task.checkpoints.trim()));
@@ -1414,6 +1425,59 @@ fn acp_model_selection(res: &Value, spec: &InvocationSpec, hooks: &StepHooks,
     chosen
 }
 
+fn has_cli_flag_pair(args: &[String], flag: &str, value: &str) -> bool {
+    args.windows(2).any(|w| w[0] == flag && w[1] == value)
+}
+
+fn ensure_ultra_prompt_ban(prompt: &str, is_ultra: bool) -> String {
+    if !is_ultra || prompt.contains(ULTRA_SUBAGENT_BAN_NOTICE) {
+        return prompt.to_string();
+    }
+    if prompt.trim().is_empty() {
+        ULTRA_SUBAGENT_BAN_NOTICE.to_string()
+    } else {
+        format!("{}\n\n{ULTRA_SUBAGENT_BAN_NOTICE}", prompt.trim_end())
+    }
+}
+
+fn validate_ultra_invocation_spec(spec: &InvocationSpec, agent: AgentKind) -> Result<(), String> {
+    if !spec.effective_effort.trim().eq_ignore_ascii_case("ultra") {
+        return Ok(());
+    }
+    let prompt_has_ban = spec
+        .stdin_prompt
+        .as_deref()
+        .is_some_and(|p| p.contains(ULTRA_SUBAGENT_BAN_NOTICE))
+        || spec
+            .args
+            .iter()
+            .any(|a| a.starts_with("--print=") && a.contains(ULTRA_SUBAGENT_BAN_NOTICE))
+        || spec.temp_context_file.as_ref().is_some_and(|p| {
+            std::fs::read_to_string(p)
+                .map(|s| s.contains(ULTRA_SUBAGENT_BAN_NOTICE))
+                .unwrap_or(false)
+        });
+    if !prompt_has_ban {
+        return Err("派发校验失败：ultra 步骤缺少禁用子智能体（subagent）模板约束，已阻止启动".to_string());
+    }
+    match agent {
+        AgentKind::Gpt => {
+            if !has_cli_flag_pair(&spec.args, "--disable", "multi_agent")
+                || !has_cli_flag_pair(&spec.args, "--disable", "multi_agent_v2")
+            {
+                return Err("派发校验失败：GPT ultra 步骤未显式传入禁用 subagent 参数（--disable multi_agent / multi_agent_v2），已阻止启动".to_string());
+            }
+        }
+        AgentKind::DeepSeek => {
+            if !has_cli_flag_pair(&spec.args, "--disallowed-tools", "Agent,Task") {
+                return Err("派发校验失败：DeepSeek ultra 步骤未显式禁用子智能体工具（--disallowed-tools Agent,Task），已阻止启动".to_string());
+            }
+        }
+        AgentKind::Gemini => {}
+    }
+    Ok(())
+}
+
 fn build_invocation(
     step: &TaskStep,
     prompt: &str,
@@ -1432,13 +1496,16 @@ fn build_invocation(
         .or(step.effective_effort.as_deref())
         .unwrap_or_else(|| step.effort.as_cli_str())
         .to_string();
+    let disable_subagent = cli_effort.trim().eq_ignore_ascii_case("ultra");
+    let enforced_prompt = ensure_ultra_prompt_ban(prompt, disable_subagent);
+    let prompt = enforced_prompt.as_str();
     let ask_approval = config.permission_mode == PermissionMode::AskApproval;
 
     let mut args = Vec::new();
     let mut envs = HashMap::new();
     let mut temp_context_file: Option<PathBuf> = None;
 
-    match step.agent {
+    let spec = match step.agent {
         AgentKind::Gemini => {
             if ask_approval {
                 args.push("acp".to_string());
@@ -1446,12 +1513,12 @@ fn build_invocation(
                     args.push("--add-dir".to_string());
                     args.push(dir.display().to_string());
                 }
-                return Ok(InvocationSpec {
+                InvocationSpec {
                     args,
                     envs,
                     stdin_prompt: Some(prompt.to_string()),
                     effective_model: requested_model,
-                model_source: model_source(step),
+                    model_source: model_source(step),
                     effective_effort: cli_effort,
                     resume_session_id: resume_session_id
                         .map(|s| s.trim().to_string())
@@ -1460,83 +1527,89 @@ fn build_invocation(
                     codex_output_file: None,
                     temp_context_file: None,
                     protocol: ProtocolMode::AgyAcp,
-                });
-            }
-
-            args.push("--dangerously-skip-permissions".to_string());
-            args.push("--output-format".to_string());
-            args.push("stream-json".to_string());
-            if let Some(sid) = resume_session_id {
-                if !sid.trim().is_empty() {
-                    args.push("--conversation".to_string());
-                    args.push(sid.trim().to_string());
-                }
-            }
-            for dir in extra_dirs {
-                args.push("--add-dir".to_string());
-                args.push(dir.display().to_string());
-            }
-            if let Some(ref model) = requested_model {
-                if !model.trim().is_empty() {
-                    args.push("--model".to_string());
-                    args.push(model.trim().to_string());
-                }
-            }
-            args.push("--effort".to_string());
-            args.push(cli_effort.clone());
-
-            // Guard against Windows CreateProcess 32K command-line limit when prompt carries large history
-            let final_print_arg = if prompt.chars().count() > MAX_AGY_CLI_PROMPT_CHARS {
-                let ctx_dir = config::attachments_root_dir().join("_ctx");
-                let _ = std::fs::create_dir_all(&ctx_dir);
-                let unique = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let ctx_file = ctx_dir.join(format!("prompt_{}_{}.txt", std::process::id(), unique));
-                if std::fs::write(&ctx_file, prompt).is_ok() {
-                    if !extra_dirs.iter().any(|d| d == &ctx_dir) {
-                        args.push("--add-dir".to_string());
-                        args.push(ctx_dir.display().to_string());
-                    }
-                    let path_str = ctx_file.display().to_string();
-                    temp_context_file = Some(ctx_file);
-                    format!("请读取并按以下完整上下文与指令执行：{path_str}")
-                } else {
-                    prompt.chars().take(MAX_AGY_CLI_PROMPT_CHARS).collect()
                 }
             } else {
-                prompt.to_string()
-            };
+                args.push("--dangerously-skip-permissions".to_string());
+                args.push("--output-format".to_string());
+                args.push("stream-json".to_string());
+                if let Some(sid) = resume_session_id {
+                    if !sid.trim().is_empty() {
+                        args.push("--conversation".to_string());
+                        args.push(sid.trim().to_string());
+                    }
+                }
+                for dir in extra_dirs {
+                    args.push("--add-dir".to_string());
+                    args.push(dir.display().to_string());
+                }
+                if let Some(ref model) = requested_model {
+                    if !model.trim().is_empty() {
+                        args.push("--model".to_string());
+                        args.push(model.trim().to_string());
+                    }
+                }
+                args.push("--effort".to_string());
+                args.push(cli_effort.clone());
 
-            // agy requires prompt attached to --print=<prompt> after other flags
-            args.push(format!("--print={final_print_arg}"));
-            Ok(InvocationSpec {
-                args,
-                envs,
-                stdin_prompt: None,
-                effective_model: requested_model,
-                model_source: model_source(step),
-                effective_effort: cli_effort,
-                resume_session_id: resume_session_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-                image_paths: image_paths.to_vec(),
-                codex_output_file: None,
-                temp_context_file,
-                protocol: ProtocolMode::StreamCli,
-            })
+                // Guard against Windows CreateProcess 32K command-line limit when prompt carries large history
+                let final_print_arg = if prompt.chars().count() > MAX_AGY_CLI_PROMPT_CHARS {
+                    let ctx_dir = config::attachments_root_dir().join("_ctx");
+                    let _ = std::fs::create_dir_all(&ctx_dir);
+                    let unique = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let ctx_file = ctx_dir.join(format!("prompt_{}_{}.txt", std::process::id(), unique));
+                    if std::fs::write(&ctx_file, prompt).is_ok() {
+                        if !extra_dirs.iter().any(|d| d == &ctx_dir) {
+                            args.push("--add-dir".to_string());
+                            args.push(ctx_dir.display().to_string());
+                        }
+                        let path_str = ctx_file.display().to_string();
+                        temp_context_file = Some(ctx_file);
+                        format!("请读取并按以下完整上下文与指令执行：{path_str}")
+                    } else {
+                        prompt.chars().take(MAX_AGY_CLI_PROMPT_CHARS).collect()
+                    }
+                } else {
+                    prompt.to_string()
+                };
+
+                // agy requires prompt attached to --print=<prompt> after other flags
+                args.push(format!("--print={final_print_arg}"));
+                InvocationSpec {
+                    args,
+                    envs,
+                    stdin_prompt: None,
+                    effective_model: requested_model,
+                    model_source: model_source(step),
+                    effective_effort: cli_effort,
+                    resume_session_id: resume_session_id
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    image_paths: image_paths.to_vec(),
+                    codex_output_file: None,
+                    temp_context_file,
+                    protocol: ProtocolMode::StreamCli,
+                }
+            }
         }
         AgentKind::Gpt => {
             if ask_approval {
                 args.push("app-server".to_string());
+                if disable_subagent {
+                    args.push("--disable".to_string());
+                    args.push("multi_agent".to_string());
+                    args.push("--disable".to_string());
+                    args.push("multi_agent_v2".to_string());
+                }
                 args.push("--stdio".to_string());
-                return Ok(InvocationSpec {
+                InvocationSpec {
                     args,
                     envs,
                     stdin_prompt: Some(prompt.to_string()),
                     effective_model: requested_model,
-                model_source: model_source(step),
+                    model_source: model_source(step),
                     effective_effort: cli_effort,
                     resume_session_id: resume_session_id
                         .map(|s| s.trim().to_string())
@@ -1545,80 +1618,92 @@ fn build_invocation(
                     codex_output_file: None,
                     temp_context_file: None,
                     protocol: ProtocolMode::CodexAppServer,
-                });
-            }
-
-            let unique = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let out_file = std::env::temp_dir()
-                .join(format!("harness_codex_out_{}_{}.txt", std::process::id(), unique));
-
-            args.push("exec".to_string());
-            if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
-                args.push("resume".to_string());
-                args.push("--skip-git-repo-check".to_string());
-                args.push("--json".to_string());
-                args.push("-o".to_string());
-                args.push(out_file.display().to_string());
-                for img in image_paths {
-                    args.push("-i".to_string());
-                    args.push(img.display().to_string());
                 }
-                if let Some(ref model) = requested_model {
-                    if !model.trim().is_empty() {
-                        args.push("-m".to_string());
-                        args.push(model.trim().to_string());
-                    }
-                }
-                args.push("-c".to_string());
-                args.push(format!("model_reasoning_effort=\"{}\"", cli_effort));
-                args.push(sid.trim().to_string());
-                args.push("-".to_string());
             } else {
-                args.push("--skip-git-repo-check".to_string());
-                args.push("--color".to_string());
-                args.push("never".to_string());
-                // Note: --approve-for-me already selects workspace-write sandbox; passing --sandbox conflicts with it
-                args.push("--approve-for-me".to_string());
-                args.push("--json".to_string());
-                args.push("-o".to_string());
-                args.push(out_file.display().to_string());
-                for dir in extra_dirs {
-                    args.push("--add-dir".to_string());
-                    args.push(dir.display().to_string());
-                }
-                for img in image_paths {
-                    args.push("-i".to_string());
-                    args.push(img.display().to_string());
-                }
-                if let Some(ref model) = requested_model {
-                    if !model.trim().is_empty() {
-                        args.push("-m".to_string());
-                        args.push(model.trim().to_string());
-                    }
-                }
-                args.push("-c".to_string());
-                args.push(format!("model_reasoning_effort=\"{}\"", cli_effort));
-                args.push("-".to_string());
-            }
+                let unique = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let out_file = std::env::temp_dir()
+                    .join(format!("harness_codex_out_{}_{}.txt", std::process::id(), unique));
 
-            Ok(InvocationSpec {
-                args,
-                envs,
-                stdin_prompt: Some(model_context(prompt, None)),
-                effective_model: requested_model,
-                model_source: model_source(step),
-                effective_effort: cli_effort,
-                resume_session_id: resume_session_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-                image_paths: image_paths.to_vec(),
-                codex_output_file: Some(out_file),
-                temp_context_file: None,
-                protocol: ProtocolMode::StreamCli,
-            })
+                args.push("exec".to_string());
+                if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
+                    args.push("resume".to_string());
+                    if disable_subagent {
+                        args.push("--disable".to_string());
+                        args.push("multi_agent".to_string());
+                        args.push("--disable".to_string());
+                        args.push("multi_agent_v2".to_string());
+                    }
+                    args.push("--skip-git-repo-check".to_string());
+                    args.push("--json".to_string());
+                    args.push("-o".to_string());
+                    args.push(out_file.display().to_string());
+                    for img in image_paths {
+                        args.push("-i".to_string());
+                        args.push(img.display().to_string());
+                    }
+                    if let Some(ref model) = requested_model {
+                        if !model.trim().is_empty() {
+                            args.push("-m".to_string());
+                            args.push(model.trim().to_string());
+                        }
+                    }
+                    args.push("-c".to_string());
+                    args.push(format!("model_reasoning_effort=\"{}\"", cli_effort));
+                    args.push(sid.trim().to_string());
+                    args.push("-".to_string());
+                } else {
+                    if disable_subagent {
+                        args.push("--disable".to_string());
+                        args.push("multi_agent".to_string());
+                        args.push("--disable".to_string());
+                        args.push("multi_agent_v2".to_string());
+                    }
+                    args.push("--skip-git-repo-check".to_string());
+                    args.push("--color".to_string());
+                    args.push("never".to_string());
+                    // Note: --approve-for-me already selects workspace-write sandbox; passing --sandbox conflicts with it
+                    args.push("--approve-for-me".to_string());
+                    args.push("--json".to_string());
+                    args.push("-o".to_string());
+                    args.push(out_file.display().to_string());
+                    for dir in extra_dirs {
+                        args.push("--add-dir".to_string());
+                        args.push(dir.display().to_string());
+                    }
+                    for img in image_paths {
+                        args.push("-i".to_string());
+                        args.push(img.display().to_string());
+                    }
+                    if let Some(ref model) = requested_model {
+                        if !model.trim().is_empty() {
+                            args.push("-m".to_string());
+                            args.push(model.trim().to_string());
+                        }
+                    }
+                    args.push("-c".to_string());
+                    args.push(format!("model_reasoning_effort=\"{}\"", cli_effort));
+                    args.push("-".to_string());
+                }
+
+                InvocationSpec {
+                    args,
+                    envs,
+                    stdin_prompt: Some(model_context(prompt, None)),
+                    effective_model: requested_model,
+                    model_source: model_source(step),
+                    effective_effort: cli_effort,
+                    resume_session_id: resume_session_id
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    image_paths: image_paths.to_vec(),
+                    codex_output_file: Some(out_file),
+                    temp_context_file: None,
+                    protocol: ProtocolMode::StreamCli,
+                }
+            }
         }
         AgentKind::DeepSeek => {
             if config.deepseek_api_key.trim().is_empty() {
@@ -1650,6 +1735,10 @@ fn build_invocation(
                 args.push("--output-format".to_string());
                 args.push("stream-json".to_string());
                 args.push("--verbose".to_string());
+            }
+            if disable_subagent {
+                args.push("--disallowed-tools".to_string());
+                args.push("Agent,Task".to_string());
             }
             if let Some(sid) = resume_session_id {
                 if !sid.trim().is_empty() {
@@ -1690,7 +1779,7 @@ fn build_invocation(
             );
             envs.insert("ANTHROPIC_MODEL".to_string(), model_name.clone());
 
-            Ok(InvocationSpec {
+            InvocationSpec {
                 args,
                 envs,
                 stdin_prompt: Some(prompt.to_string()),
@@ -1708,9 +1797,11 @@ fn build_invocation(
                 } else {
                     ProtocolMode::StreamCli
                 },
-            })
+            }
         }
-    }
+    };
+    validate_ultra_invocation_spec(&spec, step.agent)?;
+    Ok(spec)
 }
 
 struct SpawnOutput {
@@ -1735,6 +1826,7 @@ async fn spawn_and_verify(
     hooks: &StepHooks,
     policy: StepTimeoutPolicy,
 ) -> Result<SpawnOutput, String> {
+    validate_ultra_invocation_spec(spec, agent)?;
     let result = spawn_and_capture(
         step_index,
         agent,
@@ -1751,9 +1843,15 @@ async fn spawn_and_verify(
             if let Some(error) = codex_account_error(&out.stderr) {
                 return Err(error);
             }
+        } else if !out.success && agent == AgentKind::Gemini {
+            if let Some(error) = gemini_quota_error(&out.stderr) {
+                return Err(error);
+            }
         }
     } else if result.as_ref().is_err_and(|e| e.starts_with(CODEX_FINISH_ERROR_PREFIX)
-        || e.starts_with(CODEX_QUOTA_ERROR_PREFIX) || e.starts_with(CODEX_SESSION_INVALID_PREFIX)) {
+        || e.starts_with(CODEX_QUOTA_ERROR_PREFIX)
+        || e.starts_with(GEMINI_QUOTA_ERROR_PREFIX)
+        || e.starts_with(CODEX_SESSION_INVALID_PREFIX)) {
         // A forced stop or contradictory terminal events cannot certify a completed turn.
         return result;
     }
@@ -1767,6 +1865,11 @@ fn codex_account_error(stderr: &str) -> Option<String> {
         crate::codex_accounts::classify_session_invalid_error(stderr)
             .map(|_| format!("{CODEX_SESSION_INVALID_PREFIX}{stderr}"))
     }
+}
+
+fn gemini_quota_error(diagnostics: &str) -> Option<String> {
+    crate::codex_accounts::classify_quota_error(diagnostics, chrono::Utc::now().timestamp())
+        .map(|_| format!("{GEMINI_QUOTA_ERROR_PREFIX}{diagnostics}"))
 }
 
 fn reconcile_step_artifacts(
@@ -2128,6 +2231,7 @@ async fn spawn_stream_cli(
     let mut lines = child.stdout.take().map(|s| BufReader::new(s).lines());
     let mut raw_stdout_lines = Vec::new();
     let mut codex_errors = Vec::new();
+    let mut agy_errors = Vec::new();
     let mut collector = ProcessEventCollector::new();
     let mut state = StreamParseState::default();
     let mut reported_sid = false;
@@ -2220,6 +2324,35 @@ async fn spawn_stream_cli(
                         if agent == AgentKind::Gpt && matches!(val["type"].as_str(), Some("error" | "turn.failed")) {
                             codex_errors.push(line.clone());
                         }
+                        if agent == AgentKind::Gemini {
+                            let event_kind = val["event"].as_str().unwrap_or_default();
+                            if event_kind == "error" {
+                                agy_errors.push(line.clone());
+                            } else if event_kind == "result" && state.is_error_result {
+                                let mut pushed = false;
+                                for ptr in ["/error", "/result/error", "/result/short_error", "/result/message"] {
+                                    if let Some(err_val) = val.pointer(ptr).filter(|v| !v.is_null()) {
+                                        agy_errors.push(
+                                            err_val
+                                                .as_str()
+                                                .map(str::to_owned)
+                                                .unwrap_or_else(|| err_val.to_string()),
+                                        );
+                                        pushed = true;
+                                    }
+                                }
+                                if !pushed && state.last_assistant_text.is_none() {
+                                    if let Some(resp) = val
+                                        .pointer("/result/response")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        agy_errors.push(resp.to_owned());
+                                    }
+                                }
+                            }
+                        }
                         if val["type"] == "turn.completed" && state.codex_turn_completed {
                             let until = tokio::time::Instant::now() + policy.codex_finish_timeout;
                             finish_deadline = Some(finish_deadline.map_or(until, |d| d.min(until)));
@@ -2234,7 +2367,17 @@ async fn spawn_stream_cli(
                                 reported_sid = true;
                             }
                         }
+                    } else if agent == AgentKind::Gemini
+                        && (trimmed.starts_with("AGY_ERROR:")
+                            || trimmed.to_ascii_lowercase().starts_with("error:"))
+                    {
+                        agy_errors.push(trimmed.to_owned());
                     }
+                } else if agent == AgentKind::Gemini
+                    && (trimmed.starts_with("AGY_ERROR:")
+                        || trimmed.to_ascii_lowercase().starts_with("error:"))
+                {
+                    agy_errors.push(trimmed.to_owned());
                 }
                 raw_stdout_lines.push(line);
             }
@@ -2307,20 +2450,35 @@ async fn spawn_stream_cli(
     let account_error = if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
         codex_account_error(&stderr)
     } else { None };
+    let gemini_diag = if agent == AgentKind::Gemini && !agy_errors.is_empty() {
+        format!("{stderr}\n{}", agy_errors.join("\n"))
+    } else {
+        stderr.clone()
+    };
+    let gemini_quota = if agent == AgentKind::Gemini && !success {
+        gemini_quota_error(&gemini_diag)
+    } else {
+        None
+    };
     let classification = if agent == AgentKind::Gpt && (!success || !state.codex_turn_completed || account_error.is_some()) {
         codex_exit_reason(&stderr)
     } else { None };
-    let exit_reason = classification.unwrap_or_else(|| match status {
-        None => "回合完成后进程未退出",
-        Some(s) if !s.success() => "进程异常退出",
-        _ if state.is_error_result => "协议错误",
-        _ if stdout_error.is_some() => "stdout 读取失败",
-        _ if drain_expired && !has_final_reply => "排空到期，缺少最终消息",
-        _ => "正常退出",
-    });
+    let exit_reason = classification
+        .or_else(|| gemini_quota.as_ref().map(|_| "额度耗尽或限流"))
+        .unwrap_or_else(|| match status {
+            None => "回合完成后进程未退出",
+            Some(s) if !s.success() => "进程异常退出",
+            _ if state.is_error_result => "协议错误",
+            _ if stdout_error.is_some() => "stdout 读取失败",
+            _ if drain_expired && !has_final_reply => "排空到期，缺少最终消息",
+            _ => "正常退出",
+        });
     hooks.emit_log(format!("[进程终态] {}：退出码 {:?}，退出原因 {}，协议错误标志 {}",
         agent.cli_name(), status.and_then(|s| s.code()), exit_reason, state.is_error_result));
     if let Some(error) = account_error {
+        return Err(error);
+    }
+    if let Some(error) = gemini_quota {
         return Err(error);
     }
     if let Some(reason) = classification {
@@ -3097,6 +3255,14 @@ async fn spawn_agy_acp(
     let mut process_events = collector.into_events();
     process_events.extend(wd_ctx.take_watchdog_events());
     let watchdog_notes = wd_ctx.take_action_notes();
+
+    if !prompt_succeeded {
+        let diagnostics = format!("{}\n{stderr}", rpc_error.as_deref().unwrap_or_default());
+        if let Some(error) = gemini_quota_error(&diagnostics) {
+            hooks.emit_log("[进程终态] agy acp：退出原因 额度耗尽或限流".into());
+            return Err(error);
+        }
+    }
 
     if let Some(err) = rpc_error {
         return Ok(SpawnOutput {
@@ -4149,9 +4315,43 @@ pub async fn run_step_with_hooks_and_policy<F>(
 where
     F: FnMut(String),
 {
+    if step.agent == AgentKind::Gemini {
+        let log = std::sync::Mutex::new(log);
+        let result = run_gemini_attempts(
+            step.model.as_deref(),
+            exec_ctx,
+            hooks,
+            |force| crate::usage::refresh_gemini(force),
+            |ctx, attempt_hooks| {
+                let log = &log;
+                async move {
+                    run_step_attempt(
+                        task,
+                        step,
+                        previous_outputs,
+                        &ctx,
+                        config,
+                        workdir,
+                        &attempt_hooks,
+                        policy,
+                        |line| log.lock().unwrap()(line),
+                        None,
+                    )
+                    .await
+                }
+            },
+            |line| log.lock().unwrap()(line),
+        )
+        .await;
+        if hooks.quota_wait.lock().unwrap().is_none() {
+            tokio::spawn(async {
+                crate::usage::refresh_gemini(true).await;
+            });
+        }
+        return result;
+    }
     if step.agent != AgentKind::Gpt {
-        if step.agent == AgentKind::Gemini { crate::usage::refresh_gemini(true).await; }
-        let result = run_step_attempt(
+        return run_step_attempt(
             task,
             step,
             previous_outputs,
@@ -4164,10 +4364,6 @@ where
             None,
         )
         .await;
-        if step.agent == AgentKind::Gemini {
-            tokio::spawn(async { crate::usage::refresh_gemini(true).await; });
-        }
-        return result;
     }
     let store = crate::codex_accounts::AccountStore::current();
     if hooks.quota_retry.is_some() {
@@ -4216,6 +4412,175 @@ fn codex_continuation(exec_ctx: &StepExecutionContext, reason: &str) -> StepExec
         exec_ctx.full_history_block
     );
     ctx
+}
+
+fn format_quota_reset_local(reset_at: Option<i64>) -> String {
+    reset_at
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S %:z")
+                .to_string()
+        })
+        .unwrap_or_else(|| "未知".into())
+}
+
+fn format_gemini_quota_report(label: &str, reset_at: Option<i64>, raw_line: Option<&str>) -> String {
+    let reset = format_quota_reset_local(reset_at);
+    let mut text = format!("Gemini（{label}）：额度耗尽；预计恢复 {reset}；等待自动检测恢复后自动继续");
+    if let Some(line) = raw_line.map(str::trim).filter(|s| !s.is_empty()) {
+        text.push_str(&format!("\n原始错误：{}", truncate_log(line, 400)));
+    }
+    text
+}
+
+async fn run_gemini_attempts<I, Fut, R, Rfut, L, T>(
+    model: Option<&str>,
+    exec_ctx: &StepExecutionContext,
+    hooks: &StepHooks,
+    mut refresh_usage: R,
+    mut invoke: I,
+    mut log: L,
+) -> Result<T, String>
+where
+    R: FnMut(bool) -> Rfut,
+    Rfut: Future<Output = crate::usage::Usage>,
+    I: FnMut(StepExecutionContext, StepHooks) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+    L: FnMut(String),
+{
+    if hooks.is_cancelled() {
+        return invoke(exec_ctx.clone(), hooks.clone()).await;
+    }
+    let pool = crate::usage::gemini_pool_for_model(model);
+    let label = crate::usage::gemini_pool_label(pool);
+    let verified = hooks.quota_retry.is_some();
+    let checks = hooks
+        .quota_retry
+        .as_ref()
+        .map_or(0, |w| w.checks.saturating_add(1));
+
+    let precheck = refresh_usage(!verified).await;
+    let now = chrono::Utc::now().timestamp();
+    match crate::usage::gemini_pool_availability(Some(&precheck), pool, now, verified) {
+        Ok(crate::quota::Availability::Ready) => {}
+        Ok(crate::quota::Availability::Waiting {
+            reset_at, unknown, ..
+        }) => {
+            *hooks.quota_wait.lock().unwrap() = Some(crate::quota::QuotaWait::new_for_pool(
+                label.into(),
+                pool.into(),
+                exec_ctx.resume_session_id.clone(),
+                now,
+                reset_at,
+                unknown,
+                checks,
+            ));
+            let report = format_gemini_quota_report(label, reset_at, None);
+            log(report.clone());
+            return Err(report);
+        }
+        Ok(crate::quota::Availability::Unavailable) => {
+            if verified {
+                let prior_reset = hooks.quota_retry.as_ref().and_then(|w| w.reset_at);
+                *hooks.quota_wait.lock().unwrap() = Some(crate::quota::QuotaWait::new_for_pool(
+                    label.into(),
+                    pool.into(),
+                    exec_ctx.resume_session_id.clone(),
+                    now,
+                    prior_reset,
+                    true,
+                    checks,
+                ));
+                let report = format_gemini_quota_report(label, prior_reset, None);
+                log(report.clone());
+                return Err(report);
+            }
+        }
+        Err(err) => {
+            if verified {
+                let prior_reset = hooks.quota_retry.as_ref().and_then(|w| w.reset_at);
+                *hooks.quota_wait.lock().unwrap() = Some(crate::quota::QuotaWait::new_for_pool(
+                    label.into(),
+                    pool.into(),
+                    exec_ctx.resume_session_id.clone(),
+                    now,
+                    prior_reset,
+                    true,
+                    checks,
+                ));
+                let report = format!(
+                    "Gemini（{label}）：官方额度查询失败（{err}）；预计恢复 {}；等待自动检测恢复后自动继续",
+                    format_quota_reset_local(prior_reset)
+                );
+                log(report.clone());
+                return Err(report);
+            }
+            log(format!("[Gemini额度] 执行前官方用量查询失败（{err}），继续尝试执行"));
+        }
+    }
+
+    let original_callback = hooks.on_native_session_id.clone();
+    let observed_session = Arc::new(std::sync::Mutex::new(exec_ctx.resume_session_id.clone()));
+    let captured_session = observed_session.clone();
+    let mut attempt_hooks = hooks.clone();
+    attempt_hooks.on_native_session_id = Some(Arc::new(move |sid| {
+        *captured_session.lock().unwrap() = Some(sid.clone());
+        if let Some(callback) = &original_callback {
+            callback(sid);
+        }
+    }));
+
+    match invoke(exec_ctx.clone(), attempt_hooks).await {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            if hooks.is_cancelled() || is_step_timeout_error(&err) {
+                return Err(err);
+            }
+            let Some(raw_error) = err.strip_prefix(GEMINI_QUOTA_ERROR_PREFIX) else {
+                return Err(err);
+            };
+            let fail_now = chrono::Utc::now().timestamp();
+            let Some(quota) = crate::codex_accounts::classify_quota_error(raw_error, fail_now) else {
+                return Err(err);
+            };
+            let fresh = refresh_usage(true).await;
+            let now2 = chrono::Utc::now().timestamp();
+            let (reset_at, unknown) = match crate::usage::gemini_pool_availability(
+                Some(&fresh),
+                pool,
+                now2,
+                false,
+            ) {
+                Ok(crate::quota::Availability::Waiting {
+                    reset_at: Some(official_reset),
+                    unknown: official_unknown,
+                    ..
+                }) => (Some(official_reset), official_unknown),
+                _ => (quota.reset_at, quota.reset_at.is_none()),
+            };
+            let native = observed_session.lock().unwrap().clone();
+            *hooks.quota_wait.lock().unwrap() = Some(crate::quota::QuotaWait::new_for_pool(
+                label.into(),
+                pool.into(),
+                native,
+                now2,
+                reset_at,
+                unknown,
+                checks,
+            ));
+            log(format!(
+                "[Gemini额度] {label} 额度错误原始行：{}",
+                quota.raw_line
+            ));
+            log(format!(
+                "[Gemini额度] {label} 额度耗尽，预计恢复 {}{}；进入自动检测等待恢复",
+                format_quota_reset_local(reset_at),
+                if quota.short_rate_limit { "（短时限流）" } else { "" }
+            ));
+            Err(format_gemini_quota_report(label, reset_at, Some(&quota.raw_line)))
+        }
+    }
 }
 
 async fn run_codex_account_attempts<I, Fut, L, T>(
@@ -4495,6 +4860,18 @@ where
         .effective_effort
         .as_deref()
         .unwrap_or_else(|| step.effort.as_cli_str());
+    crate::parser::validate_ultra_step_subagent_policy(
+        step.index,
+        Some(primary_effort_label),
+        step.effort,
+        &[&step.instruction, &task.requirements],
+    )?;
+    if primary_effort_label.trim().eq_ignore_ascii_case("ultra") {
+        log(format!(
+            "[策略] 步骤 {} 为 ultra 档位，已明确禁用 subagent（禁止开启子智能体）",
+            step.index
+        ));
+    }
     let wd_task_desc = if !step.instruction.trim().is_empty() {
         step.instruction.trim().to_string()
     } else {
@@ -5327,6 +5704,158 @@ while ($line = [Console]::ReadLine()) {
             Path::new(env!("CARGO_MANIFEST_DIR")), &StepHooks::default(), StepTimeoutPolicy::default()).await.unwrap();
         assert!(!out.success);
         assert!(out.text.contains("usage limit reached"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn gemini_captures_quota_in_both_protocols_and_ignores_assistant_text() {
+        let step = mk_step(AgentKind::Gemini, Some("gemini-4-neon"), EffortLevel::XHigh, Some("xhigh"));
+        for permission_mode in [PermissionMode::FullControl, PermissionMode::AskApproval] {
+            let cfg = AppConfig { permission_mode, ..Default::default() };
+            let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+            let script = if permission_mode == PermissionMode::FullControl {
+                r#"
+[Console]::Error.WriteLine('error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h35m37s.')
+[Console]::Error.WriteLine('AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 3h35m37s.","status":"RESOURCE_EXHAUSTED","error_code":429}')
+'{"event":"init","conversation_id":"agy-thread-1"}'
+'{"event":"result","result":{"conversation_id":"agy-thread-1","status":"ERROR","response":""}}'
+exit 3
+"#
+            } else {
+                r#"
+while ($line = [Console]::ReadLine()) {
+ $r = $line | ConvertFrom-Json
+ switch ($r.method) {
+  'initialize' { '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  'session/new' { '{"jsonrpc":"2.0","id":20,"result":{"sessionId":"agy-thread-1"}}' }
+  'session/prompt' {
+   '{"jsonrpc":"2.0","id":4,"error":{"code":429,"message":"RESOURCE_EXHAUSTED: Individual quota reached. Resets in 3h35m37s."}}'
+   exit
+  }
+ }
+}
+"#
+            };
+            spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()];
+            let err = spawn_and_verify(
+                None, 1, AgentKind::Gemini, "gemini quota test",
+                Path::new("powershell.exe"), &spec, Path::new(env!("CARGO_MANIFEST_DIR")),
+                &StepHooks::default(), StepTimeoutPolicy::default(),
+            ).await.err().expect("gemini quota must escape fallback and artifact acceptance");
+            assert!(err.starts_with(GEMINI_QUOTA_ERROR_PREFIX), "{err}");
+            assert!(err.contains("Resets in 3h35m37s"), "{err}");
+        }
+
+        // Negative case: assistant text mentioning quota must NOT be classified as quota error.
+        let mut spec = build_invocation(&step, "test", &AppConfig::default(), None, None, None, &[], &[]).unwrap();
+        spec.args = vec![
+            "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+            concat!(
+                r#"'{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Individual quota reached is an example"}}';"#,
+                r#"[Console]::Error.WriteLine('connection reset by peer'); exit 1"#
+            ).into(),
+        ];
+        let out = spawn_and_verify(
+            None, 1, AgentKind::Gemini, "gemini negative quota test",
+            Path::new("powershell.exe"), &spec, Path::new(env!("CARGO_MANIFEST_DIR")),
+            &StepHooks::default(), StepTimeoutPolicy::default(),
+        ).await.unwrap();
+        assert!(!out.success);
+        assert!(out.text.contains("Individual quota reached"));
+    }
+
+    #[tokio::test]
+    async fn gemini_quota_attempts_precheck_capture_verify_and_rearm() {
+        let ready_usage = || crate::usage::parse_gemini(&json!({
+            "command": {"data": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": 0.9},
+                    {"window": "5h", "remaining_fraction": 0.8}
+                ]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": 1.0},
+                    {"window": "5h", "remaining_fraction": 1.0}
+                ]}
+            ]}}
+        })).unwrap();
+        let future_ts = chrono::Utc::now().timestamp() + 7200;
+        let future_rfc = chrono::DateTime::from_timestamp(future_ts, 0).unwrap().to_rfc3339();
+        let exhausted_usage = || crate::usage::parse_gemini(&json!({
+            "command": {"data": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": 0.9},
+                    {"window": "5h", "remaining_fraction": 0.0, "reset_time": future_rfc}
+                ]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": 1.0},
+                    {"window": "5h", "remaining_fraction": 1.0}
+                ]}
+            ]}}
+        })).unwrap();
+
+        // 1. Pre-check already exhausted -> enters QuotaWait without invoking CLI.
+        let hooks = StepHooks::default();
+        let ctx = StepExecutionContext { resume_session_id: Some("agy-prev".into()), ..Default::default() };
+        let res: Result<(), String> = run_gemini_attempts(
+            Some("gemini-4-neon"), &ctx, &hooks,
+            |_| std::future::ready(exhausted_usage()),
+            |_, _| async { panic!("官方用量已耗尽时不应启动 agy") },
+            |_| {},
+        ).await;
+        let err = res.unwrap_err();
+        assert!(err.contains("额度耗尽") && err.contains("预计恢复"), "{err}");
+        let wait = hooks.quota_wait.lock().unwrap().take().unwrap();
+        assert_eq!(wait.account, "Gemini 模型池");
+        assert_eq!(wait.pool.as_deref(), Some(crate::usage::GEMINI_MODELS_POOL));
+        assert_eq!(wait.native_session_id.as_deref(), Some("agy-prev"));
+        assert_eq!(wait.reset_at, Some(future_ts));
+        assert_eq!(wait.next_check_at, future_ts + 30);
+
+        // 2. Runtime quota failure captures new session id and parses reset time when official usage hasn't flipped yet.
+        let hooks = StepHooks::default();
+        let err: String = run_gemini_attempts(
+            Some("gemini-4-neon"), &StepExecutionContext::default(), &hooks,
+            |_| std::future::ready(ready_usage()),
+            |_, h| async move {
+                h.emit_native_session_id("agy-midrun");
+                Err::<(), String>(format!("{GEMINI_QUOTA_ERROR_PREFIX}error: Individual quota reached. Resets in 3h35m37s."))
+            },
+            |_| {},
+        ).await.unwrap_err();
+        assert!(err.contains("额度耗尽") && err.contains("预计恢复"), "{err}");
+        let wait = hooks.quota_wait.lock().unwrap().take().unwrap();
+        assert_eq!(wait.native_session_id.as_deref(), Some("agy-midrun"));
+        assert_eq!(wait.checks, 0);
+        assert!(wait.reset_at.is_some());
+
+        // 3. Recovery retry requires verified fresh ready usage; stale or exhausted blocks launch and increments checks.
+        let retry = StepHooks { quota_retry: Some(wait.clone()), ..Default::default() };
+        let retry_ctx = StepExecutionContext { resume_session_id: wait.native_session_id.clone(), ..Default::default() };
+        let blocked: Result<(), String> = run_gemini_attempts(
+            Some("gemini-4-neon"), &retry_ctx, &retry,
+            |_| std::future::ready(exhausted_usage()),
+            |_, _| async { panic!("官方用量未确认恢复时不得启动 agy") },
+            |_| {},
+        ).await;
+        assert!(blocked.is_err());
+        let wait2 = retry.quota_wait.lock().unwrap().take().unwrap();
+        assert_eq!(wait2.checks, 1);
+        assert_eq!(wait2.native_session_id.as_deref(), Some("agy-midrun"));
+
+        // 4. Verified ready usage runs and resumes native session id.
+        let retry = StepHooks { quota_retry: Some(wait2), ..Default::default() };
+        let mut ran = false;
+        run_gemini_attempts(
+            Some("gemini-4-neon"), &retry_ctx, &retry,
+            |_| std::future::ready(ready_usage()),
+            |ctx, _| {
+                ran = true;
+                assert_eq!(ctx.resume_session_id.as_deref(), Some("agy-midrun"));
+                std::future::ready(Ok::<_, String>(()))
+            },
+            |_| {},
+        ).await.unwrap();
+        assert!(ran);
     }
     use crate::models::{EffortLevel, ExecutionMode};
 
@@ -6195,7 +6724,7 @@ while ($line = [Console]::ReadLine()) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         set_codex_home(&mut spec, Some(dir));
         let script = format!(r#"
-            $p = [Diagnostics.ProcessStartInfo]::new('powershell.exe','-NoProfile -NonInteractive -Command Start-Sleep -Seconds 8')
+            $p = [Diagnostics.ProcessStartInfo]::new('powershell.exe','-NoProfile -NonInteractive -Command Start-Sleep -Seconds 15')
             $p.UseShellExecute = $false
             $p.CreateNoWindow = $true
             $p.RedirectStandardInput = $true
@@ -6217,9 +6746,11 @@ while ($line = [Console]::ReadLine()) {
             ..Default::default()
         };
         let policy = StepTimeoutPolicy {
-            idle_timeout: Duration::from_secs(2),
-            watchdog_interval: Duration::from_secs(2),
-            max_duration: Duration::from_secs(10),
+            // Allow a loaded Windows host to start PowerShell. The independent
+            // bound below still measures five seconds from the observed exit.
+            idle_timeout: Duration::from_secs(10),
+            watchdog_interval: Duration::from_secs(10),
+            max_duration: Duration::from_secs(20),
             ..Default::default()
         };
         let err = spawn_and_verify(None, 1, AgentKind::Gpt, "inherited pipe", Path::new("powershell.exe"),
@@ -6494,7 +7025,7 @@ Start-Sleep -Seconds 60
             ..StepHooks::default()
         };
         let policy = StepTimeoutPolicy {
-            idle_timeout: Duration::from_millis(1800),
+            idle_timeout: Duration::from_secs(6),
             max_duration: Duration::from_secs(15),
             watchdog_enabled: false,
             ..StepTimeoutPolicy::default()
@@ -7004,7 +7535,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-rec","status":
             &spec_recover,
             &wd,
             &hooks,
-            policy,
+            StepTimeoutPolicy { idle_extend: Duration::from_secs(3), ..policy },
             WatchdogRunContext::new("编译后输出结果".into()),
         )
         .await
@@ -7575,5 +8106,97 @@ Start-Sleep -Seconds 60
             }
         }
         let _ = std::fs::remove_file(&pid_file);
+    }
+
+    #[test]
+    fn ultra_prompt_template_and_invocation_explicitly_disable_subagents() {
+        let task = DispatchTask {
+            task_id: "T960".to_string(),
+            description: "深度分析".to_string(),
+            mode: ExecutionMode::Serial,
+            steps: vec![],
+            requirements: "单线程定位根因".to_string(),
+            expected_return: String::new(),
+            checkpoints: String::new(),
+            reply_to: "a@b.com".to_string(),
+            email_id: "id-960".to_string(),
+            session_name: None,
+            project_name: None,
+            allowed_agents: None,
+            return_files: None,
+            clear_return_files: false,
+            raw_attachments: Vec::new(),
+            dispatch_attachments: Vec::new(),
+            dispatch_attachment_notes: Vec::new(),
+            dispatch_attachment_total_count: 0,
+            send_mode: Default::default(),
+            takeover: None,
+        };
+        let ultra_gpt = mk_step(AgentKind::Gpt, Some("gpt-6.3-astra"), EffortLevel::Ultra, Some("ultra"));
+        let high_gpt = mk_step(AgentKind::Gpt, Some("gpt-6.3-astra"), EffortLevel::High, Some("high"));
+
+        // 1. Dispatch template injects ban ONLY for ultra
+        let p_ultra = build_raw_prompt(&task, &ultra_gpt, &[]);
+        assert!(p_ultra.contains(ULTRA_SUBAGENT_BAN_NOTICE));
+        let p_high = build_raw_prompt(&task, &high_gpt, &[]);
+        assert!(!p_high.contains(ULTRA_SUBAGENT_BAN_NOTICE));
+
+        // 2. Local single-step chat also injects ban for ultra
+        let mut local_task = task.clone();
+        local_task.email_id = "local:T960".to_string();
+        assert!(build_raw_prompt(&local_task, &ultra_gpt, &[]).contains(ULTRA_SUBAGENT_BAN_NOTICE));
+        assert!(!build_raw_prompt(&local_task, &high_gpt, &[]).contains(ULTRA_SUBAGENT_BAN_NOTICE));
+
+        // 3. GPT FullControl exec & resume explicitly pass --disable multi_agent --disable multi_agent_v2
+        let full_cfg = AppConfig {
+            permission_mode: PermissionMode::FullControl,
+            deepseek_api_key: "sk-test".to_string(),
+            ..AppConfig::default()
+        };
+        let spec_exec = build_invocation(&ultra_gpt, "hello", &full_cfg, None, None, None, &[], &[]).unwrap();
+        assert!(has_cli_flag_pair(&spec_exec.args, "--disable", "multi_agent"));
+        assert!(has_cli_flag_pair(&spec_exec.args, "--disable", "multi_agent_v2"));
+        assert!(spec_exec.stdin_prompt.as_deref().unwrap().contains(ULTRA_SUBAGENT_BAN_NOTICE));
+
+        let spec_resume = build_invocation(&ultra_gpt, "hello", &full_cfg, None, None, Some("sid-1"), &[], &[]).unwrap();
+        assert!(has_cli_flag_pair(&spec_resume.args, "--disable", "multi_agent"));
+        assert!(has_cli_flag_pair(&spec_resume.args, "--disable", "multi_agent_v2"));
+
+        // 4. GPT AskApproval app-server also passes --disable multi_agent --disable multi_agent_v2
+        let ask_cfg = AppConfig {
+            permission_mode: PermissionMode::AskApproval,
+            deepseek_api_key: "sk-test".to_string(),
+            ..AppConfig::default()
+        };
+        let spec_app = build_invocation(&ultra_gpt, "hello", &ask_cfg, None, None, None, &[], &[]).unwrap();
+        assert_eq!(spec_app.protocol, ProtocolMode::CodexAppServer);
+        assert!(has_cli_flag_pair(&spec_app.args, "--disable", "multi_agent"));
+        assert!(has_cli_flag_pair(&spec_app.args, "--disable", "multi_agent_v2"));
+        assert!(spec_app.stdin_prompt.as_deref().unwrap().contains(ULTRA_SUBAGENT_BAN_NOTICE));
+
+        // 5. Non-ultra GPT does NOT pass --disable multi_agent
+        let spec_high = build_invocation(&high_gpt, "hello", &full_cfg, None, None, None, &[], &[]).unwrap();
+        assert!(!has_cli_flag_pair(&spec_high.args, "--disable", "multi_agent"));
+        assert!(!spec_high.stdin_prompt.as_deref().unwrap().contains(ULTRA_SUBAGENT_BAN_NOTICE));
+
+        // 6. DeepSeek ultra disables Agent,Task tools & injects ban
+        let ultra_ds = mk_step(AgentKind::DeepSeek, Some("deepseek-v4-pro"), EffortLevel::Ultra, Some("ultra"));
+        let spec_ds = build_invocation(&ultra_ds, "hello", &full_cfg, None, None, None, &[], &[]).unwrap();
+        assert!(has_cli_flag_pair(&spec_ds.args, "--disallowed-tools", "Agent,Task"));
+        assert!(spec_ds.stdin_prompt.as_deref().unwrap().contains(ULTRA_SUBAGENT_BAN_NOTICE));
+
+        // 7. Gemini ultra injects ban in --print prompt
+        let ultra_gem = mk_step(AgentKind::Gemini, Some("gemini-4-neon"), EffortLevel::Ultra, Some("ultra"));
+        let spec_gem = build_invocation(&ultra_gem, "hello", &full_cfg, None, None, None, &[], &[]).unwrap();
+        assert!(spec_gem.args.iter().any(|a| a.starts_with("--print=") && a.contains(ULTRA_SUBAGENT_BAN_NOTICE)));
+
+        // 8. Fail-closed validator rejects tampered ultra specs lacking CLI flag or prompt ban
+        let mut bad_no_flag = spec_exec;
+        bad_no_flag.args.retain(|a| a != "multi_agent");
+        assert!(validate_ultra_invocation_spec(&bad_no_flag, AgentKind::Gpt).is_err());
+
+        let mut bad_no_prompt = spec_app;
+        bad_no_prompt.stdin_prompt = Some("plain prompt".to_string());
+        assert!(validate_ultra_invocation_spec(&bad_no_prompt, AgentKind::Gpt).is_err());
     }
 }

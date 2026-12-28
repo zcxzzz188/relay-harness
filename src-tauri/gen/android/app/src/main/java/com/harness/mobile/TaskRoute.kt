@@ -34,7 +34,7 @@ internal fun controlRoute(operation: String, id: String, key: String, revision: 
     if (operation == "account-change" || operation == "model-change") {
         require(revision.matches(Regex("[0-9a-f]{64}")))
         if (operation == "model-change") {
-            require(id in listOf("GPT", "Gemini", "DeepSeek"))
+            require(id in listOf("GPT", "Gemini"))
             return "models/$id"
         }
         require(id.matches(Regex("[0-9a-f]{64}")))

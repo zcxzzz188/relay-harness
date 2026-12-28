@@ -339,7 +339,7 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
                         if (recovering) throw LinkError("verify_later")
                         val args = invoke.getArgs().getJSONObject("query")
                         checkRemoteBody(args.optString("operation"), args.optString("payload"))
-                        args.toString().toByteArray()
+                        args
                     } else null
                     val session = remote ?: RemotePair()
                     val data = try {
@@ -356,9 +356,10 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
                                 { candidate.save(JSONObject(String(it, Charsets.UTF_8))) },
                                 { vault.save(candidate.read()); candidate.clear() }, keep = true)
                         } else if (query == null) {
-                            session.call(if (action == "unlink") 9 else 8, byteArrayOf(), active)
+                            session.call(if (action == "unlink") 9 else 8, byteArrayOf(), current = active)
                         } else null
-                        if (query == null) meta else session.call(7, query, active)
+                        if (query == null) meta else
+                            session.call(7, query.toString().toByteArray(), query.optString("operation"), active)
                     } catch (e: LinkError) {
                         remoteLimit.record(e)
                         if (active() && e.state == "revoked" && !candidate.exists()) vault.clear()
@@ -375,7 +376,7 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
                     } else finish(invoke, result("online").apply { put("meta", JSONObject(String(data, Charsets.UTF_8))) })
                     return@execute
                 }
-                val link = DesktopLink(stored, protocol)
+                val link = DesktopLink(stored, protocol, invoke.getArgs().getJSONObject("hello").toString())
                 current = link
                 if (!foreground || start != generation) throw LinkError("offline")
                 if (link.local && Build.VERSION.SDK_INT >= 37 &&

@@ -50,10 +50,10 @@ class TaskRouteTest {
         for (page in listOf("accounts", "models", "overview")) assertEquals(page, controlRoute(page,"","",""))
         assertEquals("accounts/usage-refresh",controlRoute("usage-refresh","",key,""))
         assertEquals("accounts/codex/$id",controlRoute("account-change",id,key,id))
-        for (name in listOf("Gemini","GPT","DeepSeek")) {
+        for (name in listOf("Gemini","GPT")) {
             assertEquals("models/$name",controlRoute("model-change",name,key,id))
         }
-        for (path in listOf("../devices","Gemini/login","GPT?x","codex","")) {
+        for (path in listOf("DeepSeek","../devices","Gemini/login","GPT?x","codex","")) {
             assertThrows(IllegalArgumentException::class.java) { controlRoute("model-change",path,key,id) }
             assertThrows(IllegalArgumentException::class.java) { controlRoute("account-change",path,key,id) }
         }

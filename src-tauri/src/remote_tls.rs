@@ -237,38 +237,52 @@ impl Pipe {
         Ok(out)
     }
     pub(crate) fn read(&mut self) -> Result<Option<(Message, Vec<u8>)>> {
-        if self.plain.len() < 4 {
-            return Ok(None);
+        // Extensions consume sequence numbers but never reach pairing or RPC.
+        // Drain once, leaving a partial frame for the next TLS record.
+        let mut consumed = 0;
+        let mut result = None;
+        while self.plain.len() - consumed >= 4 {
+            let pending = &self.plain[consumed..];
+            let len = u32::from_be_bytes(pending[..4].try_into().unwrap()) as usize;
+            if !(2..=MAX_REMAINING).contains(&len) {
+                return Err(INVALID);
+            }
+            if pending.len() < len + 4 {
+                break;
+            }
+            let (m, b) = Message::decode(&pending[..len + 4]).map_err(|_| INVALID)?;
+            if len + 4 > MAX_CONTROL_FRAME
+                && !matches!(
+                    m,
+                    Message::Req(_) | Message::Res(_) | Message::Ignored { request: true, .. }
+                )
+            {
+                return Err(INVALID);
+            }
+            let seq = match &m {
+                Message::Req(r) => r.seq,
+                Message::Res(r) => r.seq,
+                Message::PairBegin(c)
+                | Message::PairPending(c)
+                | Message::PairGrant(c)
+                | Message::Activate(c)
+                | Message::Active(c)
+                | Message::Ignored { control: c, .. }
+                | Message::Close(c) => c.seq,
+                _ => return Err(INVALID),
+            };
+            if self.rx.checked_add(1) != Some(seq) {
+                return Err(INVALID);
+            }
+            self.rx = seq;
+            consumed += len + 4;
+            if !matches!(m, Message::Ignored { .. }) {
+                result = Some((m, b.to_vec()));
+                break;
+            }
         }
-        let len = u32::from_be_bytes(self.plain[..4].try_into().unwrap()) as usize;
-        if !(2..=MAX_REMAINING).contains(&len) {
-            return Err(INVALID);
-        }
-        if self.plain.len() < len + 4 {
-            return Ok(None);
-        }
-        let (m, b) = Message::decode(&self.plain[..len + 4]).map_err(|_| INVALID)?;
-        if len + 4 > MAX_CONTROL_FRAME && !matches!(m, Message::Req(_) | Message::Res(_)) {
-            return Err(INVALID);
-        }
-        let seq = match &m {
-            Message::Req(r) => r.seq,
-            Message::Res(r) => r.seq,
-            Message::PairBegin(c)
-            | Message::PairPending(c)
-            | Message::PairGrant(c)
-            | Message::Activate(c)
-            | Message::Active(c)
-            | Message::Close(c) => c.seq,
-            _ => return Err(INVALID),
-        };
-        if seq != self.rx + 1 {
-            return Err(INVALID);
-        }
-        self.rx = seq;
-        let body = b.to_vec();
-        self.plain.drain(..len + 4);
-        Ok(Some((m, body)))
+        self.plain.drain(..consumed);
+        Ok(result)
     }
     pub(crate) fn send(
         &mut self,
@@ -385,3 +399,62 @@ pub(crate) struct Active {
 }
 #[cfg(any(target_os = "android", debug_assertions, test))]
 pub(crate) mod phone;
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+    use crate::mobile_protocol::transport::Op;
+
+    fn frame(kind: &str, seq: u64, extra: &str, body: &[u8]) -> Vec<u8> {
+        let meta = format!(
+            r#"{{"type":"{kind}","v":{VERSION},"seq":{seq},"rid":"00112233445566778899aabbccddeeff"{extra}}}"#
+        );
+        let mut bytes = ((2 + meta.len() + body.len()) as u32)
+            .to_be_bytes()
+            .to_vec();
+        bytes.extend((meta.len() as u16).to_be_bytes());
+        bytes.extend(meta.as_bytes());
+        bytes.extend(body);
+        bytes
+    }
+
+    #[test]
+    fn pipe_consumes_extensions_before_a_known_request_and_fragmented_response() {
+        let mut pipe = Pipe::client(&"0".repeat(64)).unwrap();
+        let known = frame("REQ", 3, r#","op":"tasks""#, b"request");
+        // Even an embedded valid frame in the ignored body is never routed.
+        pipe.plain.extend(frame("FUTURE", 1, "", &known));
+        pipe.plain
+            .extend(frame("REQ", 2, r#","op":"new-op""#, &known));
+        pipe.plain.extend(known);
+        pipe.plain.extend(frame("FUTURE", 4, "", &[]));
+        let response = frame("RES", 5, r#","status":200"#, b"response");
+        pipe.plain.extend(&response[..7]);
+        let (message, body) = pipe.read().unwrap().unwrap();
+        assert!(matches!(message, Message::Req(req) if req.op == Op::Tasks && req.seq == 3));
+        assert_eq!(body, b"request");
+        assert!(pipe.read().unwrap().is_none());
+        assert_eq!(pipe.rx, 4);
+        pipe.plain.extend(&response[7..]);
+        let (message, body) = pipe.read().unwrap().unwrap();
+        assert!(matches!(message, Message::Res(res) if res.seq == 5));
+        assert_eq!(body, b"response");
+        assert!(pipe.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn pipe_rejects_invalid_extensions_and_malformed_known_operations() {
+        let event = frame("FUTURE", 1, "", &[]);
+        for bad in [
+            frame("FUTURE", 2, "", &[]),
+            [event.as_slice(), event.as_slice()].concat(),
+            frame("FUTURE", 1, "", &[0; MAX_CONTROL_FRAME]),
+            frame("REQ", 1, r#","op":"tasks","headers":{"Host":"bad"}"#, &[]),
+            frame("REQ", 1, r#","op":"interrupt","params":[]"#, &[]),
+        ] {
+            let mut pipe = Pipe::client(&"0".repeat(64)).unwrap();
+            pipe.plain = bad;
+            assert!(matches!(pipe.read(), Err(INVALID)));
+        }
+    }
+}

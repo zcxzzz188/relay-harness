@@ -27,7 +27,7 @@ impl Client {
     fn new() -> Self {
         let (mut desk, record) = paired();
         let phone = login(&mut desk, &record);
-        let device = desk.id.active.as_ref().unwrap().device.id.clone();
+        let device = desk.id.devices[0].device.id.clone();
         let mut hub = Hub::new(Ok(mem()));
         hub.remote = Some(desk);
         let mut state = SharedInner::default();
@@ -56,7 +56,7 @@ impl Client {
     }
     fn permissions(&self, scopes: &[&str]) {
         self.desk(|d| {
-            d.id.active.as_mut().unwrap().device.permissions =
+            d.id.devices[0].device.permissions =
                 scopes.iter().map(|s| s.to_string()).collect()
         });
     }
@@ -73,7 +73,7 @@ impl Client {
             d.receive(&mem(), &wire[..n]).unwrap();
             wire = &wire[n..];
         }
-        (epoch, d.business.take(), std::mem::take(&mut d.out))
+        (epoch, d.business.pop_front(), std::mem::take(&mut d.out))
     }
     async fn frames(&mut self, q: &Value) -> Vec<Vec<u8>> {
         self.phone
@@ -199,6 +199,8 @@ pub(crate) async fn workspace_desktop_roundtrip(controller: crate::runner::AppCo
     assert_eq!(cfg.gmail_app_password, "unused");
     let models = workspace_value(&mut c, json!({"cmd":"get_model_settings","refresh":false})).await;
     assert!(models["capabilities"].is_array());
+    assert!(models["capabilities"].as_array().unwrap().iter().all(|cap| cap["agent"] != "DeepSeek"));
+    assert!(models["selections"].get("DeepSeek").is_none());
     let status = workspace_value(&mut c, json!({"cmd":"mobile_access","command":{"action":"status"}})).await;
     assert!(status["can_manage"].is_boolean());
     let snap = workspace_value(&mut c, json!({"cmd":"add_project","path":std::env::temp_dir(),"name":"项目"})).await;
@@ -227,7 +229,10 @@ pub(crate) async fn workspace_desktop_roundtrip(controller: crate::runner::AppCo
     let large = std::path::Path::new(saved).with_file_name("large.bin");
     std::fs::write(&large, vec![255; 360003]).unwrap();
     let open = workspace_query(json!({"cmd":"open_attachment","filePath":large}));
-    c.desk(|d| d.rates.3 = 90);
+    c.desk(|d| {
+        let route = d.id.devices[0].route_id.clone();
+        d.route_rates.insert(route, (Instant::now(), 0, 90));
+    });
     let page = c.page(open.clone()).await;
     assert_eq!(page["data"]["more"], true);
     assert_eq!(page["data"]["workspace"].as_str().unwrap().len(), 480000);
@@ -326,7 +331,7 @@ async fn remote_reads_match_local_routes_and_private_receipts() {
     // Same synthetic state and device namespace, separate local credentials.
     let mut local = Hub::new(Ok(mem()));
     let mut identity = Identity::new(Ipv4Addr::LOCALHOST, "127.0.0.1".into()).unwrap();
-    identity.device = Some(c.desk(|d| d.id.active.as_ref().unwrap().device.clone()));
+    identity.devices.push(c.desk(|d| d.id.devices[0].device.clone()));
     local.id = Some(identity);
     local.task_source = Arc::downgrade(&c.source);
     local.accounts = c.pool.0.clone();
@@ -469,7 +474,10 @@ async fn remote_token_expiry_and_shared_rate_limit() {
             .expires = now()
     });
     assert_eq!(c.page(json!({})).await["data"]["items"][0]["task"], "T103");
-    c.desk(|d| d.rates.1 = 90);
+    c.desk(|d| {
+        let route = d.id.devices[0].route_id.clone();
+        d.route_rates.insert(route, (Instant::now(), 90, 0));
+    });
     c.denied(json!({}), "429:60").await;
     let event = c.desk(|d| {
         d.lost(CH).unwrap();
@@ -490,7 +498,7 @@ async fn remote_downgrade_revoke_and_stale_channel_suppress_reads() {
         phone.command(7, b"{}").unwrap();
         let request = phone.drain().unwrap();
         next.receive(&mem(), &request).unwrap();
-        let call = next.business.take().unwrap();
+        let call = next.business.pop_front().unwrap();
         let service = {
             let mut hub = Hub::new(Ok(mem()));
             hub.remote = Some(next);
@@ -513,7 +521,7 @@ async fn remote_downgrade_revoke_and_stale_channel_suppress_reads() {
         ack(desk);
         desk.receive(&mem(), &request).unwrap();
         pop(desk, Kind::Close);
-        assert!(desk.business.is_none());
+        assert!(desk.business.is_empty());
     }
     c.phone.command(7, b"{}").unwrap();
     let (epoch, call, _) = c.input();
@@ -729,7 +737,18 @@ async fn continue_once(op: &str) {
     let id = r["data"]["id"].as_str().unwrap();
     let pause = c.action(id, "pause").await;
     assert_eq!(c.page(pause).await["data"]["state"], "done");
-    let q = c.action(id, op).await;
+    let q = if op == "resume" {
+        // A pre-upgrade client can still retry resume by revision, although
+        // the serial task detail now offers takeover as its single entry.
+        let r = c.page(json!({"id":id})).await["data"].clone();
+        let visible = r["actions"].as_array().unwrap();
+        assert_eq!(r["mode"], "串行");
+        assert!(visible.contains(&json!("takeover")));
+        assert!(!visible.contains(&json!("resume")));
+        change(op, id, r["revision"].as_str().unwrap(), json!({"expected":r["expected"],"batch":id}))
+    } else {
+        c.action(id, op).await
+    };
     let key = q["key"].as_str().unwrap().to_string();
     c.once(q, "accepted").await;
     let old = jobs.try_recv().unwrap();
@@ -939,13 +958,14 @@ async fn remote_expired_writes_and_unlink_do_not_retry() {
     c.desk(|d| {
         d.receive(&mem(), &request).unwrap();
         let lost = pop(d, Kind::Data);
-        assert!(!d.can_send(&lost, None));
-        assert!(d.can_send(&lost, d.unlink_reply));
-        assert!(d.id.active.is_none() && d.peers.is_empty());
+        let empty = HashSet::new();
+        assert!(!d.can_send(&lost, &empty));
+        assert!(d.can_send(&lost, &d.unlink_replies));
+        assert!(d.id.devices.is_empty() && d.peers.is_empty());
         ack(d);
         d.receive(&mem(), &request).unwrap();
         pop(d, Kind::Close);
-        assert!(d.out.is_empty() && d.id.active.is_none());
+        assert!(d.out.is_empty() && d.id.devices.is_empty());
     });
 }
 
@@ -968,21 +988,22 @@ fn remote_identity_limits_and_unsent_reply_after_revocation() {
             d.flush(CH).unwrap();
             pop(d, Kind::Data);
             assert_eq!(d.peers[&CH].access.as_ref().unwrap().hash, hash);
-            assert!(d.id.active.is_some() && d.business.is_none());
+            assert!(!d.id.devices.is_empty() && d.business.is_empty());
         });
     }
     c.phone = c.desk(|d| login(d, &c.record));
     c.phone.command(8, b"").unwrap();
     let (_, _, mut out) = c.input();
     let meta = out.remove(0);
-    assert!(c.desk(|d| d.can_send(&meta, None)));
+    let empty = HashSet::new();
+    assert!(c.desk(|d| d.can_send(&meta, &empty)));
     c.service
         .manage(Manage::RemoteChange {
             device: c.device.clone(),
             scope: None,
         })
         .unwrap();
-    assert!(!c.desk(|d| d.can_send(&meta, None)));
+    assert!(!c.desk(|d| d.can_send(&meta, &empty)));
 }
 
 #[tokio::test]
@@ -1024,7 +1045,7 @@ async fn remote_receipt_lookup_is_scoped_to_the_original_device() {
     c.page(q.clone()).await;
     assert!(jobs.try_recv().is_ok());
     let (mut desk, record) = paired();
-    assert_ne!(desk.id.active.as_ref().unwrap().device.id, c.device);
+    assert_ne!(desk.id.devices[0].device.id, c.device);
     c.phone = login(&mut desk, &record);
     c.service.0.lock().unwrap().remote = Some(desk);
     c.denied(receipt(key), "404:60").await;
@@ -1069,20 +1090,17 @@ fn remote_version_denial_stops_before_business_and_preserves_binding() {
     let (mut d, record) = paired();
     for phase in [Op::Token, Op::Meta, Op::Unlink] {
         d.lost(CH).unwrap();
-        let b = d.id.active.clone().unwrap();
+        let b = d.id.devices[0].clone();
         let mut p = Phone::new(if phase == Op::Unlink { 3 } else { 2 }, &record).unwrap();
         connect(&mut d, &mut p, &b.route_id, b.device.expires);
         if phase != Op::Token {
             d.receive(&mem(), &p.drain().unwrap()).unwrap();
             assert_eq!(p.feed(&pop(&mut d, Kind::Data)).unwrap().0, 0);
         }
-        let wire = p.drain().unwrap();
-        let pipe = &mut d.peers.get_mut(&CH).unwrap().pipe;
-        pipe.feed(Outer::decode(&wire).unwrap().payload).unwrap();
-        let (Message::Req(mut r), body) = pipe.read().unwrap().unwrap() else {
-            panic!()
-        };
-        assert_eq!(r.op, phase);
+        let (mut r, body) = handshake_request(&mut d, &mut p, phase);
+        if phase == Op::Unlink {
+            assert_eq!(body.as_slice(), b"null");
+        }
         r.protocol_major = Some(PROTOCOL_MAJOR + 1);
         d.identity(&mem(), CH, r, &body).unwrap();
         d.flush(CH).unwrap();
@@ -1090,8 +1108,24 @@ fn remote_version_denial_stops_before_business_and_preserves_binding() {
             p.feed(&pop(&mut d, Kind::Data)),
             Err("incompatible")
         ));
-        assert!(p.drain().unwrap().is_empty() && d.business.is_none());
-        assert_eq!(d.id.active.as_ref().unwrap().device.id, b.device.id);
+        assert!(p.drain().unwrap().is_empty() && d.business.is_empty());
+        assert_eq!(d.id.devices[0].device.id, b.device.id);
+    }
+
+    // A previously authenticated channel must not bypass the major check.
+    let mut p = login(&mut d, &record);
+    for (op, query) in [(Op::Tasks, json!({})), (Op::Dispatch, dispatch())] {
+        p.command(7, &serde_json::to_vec(&query).unwrap()).unwrap();
+        let (mut req, body) = handshake_request(&mut d, &mut p, op);
+        req.protocol_major = Some(PROTOCOL_MAJOR + 1);
+        d.identity(&mem(), CH, req, &body).unwrap();
+        d.flush(CH).unwrap();
+        let Event(8, error) = p.feed(&pop(&mut d, Kind::Data)).unwrap() else {
+            panic!("incompatible business request was not rejected")
+        };
+        assert_eq!(error, b"426:60");
+        assert!(p.drain().unwrap().is_empty() && d.business.is_empty());
+        assert!(!d.id.devices.is_empty());
     }
 }
 
@@ -1115,9 +1149,42 @@ async fn linked_overview_is_read_only_and_preserves_four_accounts() {
 
 #[tokio::test]
 async fn linked_parallel_dispatch_progress_message_approval_and_interrupt() {
+    linked_task_actions(&["interrupt", "correct", "message", "approval", "pause"], false).await;
+}
+
+#[tokio::test]
+async fn legacy_meta_keeps_dispatch_tasks_interrupt_followups_and_overview() {
+    linked_task_actions(&["interrupt", "correct", "message"], true).await;
+}
+
+async fn linked_task_actions(operations: &[&str], legacy: bool) {
     use crate::{agent::StepCancelToken,runner::ActiveCancelEntry};
-    for op in ["interrupt","correct","message","approval","pause"] {
+    for &op in operations {
         let (mut c,jobs)=writes();
+        if legacy {
+            // Reconnect with the v1.0 META body. The three old feature names
+            // describe whole groups of operations, not a per-operation allowlist.
+            c.permissions(&["view", "tasks"]);
+            c.phone = c.desk(|d| {
+                d.lost(CH).unwrap();
+                let mut p = reconnect(d, &c.record, 2);
+                assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 0);
+                let (req, _) = handshake_request(d, &mut p, Op::Meta);
+                d.identity(&mem(), CH, req, b"null").unwrap();
+                d.flush(CH).unwrap();
+                let Event(5, data) = p.feed(&pop(d, Kind::Data)).unwrap() else {
+                    panic!("legacy META was refused")
+                };
+                let meta: Value = parse(&data).unwrap();
+                assert!(meta.get("protocol_minor").is_none());
+                assert_eq!(meta["features"], json!(["tasks", "task_control", "accounts"]));
+                assert_eq!(meta["permissions"], json!(["view", "tasks"]));
+                p
+            });
+            let quota = c.page(json!({"operation":"overview"})).await;
+            assert_eq!(quota["data"]["accounts"].as_array().unwrap().len(), 2);
+            assert!(c.page(json!({})).await["data"]["items"].is_array());
+        }
         let mut q=dispatch();
         let mut req:Value=serde_json::from_str(q["payload"].as_str().unwrap()).unwrap();
         req["mode"]=json!("Parallel");
@@ -1218,4 +1285,141 @@ async fn linked_files_are_bound_to_the_batch_and_offset() {
         invalid[field]=if field=="cursor"{json!("999999999")}else{json!("0".repeat(64))};
         c.denied(invalid,"404:60").await;
     }
+}
+
+fn second_phone(c: &Client) -> (Phone, String) {
+    const CH_B: Channel = [92; 16];
+    // Pair a second phone (emulator) while the first phone (real device) remains connected on CH.
+    c.desk(|d| {
+        let s = scan(d);
+        let mut p = Phone::new(0, &serde_json::to_vec(&s).unwrap()).unwrap();
+        let route = d.scan.as_ref().unwrap().route.clone();
+        let open_frame = frame(
+            Kind::Open,
+            CH_B,
+            &serde_json::to_vec(&json!({
+                "generation": d.id.generation,
+                "route_id": route,
+                "expires": d.scan.as_ref().unwrap().ticket.expires
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        d.receive(&mem(), &open_frame).unwrap();
+        assert_eq!(p.feed(&frame(Kind::Ready, CH_B, b"{}").unwrap()).unwrap().0, 1);
+        d.receive(&mem(), &p.drain().unwrap()).unwrap();
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 0);
+        d.receive(&mem(), &p.drain().unwrap()).unwrap();
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 2);
+        let check = d.scan.as_ref().unwrap().pending.as_ref().unwrap();
+        let (req, code) = (check.request.clone(), check.code.clone());
+        d.decide(&mem(), &req, &code, true, true, false).unwrap();
+        ack(d);
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 3);
+        p.saved().unwrap();
+        d.receive(&mem(), &p.drain().unwrap()).unwrap();
+        ack(d);
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 4);
+        p.saved().unwrap();
+        d.receive(&mem(), &p.drain().unwrap()).unwrap();
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 0);
+        d.receive(&mem(), &p.drain().unwrap()).unwrap();
+        assert_eq!(p.feed(&pop(d, Kind::Data)).unwrap().0, 5);
+        let id_b = d.id.devices[1].device.id.clone();
+        (p, id_b)
+    })
+}
+
+#[tokio::test]
+async fn remote_tasks_and_workspace_use_one_budget_per_route_and_isolate_bad_responses() {
+    let mut c = Client::new();
+    let (mut phone_b, _) = second_phone(&c);
+    let batch = c.source.lock().unwrap().persisted.tasks[0].batches[0].id.clone();
+    let workspace = workspace_query(json!({"cmd":"task_logs","batch":batch}));
+    // Start a fresh minute after pairing, then exhaust both budgets through TLS and Axum.
+    c.desk(|d| d.route_rates.clear());
+    for (q, limit) in [(json!({}), 90), (workspace, 600)] {
+        for _ in 0..limit {
+            c.page(q.clone()).await;
+        }
+        c.denied(q.clone(), "429:60").await;
+        std::mem::swap(&mut c.phone, &mut phone_b);
+        c.page(q).await;
+        std::mem::swap(&mut c.phone, &mut phone_b);
+    }
+
+    let generation = c.desk(|d| {
+        d.route_rates.clear();
+        d.id.generation
+    });
+    c.phone.command(7, b"{}").unwrap();
+    let (epoch, call, mut frames) = c.input();
+    let mut call = call.unwrap();
+    // Inject a response encoder failure after accepting a valid request.
+    call.request.rid.clear();
+    assert!(call.append_reply(&c.service, epoch, generation, &mut frames).await.unwrap().is_none());
+    assert_eq!(frames, vec![frame(Kind::Close, CH, b"{}").unwrap()]);
+    c.desk(|d| assert!(d.connected && !d.peers.contains_key(&CH)));
+    c.phone = phone_b;
+    c.page(json!({})).await;
+}
+
+#[tokio::test]
+async fn remote_multi_device_concurrent_business_and_isolated_revocation() {
+    let (mut c, jobs) = writes();
+    let (mut phone_b, id_b) = second_phone(&c);
+
+    // Helper to execute one command on phone B.
+    let run_b = |phone_b: &mut Phone, service: &MobileAccess, q: &Value| {
+        phone_b.command(7, &serde_json::to_vec(q).unwrap()).unwrap();
+        let bytes = phone_b.drain().unwrap();
+        let mut h = service.0.lock().unwrap();
+        let epoch = h.epoch;
+        let d = h.remote.as_mut().unwrap();
+        let mut wire = &bytes[..];
+        while !wire.is_empty() {
+            let n = 22 + u32::from_be_bytes(wire[18..22].try_into().unwrap()) as usize;
+            d.receive(&mem(), &wire[..n]).unwrap();
+            wire = &wire[n..];
+        }
+        (epoch, d.business.pop_front())
+    };
+
+    // Device A dispatches job A; Device B dispatches job B concurrently on the same desktop.
+    let qa = dispatch();
+    let key_a = qa["key"].as_str().unwrap().to_string();
+    assert_eq!(c.page(qa).await["data"]["state"], "accepted");
+    let job_a = jobs.try_recv().unwrap();
+
+    let qb = dispatch();
+    let key_b = qb["key"].as_str().unwrap().to_string();
+    let (epoch_b, call_b) = run_b(&mut phone_b, &c.service, &qb);
+    let reply_b = call_b.unwrap().run(&c.service, epoch_b).await.unwrap();
+    let Event(7, page_b_bytes) = phone_b.feed(&reply_b.concat()).unwrap() else { panic!() };
+    assert_eq!(parse::<Value>(&page_b_bytes).unwrap()["data"]["state"], "accepted");
+    let job_b = jobs.try_recv().unwrap();
+
+    // Receipt isolation: Device A cannot view Device B's receipt and vice versa.
+    c.denied(receipt(&key_b), "404:60").await;
+    let (epoch_b, call_b) = run_b(&mut phone_b, &c.service, &receipt(&key_a));
+    let reply_b = call_b.unwrap().run(&c.service, epoch_b).await.unwrap();
+    let Event(8, err_b) = phone_b.feed(&reply_b.concat()).unwrap() else { panic!() };
+    assert_eq!(err_b, b"404:60");
+
+    // Revoking Device A invalidates job A only; Device B keeps working and claims job B.
+    c.service
+        .manage(Manage::RemoteChange {
+            device: c.device.clone(),
+            scope: None,
+        })
+        .unwrap();
+    c.desk(ack);
+    assert!(!c.claim(&job_a));
+    assert!(c.claim(&job_b));
+
+    let (epoch_b, call_b) = run_b(&mut phone_b, &c.service, &receipt(&key_b));
+    let reply_b = call_b.unwrap().run(&c.service, epoch_b).await.unwrap();
+    let Event(7, done_b) = phone_b.feed(&reply_b.concat()).unwrap() else { panic!() };
+    assert_eq!(parse::<Value>(&done_b).unwrap()["data"]["state"], "done");
+    assert_eq!(c.service.0.lock().unwrap().remote.as_ref().unwrap().id.devices[0].device.id, id_b);
 }

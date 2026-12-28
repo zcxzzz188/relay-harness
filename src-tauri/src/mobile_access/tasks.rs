@@ -626,7 +626,7 @@ fn rows<'a>(db: &'a PersistedState, queue: &'a [Waiting], live: &'a [LiveStepRun
                                 "第 {n} 步 · {} · {}",
                                 p.failed_agent.display_name(),
                                 if quota.is_some() {
-                                    "额度不足"
+                                    "额度耗尽"
                                 } else {
                                     match p.pause_reason {
                                         PauseReason::StepFailed
@@ -799,12 +799,14 @@ pub(super) fn read(
         } else {
             let mut item=row.view(cfg, project(row.session), true);
             if let Some(record)=row.record.filter(|r|r.batches.last().is_some_and(|b|b.id==id)) {
+                let can_dispatch=item["allowed"].as_array().is_some_and(|agents| !agents.is_empty());
                 let actions=item["actions"].as_array_mut()?;
                 match runner::mobile::validate_target(db,row.session,record) {
-                    Ok(_) => {
+                    Ok(_) if can_dispatch => {
                         actions.push(json!("message"));
                         if row.status=="running" && !row.runs.is_empty(){actions.push(json!("correct"));}
                     }
+                    Ok(_) => {}
                     Err(error) => {
                         actions.retain(|v|v=="interrupt");
                         if item["note"]=="" {item["note"]=json!(error)}

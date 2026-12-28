@@ -14,6 +14,8 @@ use tauri::Manager;
 )]
 pub(super) enum Command {
     GetSnapshot,
+    BrowseProjects { path: String },
+    SyncUsage,
     Dispatch { key: String, payload: String },
     OpenAttachment { file_path: String },
     TaskLogs {
@@ -105,21 +107,106 @@ pub(super) enum Command {
     },
 }
 
+fn checked_directory(path: &std::path::Path) -> Result<(), &'static str> {
+    let meta = path.symlink_metadata().map_err(|_| "目录不存在或无访问权限")?;
+    #[cfg(windows)]
+    if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
+        return Err("不能使用链接目录");
+    }
+    if !meta.is_dir() { return Err("请选择本机目录"); }
+    if crate::runner::mobile::is_harness_root(path) { return Err("禁止访问 Harness 源码目录"); }
+    Ok(())
+}
+
+fn local_folder(raw: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::{Component, Path};
+    let path = Path::new(raw.trim());
+    let invalid = "请选择本机绝对目录，不能使用上级路径或链接";
+    if !path.is_absolute() || path.components().any(|part| match part {
+        Component::ParentDir => true,
+        Component::Normal(name) => {
+            let s = name.to_string_lossy();
+            s.contains(':') || s.eq_ignore_ascii_case(".codex") || s.ends_with([' ', '.'])
+        }
+        #[cfg(windows)]
+        Component::Prefix(pre) => !matches!(pre.kind(), std::path::Prefix::Disk(_)),
+        _ => false,
+    }) { return Err(invalid.into()); }
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        checked_directory(ancestor)?;
+    }
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let resolved = path.canonicalize().map_err(|_| invalid)?;
+    if repo.canonicalize().is_ok_and(|r| resolved.starts_with(r)) {
+        return Err("禁止访问 Harness 源码目录".into());
+    }
+    Ok(path.components().collect())
+}
+
+fn project_allowed(path: &std::path::Path) -> bool {
+    let project = Project {
+        path: path.to_string_lossy().into_owned(), name: String::new(),
+        id: String::new(), created_at: String::new(),
+    };
+    crate::runner::mobile::project_root(&project).is_some()
+}
+
+fn browse_projects(raw: &str) -> Result<Value, String> {
+    if raw.is_empty() {
+        #[cfg(windows)]
+        let folders: Vec<_> = ('A'..='Z').map(|d| format!("{d}:\\"))
+            .filter(|d| std::path::Path::new(d).is_dir()).collect();
+        #[cfg(not(windows))]
+        let folders = ["/"];
+        return Ok(json!({"folders":folders,"selectable":false}));
+    }
+    let path = local_folder(raw)?;
+    // The parent was validated once. Revalidate the whole path on navigation or add.
+    let repo=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut folders = Vec::new();
+    for entry in path.read_dir().map_err(|_| "没有访问该文件夹的权限")?.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if let Some(name) = entry.path().to_str() {
+                let leaf=entry.file_name();
+                let leaf=leaf.to_string_lossy();
+                if !leaf.starts_with('.') && !leaf.ends_with([' ','.']) && !leaf.contains(':')
+                    && !name.eq_ignore_ascii_case(&repo.to_string_lossy()) && checked_directory(&entry.path()).is_ok() {
+                    folders.push(name.to_owned());
+                }
+            }
+        }
+    }
+    folders.sort_unstable();
+    Ok(json!({"folders":folders,"parent":path.parent().unwrap_or(std::path::Path::new("")),
+        "selectable":project_allowed(&path)}))
+}
+
+fn usage_result(pool:Result<(),String>, gemini:&crate::usage::Usage) -> Result<Value,String> {
+    match (pool.is_err(), gemini.error.is_some()) {
+        (false,false) => Ok(Value::Null),
+        (true,false) => Err("Codex 官方用量同步失败".into()),
+        (false,true) => Err("Gemini 官方用量同步失败".into()),
+        (true,true) => Err("Codex 和 Gemini 官方用量同步失败".into()),
+    }
+}
+
+fn phone_models(payload:&mut ModelSettingsPayload) {
+    payload.capabilities.retain(|cap| cap.agent != AgentKind::DeepSeek);
+    payload.selections.remove("DeepSeek");
+}
+
 const MASK: &str = "••••••••";
 fn protect(cfg: &mut AppConfig) {
-    for secret in [&mut cfg.gmail_app_password, &mut cfg.deepseek_api_key] {
-        if !secret.is_empty() {
-            *secret = MASK.into();
-        }
+    cfg.deepseek_api_key.clear();
+    if !cfg.gmail_app_password.is_empty() {
+        cfg.gmail_app_password = MASK.into();
     }
 }
 fn preserve(cfg: &mut AppConfig, old: &AppConfig) {
     if cfg.gmail_app_password == MASK {
         cfg.gmail_app_password.clone_from(&old.gmail_app_password)
     }
-    if cfg.deepseek_api_key == MASK {
-        cfg.deepseek_api_key.clone_from(&old.deepseek_api_key)
-    }
+    cfg.deepseek_api_key.clone_from(&old.deepseek_api_key);
 }
 
 fn merge_config(mut config: AppConfig, old: &AppConfig, fields: Option<Vec<String>>) -> Result<AppConfig, String> {
@@ -184,7 +271,7 @@ impl Command {
                     | Manage::RemotePair
                     | Manage::RemoteDecide { .. },
             } => &["tasks", "accounts"],
-            GetSnapshot | GetSessionMessages { .. } | ReadAttachmentDataUrl { .. } | OpenAttachment { .. } | TaskLogs { .. } => &["view"],
+            SyncUsage | GetSnapshot | GetSessionMessages { .. } | ReadAttachmentDataUrl { .. } | OpenAttachment { .. } | TaskLogs { .. } => &["view"],
             SaveSettings { .. }
             | GetModelSettings { .. }
             | SaveModelSettings { .. }
@@ -247,20 +334,38 @@ impl Command {
         Ok(match self {
             TaskLogs { .. } | GetSnapshot | GetSessionMessages { .. } | Dispatch { .. } | OpenAttachment { .. } => unreachable!(),
             SaveSettings { config, fields } => snap(c.edit_config(|old| merge_config(config, old, fields))?),
-            GetModelSettings { refresh } => json!(c.get_model_settings(refresh).await),
+            GetModelSettings { refresh } => {
+                let mut payload = c.get_model_settings(refresh).await;
+                phone_models(&mut payload);
+                if let Some(state) = source.upgrade() {
+                    if let Ok(g) = state.lock() {
+                        for cap in &mut payload.capabilities {
+                            if let Some(note) = &mut cap.note {
+                                *note = tasks::clean(&g.config, note);
+                            }
+                        }
+                    }
+                }
+                json!(payload)
+            }
             SaveModelSettings {
                 revision,
                 selections,
                 semantic_router,
                 watchdog_enabled,
                 llm_parser_fallback_enabled,
-            } => json!(c.save_model_settings(
-                &revision,
-                selections,
-                semantic_router,
-                watchdog_enabled,
-                llm_parser_fallback_enabled
-            )?),
+            } => {
+                if selections.contains_key("DeepSeek") { return Err("DeepSeek 在线调用已停用".into()); }
+                let mut saved = c.save_model_settings(
+                    &revision,
+                    selections,
+                    semantic_router,
+                    watchdog_enabled,
+                    llm_parser_fallback_enabled,
+                )?;
+                phone_models(&mut saved.payload);
+                json!(saved)
+            }
             CodexAccountPool {
                 action,
                 refresh,
@@ -274,7 +379,18 @@ impl Command {
                 Value::Null
             }
             ProbeCodexAccount { name } => json!(desktop::probe_codex_account(c, name).await?),
-            AddProject { path, name } => snap(c.add_project(path, name)?),
+            SyncUsage => {
+                let store = crate::codex_accounts::AccountStore::current();
+                let (pool, gemini) = tokio::join!(store.refresh_usage(true), crate::usage::refresh_gemini(true));
+                usage_result(pool,&gemini)?
+            }
+            BrowseProjects { path } => tokio::task::spawn_blocking(move || browse_projects(&path))
+                .await.map_err(|_| "无法读取电脑目录")??,
+            AddProject { path, name } => {
+                let dir = local_folder(&path)?;
+                if !project_allowed(&dir) { return Err("不能把 Harness 或受保护目录添加为项目".into()); }
+                snap(c.add_project(dir.to_string_lossy().into_owned(), name)?)
+            },
             RenameProject { project_id, name } => snap(c.rename_project(&project_id, name)?),
             DeleteProject { project_id } => snap(c.delete_project(&project_id)?),
             SetSessionProject {
@@ -320,15 +436,8 @@ impl Command {
                 task_id,
                 cancel,
             } => snap(c.stop_quota_recovery(&session_id, &task_id, cancel)?),
-            TakeoverPausedTask {
-                session_id,
-                task_id,
-                target,
-                agent,
-                model_override,
-                effort_override,
-                extra_instruction,
-            } => snap(c.takeover_paused_task(
+            TakeoverPausedTask { agent: AgentKind::DeepSeek, .. } => return Err("DeepSeek 在线调用已停用".into()),
+            TakeoverPausedTask {session_id,task_id,target,agent,model_override,effort_override,extra_instruction} => snap(c.takeover_paused_task(
                 session_id,
                 task_id,
                 target,
@@ -470,13 +579,39 @@ mod tests {
         let mut edit = old.clone();
         protect(&mut edit);
         assert_eq!(edit.gmail_app_password, MASK);
-        edit.deepseek_api_key.clear();
+        assert!(edit.deepseek_api_key.is_empty());
         edit.done_recipients = Some(vec!["a@b.co".into(), "c@d.co".into()]);
         preserve(&mut edit, &old);
         assert_eq!(edit.gmail_app_password, "password");
-        assert!(edit.deepseek_api_key.is_empty());
+        assert_eq!(edit.deepseek_api_key,"key");
         assert_eq!(edit.done_recipients.unwrap().len(), 2);
     }
+    #[test]
+    fn usage_failure_is_reported_without_provider_details() {
+        let mut u=crate::usage::parse_gemini(&json!({"command":{"data":{"groups":[
+            {"name":"Gemini","buckets":[{"window":"weekly","remaining_fraction":0.5}]}]}}})).unwrap();
+        assert!(usage_result(Ok(()),&u).is_ok());
+        assert!(usage_result(Err("private".into()),&u).unwrap_err().contains("Codex"));
+        u.error=Some("private".into());
+        assert_eq!(usage_result(Ok(()),&u).unwrap_err(),"Gemini 官方用量同步失败");
+        assert_eq!(usage_result(Err("private".into()),&u).unwrap_err(),"Codex 和 Gemini 官方用量同步失败");
+    }
+
+    #[test]
+    fn folder_browser_and_refresh_scopes() {
+        let view = vec!["view".to_owned()];
+        assert_eq!(Command::BrowseProjects {path:String::new()}.scopes(&view), &["tasks"]);
+        assert_eq!(Command::SyncUsage.scopes(&view), &["view"]);
+        assert!(!browse_projects("").unwrap()["selectable"].as_bool().unwrap());
+        assert!(local_folder(env!("CARGO_MANIFEST_DIR")).is_err());
+        let subdir=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert!(subdir.ancestors().any(crate::runner::mobile::is_harness_root));
+        assert!(local_folder(subdir.to_str().unwrap()).unwrap_err().contains("Harness"));
+        assert!(local_folder("../").is_err());
+        assert!(local_folder(&format!("{}/../", env!("CARGO_MANIFEST_DIR"))).is_err());
+        assert!(local_folder(std::env::temp_dir().to_str().unwrap()).is_ok());
+    }
+
     #[test]
     fn permission_save_keeps_concurrent_desktop_changes() {
         let old = AppConfig { gmail_account: "new@example.org".into(), poll_interval_secs: 77, ..Default::default() };

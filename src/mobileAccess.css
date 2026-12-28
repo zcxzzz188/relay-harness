@@ -11,3 +11,7 @@
 .phone-row button:disabled { cursor: default; opacity: .6; }
 .phone-qr { text-align: center; margin-top: 12px; }
 .phone-qr canvas { max-width: 100%; height: auto; image-rendering: pixelated; }
+.phone-devices { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+.phone-device { padding: 10px 12px; border: 1px solid #97a6bb55; border-radius: 8px; }
+.phone-device > p:first-child { margin-top: 0; }
+.phone-device > p:last-child { margin-bottom: 0; }

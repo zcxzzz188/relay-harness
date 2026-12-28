@@ -1,4 +1,11 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(desktop_assets)");
+    if !matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("android" | "ios")) {
+        println!("cargo:rerun-if-changed=../dist/index.html");
+        if std::path::Path::new("../dist/index.html").is_file() {
+            println!("cargo:rustc-cfg=desktop_assets");
+        }
+    }
     assert!(
         std::env::var("PROFILE").as_deref() != Ok("release")
             || std::env::var_os("CARGO_FEATURE_CUSTOM_PROTOCOL").is_some(),

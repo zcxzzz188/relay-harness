@@ -2,12 +2,15 @@
 //! authenticated business calls leave the lock to enter the shared router.
 use super::*;
 use crate::{
-    mobile_protocol::transport::{Kind, Message, Op, Outer, Response, MAX_DATA},
+    mobile_protocol::{
+        transport::{Kind, Message, Op, Outer, Response, MAX_DATA},
+        ClientHello, PROTOCOL_MINOR,
+    },
     remote_tls as tls,
 };
 use futures_util::{SinkExt, StreamExt};
 use relay::{Role, Signer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use storage::{Binding, RemoteId, Store};
 use subtle::ConstantTimeEq;
 use tokio_tungstenite::tungstenite::Message as Ws;
@@ -39,6 +42,8 @@ struct Snapshot<'a> {
     activating: Option<Route<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     device: Option<Route<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    devices: Option<Vec<Route<'a>>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,15 +69,14 @@ impl Session {
         let desk = hub.remote.as_ref()?;
         let peer = desk.peers.get(&self.ch)?;
         let a = peer.access.as_ref()?;
-        let b = desk.id.active.as_ref()?;
+        let b = desk.id.devices.iter().find(|b| {
+            !b.route_id.is_empty() && b.route_id == peer.route && b.device.id == a.device
+        })?;
         // Granting tasks cannot authorize an already received write.
         (desk.connected
             && desk.id.enabled
             && desk.id.cert_expires > now()
-            && desk.acknowledged_device.as_ref() == Some(&peer.route)
-            && !peer.route.is_empty()
-            && peer.route == b.route_id
-            && b.device.id == a.device
+            && desk.acknowledged_devices.contains(&peer.route)
             && b.device.expires > now()
             && b.device.id == self.grant.id
             && b.device.retains(&self.grant.permissions)
@@ -89,6 +93,36 @@ struct Business {
     body: Vec<u8>,
 }
 impl Business {
+    async fn append_reply(
+        self,
+        service: &MobileAccess,
+        epoch: ServiceEpoch,
+        generation: u64,
+        batch: &mut Vec<Vec<u8>>,
+    ) -> Result<Option<(usize, usize, Session)>> {
+        match self.run(service, epoch).await {
+            Ok(frames) if frames.is_empty() => Ok(None),
+            Ok(frames) => {
+                let start = batch.len();
+                batch.extend(frames);
+                Ok(Some((start, batch.len(), self.session)))
+            }
+            Err(_) => {
+                // A broken TLS writer belongs to this peer only. Never close a
+                // replacement channel on a later desktop connection.
+                let mut hub = service.0.lock().map_err(|_| OFFLINE)?;
+                if hub.epoch == epoch && self.session.device(&hub).is_some() {
+                    if let Some(desk) = hub.remote.as_mut().filter(|d| d.id.generation == generation) {
+                        let ch = self.session.ch;
+                        desk.lost(ch)?;
+                        batch.push(frame(Kind::Close, ch, b"{}")?);
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
     async fn run(&self, service: &MobileAccess, epoch: ServiceEpoch) -> Result<Vec<Vec<u8>>> {
         let (status, etag, retry_after, bytes) = server::remote_call(
             service,
@@ -159,19 +193,22 @@ pub(super) struct Desk {
     task_source: std::sync::Weak<Mutex<crate::runner::SharedInner>>,
     pub id: RemoteId,
     pub(super) app: axum::Router,
-    business: Option<Business>,
-    unlink_reply: Option<Channel>,
+    business: VecDeque<Business>,
+    unlink_replies: HashSet<Channel>,
     connected: bool,
     revision: u64,
-    // A disconnected peer can remove a queued ACTIVE response. The newly
+    // A disconnected peer can remove a queued ACTIVE response. Each newly
     // committed route still needs its own ACK before any token may be issued.
-    acknowledged_device: Option<String>,
+    acknowledged_devices: HashSet<String>,
+    acknowledged_activating: Option<String>,
+    deferred_routes: usize,
     registering: Option<Registration>,
     scan: Option<ScanSlot>,
     deadline: Option<Instant>,
     peers: HashMap<Channel, Peer>,
     out: Vec<Vec<u8>>,
-    rates: (Instant, u32, u32, u32),
+    pair_rates: (Instant, u32),
+    route_rates: HashMap<String, (Instant, u32, u32)>,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 fn eq(a: &str, b: &str) -> bool {
@@ -193,7 +230,8 @@ fn frame(kind: Kind, channel_id: Channel, payload: &[u8]) -> Result<Vec<u8>> {
     .map_err(|_| INVALID.into())
 }
 impl Desk {
-    pub fn new(id: RemoteId) -> Self {
+    pub fn new(mut id: RemoteId) -> Self {
+        id.normalize(now());
         let deadline = id.candidate.as_ref().map(|c| {
             let remaining = (c.activate_by - now()).clamp(0, WINDOW.as_secs() as i64);
             Instant::now() + Duration::from_secs(remaining as u64)
@@ -202,17 +240,20 @@ impl Desk {
             id,
             task_source: std::sync::Weak::new(),
             app: server::routes(),
-            business: None,
-            unlink_reply: None,
+            business: VecDeque::new(),
+            unlink_replies: HashSet::new(),
             connected: false,
             revision: 0,
-            acknowledged_device: None,
+            acknowledged_devices: HashSet::new(),
+            acknowledged_activating: None,
+            deferred_routes: 0,
             registering: None,
             scan: None,
             deadline,
             peers: HashMap::new(),
             out: vec![],
-            rates: (Instant::now(), 0, 0, 0),
+            pair_rates: (Instant::now(), 0),
+            route_rates: HashMap::new(),
             notify: None,
         }
     }
@@ -234,30 +275,76 @@ impl Desk {
             )
             .map_err(|_| "路由签票失败".into())
     }
+    fn deferred_count(&self, wall: i64) -> usize {
+        let devices = self
+            .id
+            .devices
+            .iter()
+            .filter(|b| !b.route_id.is_empty() && !b.lifetime_fits(wall))
+            .count();
+        let activating = self.id.candidate.as_ref().is_some_and(|b| {
+            !b.lifetime_fits(wall) || !storage::pair_window_fits(b.activate_by, wall)
+        });
+        let scan = self
+            .scan
+            .as_ref()
+            .is_some_and(|s| !storage::pair_window_fits(s.ticket.expires, wall));
+        devices + usize::from(activating) + usize::from(scan)
+    }
+    pub(super) fn clock_warning(&self) -> Option<&'static str> {
+        (self.id.enabled && self.deferred_count(now()) > 0)
+            .then_some("部分远程路由的有效期超出中继限制，请校准电脑时间，原配对已保留")
+    }
     fn routes(&self) -> Snapshot<'_> {
+        self.routes_at(now())
+    }
+    fn routes_at(&self, wall: i64) -> Snapshot<'_> {
+        let mut seen = HashSet::new();
+        let mut ids = HashSet::new();
+        let active: Vec<Route<'_>> = self
+            .id
+            .devices
+            .iter()
+            .filter(|b| {
+                b.valid_route(wall)
+                    && !ids.contains(&b.device.id)
+                    && seen.insert(&b.route_id)
+                    && ids.insert(&b.device.id)
+            })
+            .take(MAX_DEVICES)
+            .map(|b| Route {
+                route_id: &b.route_id,
+                expires: b.device.expires,
+                until: None,
+            })
+            .collect();
+        // Keep the single-slot `device` wire shape when 0-1 phones are bound
+        // so rolling upgrades remain compatible with single-slot relays.
+        let (device, devices) = match active.len() {
+            0 => (None, None),
+            1 => (active.into_iter().next(), None),
+            _ => (None, Some(active)),
+        };
         Snapshot {
             generation: self.id.generation,
             revision: self.revision,
-            candidate: self.scan.as_ref().map(|s| Route {
+            candidate: self.scan.as_ref().filter(|s| {
+                !seen.contains(&s.route) && storage::pair_window_fits(s.ticket.expires, wall)
+            }).map(|s| Route {
                 route_id: &s.route,
                 expires: s.ticket.expires,
                 until: None,
             }),
-            activating: self.id.candidate.as_ref().map(|b| Route {
+            activating: self.id.candidate.as_ref().filter(|b| {
+                self.scan.is_none() && b.valid_candidate(wall)
+                    && !seen.contains(&b.route_id) && !ids.contains(&b.device.id)
+            }).map(|b| Route {
                 route_id: &b.route_id,
                 expires: b.device.expires,
                 until: Some(b.activate_by),
             }),
-            device: self
-                .id
-                .active
-                .as_ref()
-                .filter(|b| !b.route_id.is_empty())
-                .map(|b| Route {
-                    route_id: &b.route_id,
-                    expires: b.device.expires,
-                    until: None,
-                }),
+            device,
+            devices,
         }
     }
     fn register(&mut self, after: After) -> Result<()> {
@@ -265,7 +352,9 @@ impl Desk {
             return Err(OFFLINE.into());
         }
         self.revision += 1;
-        let bytes = serde_json::to_vec(&self.routes()).map_err(|_| INVALID)?;
+        let wall = now();
+        self.deferred_routes = self.deferred_count(wall);
+        let bytes = serde_json::to_vec(&self.routes_at(wall)).map_err(|_| INVALID)?;
         self.out.push(frame(Kind::Register, SLOTS, &bytes)?);
         self.registering = Some(Registration {
             bytes,
@@ -274,6 +363,24 @@ impl Desk {
             attempts: 1,
         });
         Ok(())
+    }
+    // A newer snapshot supersedes the bytes, not another phone's pending reply.
+    // scan() and activate() serialize the pairing stages, so only one can wait.
+    fn refresh_routes(&mut self) -> Result<()> {
+        if !self.connected {
+            return Ok(());
+        }
+        let after = match self.registering.take().map(|r| r.after) {
+            Some(after @ After::Qr(..)) if self.scan.is_some() => after,
+            Some(After::Grant(ch, rid, grant)) if self.peers.contains_key(&ch) => {
+                After::Grant(ch, rid, grant)
+            }
+            Some(After::Active(ch, rid, active)) if self.peers.contains_key(&ch) => {
+                After::Active(ch, rid, active)
+            }
+            _ => After::Ready,
+        };
+        self.register(after)
     }
     fn flush(&mut self, ch: Channel) -> Result<()> {
         let peer = self.peers.get_mut(&ch).ok_or(INVALID)?;
@@ -286,26 +393,46 @@ impl Desk {
         if !self.registering.as_ref().is_some_and(|r| r.bytes == b) {
             return Ok(());
         }
-        self.acknowledged_device = self.routes().device.map(|r| r.route_id.to_owned());
+        let routes = self.routes();
+        // The clock can change between REGISTER and READY. Never grant access
+        // to a route omitted from the acknowledged bytes.
+        if serde_json::to_vec(&routes).map_err(|_| INVALID)? != b {
+            return self.refresh_routes();
+        }
+        let scan_registered = routes.candidate.is_some();
+        let activating = routes.activating.map(|r| r.route_id.to_owned());
+        self.acknowledged_devices = routes
+            .device
+            .into_iter()
+            .chain(routes.devices.into_iter().flatten())
+            .map(|r| r.route_id.to_owned())
+            .collect();
+        self.acknowledged_activating = activating;
         if self.revision == 1 {
             storage::audit("remote_ready", None, 200);
         }
         match self.registering.take().unwrap().after {
             After::Ready => {}
             After::Qr(reply, image) => {
-                if reply.send(image).is_err() {
+                if !scan_registered {
+                    self.discard_scan();
+                } else if reply.send(image).is_err() {
                     self.scan = None;
                     self.register(After::Ready)?
                 }
             }
             After::Grant(ch, rid, g) => {
-                if let Some(p) = self.peers.get_mut(&ch) {
+                if let Some(p) = self.peers.get_mut(&ch).filter(|p| {
+                    self.acknowledged_activating.as_ref() == Some(&p.route)
+                }) {
                     p.pipe.send(&rid, Message::PairGrant, &g)?;
                     self.flush(ch)?;
                 }
             }
             After::Active(ch, rid, a) => {
-                if let Some(p) = self.peers.get_mut(&ch) {
+                if let Some(p) = self.peers.get_mut(&ch)
+                    .filter(|p| self.acknowledged_devices.contains(&p.route))
+                {
                     p.pipe.send(&rid, Message::Active, &a)?;
                     self.flush(ch)?;
                 }
@@ -320,6 +447,7 @@ impl Desk {
     }
     fn discard_scan(&mut self) {
         if let Some(s) = self.scan.take() {
+            self.route_rates.remove(&s.route);
             self.peers.retain(|_, p| p.route != s.route)
         }
     }
@@ -329,15 +457,16 @@ impl Desk {
             next.candidate = None;
             self.save(store, next)?;
             self.deadline = None;
+            self.route_rates.remove(&c.route_id);
             self.peers.retain(|_, p| p.route != c.route_id);
         }
         self.discard_scan();
-        if self.connected {
-            self.register(After::Ready)?
-        }
-        Ok(())
+        self.refresh_routes()
     }
     fn expire(&mut self, store: &Store, t: Instant, wall: i64) -> Result<()> {
+        self.route_rates.retain(|_, (start, _, _)| {
+            t.saturating_duration_since(*start) < Duration::from_secs(60)
+        });
         if wall >= self.id.cert_expires {
             return Err("远程证书已过期，请关闭并重新配对".into());
         }
@@ -353,31 +482,43 @@ impl Desk {
         if expired {
             self.cancel(store)?
         }
-        if self
-            .id
-            .active
-            .as_ref()
-            .is_some_and(|a| a.device.expires <= wall)
-        {
+        if self.id.devices.iter().any(|a| a.device.expires <= wall) {
             let mut next = self.id.clone();
-            let old = next.active.take().unwrap();
+            let mut expired_routes = HashSet::new();
+            let mut expired_ids = HashSet::new();
+            next.devices.retain(|a| {
+                if a.device.expires <= wall {
+                    if !a.route_id.is_empty() {
+                        expired_routes.insert(a.route_id.clone());
+                    }
+                    expired_ids.insert(a.device.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
             self.save(store, next)?;
-            self.peers.retain(|_, p| p.route != old.route_id);
-            if self.connected {
-                let after = self
-                    .registering
-                    .take()
-                    .map_or(After::Ready, |r| match r.after {
-                        After::Active(..) => After::Ready,
-                        other => other,
-                    });
-                self.register(after)?
+            for route in &expired_routes {
+                self.acknowledged_devices.remove(route);
+                self.route_rates.remove(route);
             }
+            self.peers.retain(|_, p| {
+                !expired_routes.contains(&p.route)
+                    && p.access
+                        .as_ref()
+                        .is_none_or(|a| !expired_ids.contains(&a.device))
+            });
+            self.refresh_routes()?;
         }
         Ok(())
     }
     fn tick(&mut self, store: &Store, t: Instant, wall: i64) -> Result<()> {
         self.expire(store, t, wall)?;
+        // Refresh before retrying any old bytes, including after clock correction.
+        if self.deferred_routes != self.deferred_count(wall) {
+            self.out.retain(|bytes| bytes[1] != Kind::Register as u8);
+            self.refresh_routes()?;
+        }
         if let Some(reg) = &mut self.registering {
             if t.saturating_duration_since(reg.sent) >= Duration::from_secs(2) {
                 if reg.attempts >= 4 {
@@ -390,11 +531,24 @@ impl Desk {
         }
         Ok(())
     }
+    fn check_capacity(&mut self, store: &Store) -> Result<()> {
+        // Retired bindings remain visible and occupy a slot until revoked or expired.
+        if self.id.devices.len() >= MAX_DEVICES {
+            if self.scan.is_some() || self.id.candidate.is_some() {
+                self.cancel(store)?;
+            }
+            return Err(format!(
+                "已达最多 {MAX_DEVICES} 台设备上限，请先撤销不再使用的设备"
+            ));
+        }
+        Ok(())
+    }
     fn scan(&mut self, store: &Store) -> Result<(tls::Scan, oneshot::Receiver<Value>)> {
         self.expire(store, Instant::now(), now())?;
         if !self.connected || self.revision == 0 || self.registering.is_some() {
             return Err(OFFLINE.into());
         }
+        self.check_capacity(store)?;
         let ticket = self.issue(Role::Candidate, now())?;
         let expires = ticket.expires;
         let scan = tls::Scan {
@@ -524,11 +678,12 @@ impl Desk {
                 Ok(())
             };
         }
-        let (channel, rid) = (p.channel, p.rid.clone());
+        let (channel, rid, name) = (p.channel, p.rid.clone(), p.name.clone());
         let t = now();
         if t >= s.ticket.expires || Instant::now() >= s.ticket.deadline {
             return Err(INVALID.into());
         }
+        self.check_capacity(store)?;
         let activate_by = t + WINDOW.as_secs() as i64;
         let ticket = self.issue(Role::Device, t)?;
         let expires = ticket.expires;
@@ -555,6 +710,7 @@ impl Desk {
             activate_by,
             device: Device {
                 id: grant.device_id.clone(),
+                name,
                 secret_hash: digest(&grant.credential),
                 permissions,
                 expires,
@@ -563,7 +719,9 @@ impl Desk {
         let deadline = Instant::now() + WINDOW;
         self.save(store, next)?;
         self.deadline = Some(deadline);
-        self.scan = None;
+        if let Some(scan) = self.scan.take() {
+            self.route_rates.remove(&scan.route);
+        }
         self.peers.get_mut(&channel).unwrap().route = ticket.id;
         self.register(After::Grant(channel, rid, grant))
     }
@@ -590,11 +748,11 @@ impl Desk {
         };
         if self
             .id
-            .active
-            .as_ref()
-            .is_some_and(|a| Self::proves(a, route, &proof))
+            .devices
+            .iter()
+            .any(|a| Self::proves(a, route, &proof))
         {
-            if self.registering.is_some() {
+            if !self.acknowledged_devices.contains(route) {
                 return Err(WAIT.into());
             }
             self.peers
@@ -604,26 +762,35 @@ impl Desk {
                 .send(&rid, Message::Active, &result)?;
             return Ok(());
         }
-        if self.registering.is_some()
+        // An unrelated revocation can have a newer snapshot in flight even
+        // after this phone received its grant. Supersede it with the promotion.
+        if self.acknowledged_activating.as_ref() != Some(route)
             || self.deadline.is_none_or(|t| t <= Instant::now())
             || !self
                 .id
                 .candidate
                 .as_ref()
-                .is_some_and(|c| c.activate_by > now() && Self::proves(c, route, &proof))
+                .is_some_and(|c| c.valid_candidate(now()) && Self::proves(c, route, &proof))
         {
             return Err(INVALID.into());
         }
+        self.check_capacity(store)?;
         let mut next = self.id.clone();
-        next.active = next.candidate.take();
+        let activated = next.candidate.take().unwrap();
+        let audited = activated.device.clone();
+        next.devices.push(activated);
         self.save(store, next)?;
         self.deadline = None;
-        self.peers.retain(|id, _| *id == ch);
-        storage::audit(
-            "remote_activate",
-            self.id.active.as_ref().map(|b| &b.device),
-            200,
-        );
+        let active_routes: HashSet<&str> = self
+            .id
+            .devices
+            .iter()
+            .filter(|b| !b.route_id.is_empty())
+            .map(|b| b.route_id.as_str())
+            .collect();
+        self.peers
+            .retain(|id, p| *id == ch || active_routes.contains(p.route.as_str()));
+        storage::audit("remote_activate", Some(&audited), 200);
         self.register(After::Active(ch, rid, result))
     }
     pub(super) fn grant_tasks(&mut self, store: &Store, device: &str) -> Result<()> {
@@ -631,19 +798,16 @@ impl Desk {
             return Err("远程访问未启用或证书已失效".into());
         }
         let mut next = self.id.clone();
-        next.active
-            .as_mut()
-            .filter(|b| !b.route_id.is_empty())
-            .ok_or("原授权已失效，请重新扫码配对")?
-            .device
-            .grant_tasks(device)?;
+        let target = next
+            .devices
+            .iter_mut()
+            .find(|b| b.device.id == device && !b.route_id.is_empty())
+            .ok_or("原授权已失效，请重新扫码配对")?;
+        target.device.grant_tasks(device)?;
+        let audited = target.device.clone();
         // The signed route and the device credential stay bound to this phone.
         self.save(store, next)?;
-        storage::audit(
-            "remote_grant_tasks",
-            self.id.active.as_ref().map(|b| &b.device),
-            200,
-        );
+        storage::audit("remote_grant_tasks", Some(&audited), 200);
         Ok(())
     }
 
@@ -655,11 +819,12 @@ impl Desk {
         unlink: bool,
     ) -> Result<()> {
         let mut next = self.id.clone();
-        let old = next
-            .active
-            .take()
-            .filter(|b| b.device.id == device)
+        let index = next
+            .devices
+            .iter()
+            .position(|b| b.device.id == device)
             .ok_or(INVALID)?;
+        let old = next.devices[index].clone();
         if let Some(scope) = scope {
             if !matches!(scope, "tasks" | "accounts")
                 || !old.device.permissions.iter().any(|s| s == scope)
@@ -670,14 +835,34 @@ impl Desk {
             reduced.device.permissions.retain(|s| s != scope);
             // Retire the signed route, even if the relay persists in forwarding it.
             reduced.route_id.clear();
-            next.active = Some(reduced);
+            next.devices[index] = reduced;
+        } else {
+            next.devices.remove(index);
         }
-        next.candidate = None;
         self.save(store, next)?;
-        self.peers.clear();
-        self.deadline = None;
-        self.scan = None;
-        self.out.retain(|bytes| bytes[1] != Kind::Data as u8);
+        if !old.route_id.is_empty() {
+            self.acknowledged_devices.remove(&old.route_id);
+            self.route_rates.remove(&old.route_id);
+        }
+        let mut removed = HashSet::new();
+        self.peers.retain(|ch, p| {
+            let matches_old = (!old.route_id.is_empty() && p.route == old.route_id)
+                || p.access.as_ref().is_some_and(|a| a.device == old.device.id);
+            if matches_old {
+                removed.insert(*ch);
+                false
+            } else {
+                true
+            }
+        });
+        self.business.retain(|b| !removed.contains(&b.session.ch));
+        self.out.retain(|bytes| {
+            if bytes[1] != Kind::Data as u8 {
+                return true;
+            }
+            let ch: Channel = bytes[2..18].try_into().unwrap();
+            !removed.contains(&ch)
+        });
         storage::audit(
             if unlink {
                 "remote_unlink"
@@ -689,10 +874,7 @@ impl Desk {
             Some(&old.device),
             200,
         );
-        if self.connected {
-            self.register(After::Ready)?
-        }
-        Ok(())
+        self.refresh_routes()
     }
     fn identity(
         &mut self,
@@ -701,18 +883,23 @@ impl Desk {
         r: crate::mobile_protocol::transport::Request,
         body: &[u8],
     ) -> Result<()> {
-        let peer = self.peers.get_mut(&ch).ok_or(INVALID)?;
+        let route = self.peers.get(&ch).ok_or(INVALID)?.route.clone();
         let b = self
             .id
-            .active
-            .as_ref()
-            .filter(|a| {
-                a.route_id == peer.route && !a.route_id.is_empty() && a.device.expires > now()
-            })
+            .devices
+            .iter()
+            .find(|a| a.route_id == route && !a.route_id.is_empty() && a.device.expires > now())
+            .cloned()
             .ok_or(INVALID)?;
-        if self.acknowledged_device.as_deref() != Some(&peer.route) {
+        if !self.acknowledged_devices.contains(&route) {
             return Err(WAIT.into());
         }
+        let rates = self
+            .route_rates
+            .get(&route)
+            .map(|(_, reqs, ws)| (*reqs, *ws))
+            .unwrap_or((0, 0));
+        let peer = self.peers.get_mut(&ch).ok_or(INVALID)?;
         let response = |status| {
             move |c: crate::mobile_protocol::transport::Control| {
                 Message::Res(Response {
@@ -725,7 +912,7 @@ impl Desk {
                 })
             }
         };
-        let limited = if r.op == Op::Workspace { self.rates.3 > 600 } else { self.rates.1 > 90 };
+        let limited = if r.op == Op::Workspace { rates.1 > 600 } else { rates.0 > 90 };
         if limited {
             peer.pipe.send_bytes(&r.rid, response(429), &[])?;
             return Ok(());
@@ -739,8 +926,13 @@ impl Desk {
                 peer.pipe.send_bytes(&r.rid, response(413), &[])?;
                 return Ok(());
             }
-            // Earlier v2 clients encoded the unit value on meta and unlink.
-            let data = if body == b"null" { &[][..] } else { body };
+            // META's optional hello belongs to the authenticated relay handshake,
+            // never to the HTTP GET. Validate all REQ fields through the same router.
+            let data = if r.op == Op::Meta || body == b"null" {
+                &[][..]
+            } else {
+                body
+            };
             if server::request_for(&r, data).is_err() {
                 peer.pipe.send_bytes(&r.rid, response(400), &[])?;
                 return Ok(());
@@ -751,7 +943,7 @@ impl Desk {
             return Ok(());
         }
         if r.op == Op::Token {
-            if !Self::proves(b, &peer.route, &parse(body)?) {
+            if !Self::proves(&b, &peer.route, &parse(body)?) {
                 peer.pipe.send(&r.rid, response(401), &())?;
                 return Ok(());
             }
@@ -765,7 +957,11 @@ impl Desk {
             peer.pipe.send(
                 &r.rid,
                 response(200),
-                &json!({"access_token":token,"expires_in":ACCESS_SECONDS}),
+                &json!({
+                    "access_token": token,
+                    "expires_in": ACCESS_SECONDS,
+                    "protocol_minor": PROTOCOL_MINOR
+                }),
             )?;
         } else if !peer.access.as_ref().is_some_and(|a| {
             a.device == b.device.id
@@ -778,26 +974,35 @@ impl Desk {
         }) {
             peer.pipe.send(&r.rid, response(401), &())?;
         } else if r.op == Op::Meta {
-            peer.pipe.send(
-                &r.rid,
-                response(200),
-                &DesktopMeta {
-                    alerts: if b.device.permissions.iter().any(|p| p == "view") {
-                        tasks::phone_alerts(&self.task_source)
-                    } else { None },
-                    desktop_version: env!("CARGO_PKG_VERSION").into(),
-                    protocol_major: PROTOCOL_MAJOR,
-                    instance_id: self.id.id.clone(),
-                    receipt_scope: Some(digest(&b.device.id)),
-                    permissions: b.device.permissions.clone(),
-                    features: vec!["tasks".into(), "task_control".into(), "accounts".into()],
-                },
-            )?;
+            // The v1.0 mobile client sent JSON null or an empty body.
+            let hello = if body.is_empty() || body == b"null" {
+                None
+            } else {
+                let Ok(hello) = parse::<ClientHello>(body) else {
+                    peer.pipe.send_bytes(&r.rid, response(400), &[])?;
+                    return Ok(());
+                };
+                Some(hello)
+            };
+            let meta = DesktopMeta {
+                alerts: tasks::phone_alerts(&self.task_source),
+                desktop_version: env!("CARGO_PKG_VERSION").into(),
+                protocol_major: PROTOCOL_MAJOR,
+                protocol_minor: 0,
+                instance_id: self.id.id.clone(),
+                receipt_scope: Some(digest(&b.device.id)),
+                permissions: b.device.permissions.clone(),
+                features: vec![],
+            };
+            match meta.negotiate(hello.as_ref()) {
+                Ok(meta) => peer.pipe.send(&r.rid, response(200), &meta)?,
+                Err(status) => peer.pipe.send_bytes(&r.rid, response(status), &[])?,
+            }
         } else if r.op != Op::Unlink {
-            if self.business.is_some() {
+            if self.business.iter().any(|item| item.session.ch == ch) {
                 return Err(INVALID.into());
             }
-            self.business = Some(Business {
+            self.business.push_back(Business {
                 session: Session {
                     ch,
                     hash: peer.access.as_ref().ok_or(INVALID)?.hash.clone(),
@@ -811,34 +1016,45 @@ impl Desk {
             let mut unlinked = self.peers.remove(&ch).unwrap();
             self.change(store, &device, None, true)?;
             unlinked.pipe.send_bytes(&r.rid, response(204), &[])?;
-            self.unlink_reply = Some(ch);
+            self.unlink_replies.insert(ch);
             self.out
                 .insert(0, frame(Kind::Data, ch, &unlinked.pipe.drain()?)?);
         }
         Ok(())
     }
     fn data(&mut self, store: &Store, ch: Channel, bytes: &[u8]) -> Result<()> {
-        let p = self.peers.get_mut(&ch).ok_or(INVALID)?;
-        p.pipe.feed(bytes)?;
-        if let Some((m, body)) = p.pipe.read()? {
-            if p.pipe.read()?.is_some() {
+        let (route, parsed) = {
+            let p = self.peers.get_mut(&ch).ok_or(INVALID)?;
+            p.pipe.feed(bytes)?;
+            let parsed = p.pipe.read()?;
+            if parsed.is_some() && p.pipe.read()?.is_some() {
                 return Err(INVALID.into());
             }
-            if self.rates.0.elapsed() >= Duration::from_secs(60) {
-                self.rates = (Instant::now(), 0, 0, 0)
+            (p.route.clone(), parsed)
+        };
+        if let Some((m, body)) = parsed {
+            let entry = self
+                .route_rates
+                .entry(route)
+                .or_insert_with(|| (Instant::now(), 0, 0));
+            if entry.0.elapsed() >= Duration::from_secs(60) {
+                *entry = (Instant::now(), 0, 0);
             }
             if matches!(&m, Message::Req(r) if r.op == Op::Workspace) {
-                self.rates.3 = self.rates.3.saturating_add(1);
+                entry.2 = entry.2.saturating_add(1);
             } else {
-                self.rates.1 = self.rates.1.saturating_add(1);
+                entry.1 = entry.1.saturating_add(1);
             }
-            if self.rates.1 > 90 && !matches!(m, Message::Req(_)) {
+            if entry.1 > 90 && !matches!(m, Message::Req(_)) {
                 return Err(INVALID.into());
             }
             match m {
                 Message::PairBegin(c) => {
-                    self.rates.2 += 1;
-                    if self.rates.2 > 6 {
+                    if self.pair_rates.0.elapsed() >= Duration::from_secs(60) {
+                        self.pair_rates = (Instant::now(), 0);
+                    }
+                    self.pair_rates.1 = self.pair_rates.1.saturating_add(1);
+                    if self.pair_rates.1 > 6 {
                         return Err(INVALID.into());
                     }
                     self.begin(ch, c.rid, parse(&body)?)?
@@ -855,6 +1071,7 @@ impl Desk {
     }
     fn lost(&mut self, ch: Channel) -> Result<()> {
         self.peers.remove(&ch);
+        self.business.retain(|b| b.session.ch != ch);
         // A relay can reuse a channel number. A queued reply belongs only to
         // the TLS session that initiated it, even while the route ACK is lost.
         if let Some(reg) = &mut self.registering {
@@ -875,21 +1092,25 @@ impl Desk {
     }
     fn receive(&mut self, store: &Store, bytes: &[u8]) -> Result<()> {
         self.expire(store, Instant::now(), now())?;
-        let f = Outer::decode(bytes).map_err(|_| INVALID)?;
+        let Some(f) = Outer::receive(bytes).map_err(|_| INVALID)? else {
+            return Ok(());
+        };
         let ch = f.channel_id;
         match f.kind {
             Kind::Ready if ch == SLOTS => self.ack(f.payload),
             Kind::Open => {
                 let o: Open = parse(f.payload)?;
                 let s = self.routes();
+                let allowed = [s.candidate, s.activating, s.device]
+                    .into_iter()
+                    .flatten()
+                    .chain(s.devices.into_iter().flatten())
+                    .any(|r| r.route_id == o.route_id && r.expires == o.expires);
                 if ch == SLOTS
                     || o.generation != self.id.generation
                     || self.peers.contains_key(&ch)
                     || self.peers.values().any(|p| p.route == o.route_id)
-                    || ![s.candidate, s.activating, s.device]
-                        .into_iter()
-                        .flatten()
-                        .any(|r| r.route_id == o.route_id && r.expires == o.expires)
+                    || !allowed
                 {
                     self.out.push(frame(Kind::Close, ch, b"{}")?);
                     self.lost(ch)?;
@@ -921,7 +1142,7 @@ impl Desk {
 impl Desk {
     // A queued identity reply may have waited for the relay's frame budget.
     // The empty unlink acknowledgment is the only reply to a removed peer.
-    fn can_send(&self, frame: &[u8], unlink: Option<Channel>) -> bool {
+    fn can_send(&self, frame: &[u8], unlink: &HashSet<Channel>) -> bool {
         if !self.connected || !self.id.enabled || self.id.cert_expires <= now() {
             return false;
         }
@@ -929,14 +1150,14 @@ impl Desk {
             return true;
         }
         let ch: Channel = frame[2..18].try_into().unwrap();
-        if unlink == Some(ch) {
+        if unlink.contains(&ch) {
             return true;
         }
         let Some(peer) = self.peers.get(&ch) else {
             return false;
         };
         peer.access.as_ref().is_none_or(|a| {
-            self.id.active.as_ref().is_some_and(|b| {
+            self.id.devices.iter().any(|b| {
                 b.device.id == a.device
                     && b.device.expires > now()
                     && b.route_id == peer.route
@@ -945,10 +1166,12 @@ impl Desk {
         })
     }
     fn disconnect(&mut self) {
-        self.business = None;
-        self.unlink_reply = None;
+        self.route_rates.clear();
+        self.business.clear();
+        self.unlink_replies.clear();
         self.connected = false;
-        self.acknowledged_device = None;
+        self.acknowledged_devices.clear();
+        self.acknowledged_activating = None;
         self.out.clear();
         self.scan = None;
         self.registering = None;
@@ -957,14 +1180,32 @@ impl Desk {
     }
     pub fn status(&self) -> Value {
         let check = self.scan.as_ref().and_then(|s| s.pending.as_ref());
+        let devices: Vec<Value> = self
+            .id
+            .devices
+            .iter()
+            .map(|b| {
+                let online = !b.route_id.is_empty()
+                    && self.peers.values().any(|p| p.route == b.route_id);
+                json!({
+                    "id": b.device.id,
+                    "name": b.device.name,
+                    "expires": b.device.expires,
+                    "permissions": b.device.permissions,
+                    "retired": b.route_id.is_empty(),
+                    "online": online,
+                })
+            })
+            .collect();
         json!({"enabled":self.id.enabled,"online":self.connected&&self.revision>0&&self.registering.is_none(),
             "relay_url":self.id.relay_url,"instance":&self.id.id,"room":self.id.room,
             "public_key":self.signer().map(|s|s.public_key()).ok(),"renew":self.id.cert_expires-now()<=30*86400,
             "ticket":self.scan.as_ref().map(|s|s.ticket.expires),
             "pending":check.map(|p|json!({"id":p.request,"name":p.name,"code":p.code})),
             "activating":self.id.candidate.is_some(),
-            "device":self.id.active.as_ref().map(|b|json!({"id":b.device.id,"expires":b.device.expires,
-                "permissions":b.device.permissions,"retired":b.route_id.is_empty()}))})
+            "max_devices":MAX_DEVICES,
+            "devices":devices,
+            "device":devices.last().cloned()})
     }
 }
 
@@ -1030,7 +1271,7 @@ impl Hub {
             }
             let mut id = RemoteId::new(url, host)?;
             if let Some(d) = &self.remote {
-                if d.id.active.is_some() {
+                if !d.id.devices.is_empty() {
                     return Err("更换身份前请先撤销设备".into());
                 }
                 if d.id.relay_url == id.relay_url {
@@ -1059,6 +1300,7 @@ impl Hub {
                 next.enabled = false;
                 next.candidate = None;
                 next.active = None;
+                next.devices.clear();
                 if let Err(e) = d.save(store, next) {
                     self.warning =
                         Some("本次远程连接已断开，未能保存关闭状态，重启前请重试".into());
@@ -1111,7 +1353,7 @@ async fn maintain_remote(
                 e.elapsed.as_millis()
             )),
         };
-        let Err(error) = result else { return };
+        let Err(mut error) = result else { return };
         {
             let Ok(mut h) = service.0.lock() else { return };
             if h.epoch != epoch {
@@ -1122,6 +1364,9 @@ async fn maintain_remote(
             };
             if d.revision > 0 && d.registering.is_none() {
                 delay = 1;
+            }
+            if d.registering.is_some() && d.routes().devices.is_some() {
+                error.push_str("。多设备登记未确认，请检查中继 Worker 是否已升级并支持 devices");
             }
             d.disconnect();
             h.warning = Some(error);
@@ -1160,7 +1405,7 @@ pub(super) async fn drive(
     let mut incoming: Option<axum::body::Bytes> = None;
     let mut sent = std::collections::VecDeque::new();
     loop {
-        let (mut batch, call, unlink) = {
+        let (mut batch, calls, unlinks) = {
             let mut hub = service.0.lock().map_err(|_| OFFLINE)?;
             if hub.epoch != epoch {
                 return Ok(());
@@ -1183,14 +1428,13 @@ pub(super) async fn drive(
             }
             (
                 std::mem::take(&mut desk.out),
-                desk.business.take(),
-                desk.unlink_reply.take(),
+                std::mem::take(&mut desk.business),
+                std::mem::take(&mut desk.unlink_replies),
             )
         };
-        let mut protected = None;
-        if let Some(call) = call {
-            protected = Some((batch.len(), call.session.clone()));
-            batch.extend(call.run(service, epoch).await?);
+        let mut protected: Vec<(usize, usize, Session)> = Vec::new();
+        for call in calls {
+            protected.extend(call.append_reply(service, epoch, generation, &mut batch).await?);
         }
         for (index, bytes) in batch.into_iter().enumerate() {
             // One maximum-size page spans more than the Room's 32 frames/s.
@@ -1206,14 +1450,16 @@ pub(super) async fn drive(
                 if !hub
                     .remote
                     .as_ref()
-                    .is_some_and(|d| d.can_send(&bytes, unlink))
+                    .is_some_and(|d| d.can_send(&bytes, &unlinks))
                 {
                     continue;
                 }
-                if protected.as_ref().is_some_and(|(start, session)| {
-                    index >= *start && session.device(&hub).is_none()
-                }) {
-                    break;
+                if protected
+                    .iter()
+                    .find(|(start, end, _)| index >= *start && index < *end)
+                    .is_some_and(|(_, _, session)| session.device(&hub).is_none())
+                {
+                    continue;
                 }
             }
             sent.push_back(tokio::time::Instant::now());

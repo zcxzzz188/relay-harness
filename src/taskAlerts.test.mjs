@@ -69,7 +69,7 @@ test("disabled switch clears badges and does not replay muted changes", () => {
 test("待补邮件重启去重、更新再提示、结案清除",()=>{
   const notice=row("x","rejected","deadbeef");
   const first=reconcile(null,[notice],true);
-  assert.equal(first.show[0][1],"Tx · 待补/未受理");
+  assert.equal(first.show[0][1],"Tx · 待补邮件 · 尚未执行");
   assert.deepEqual(reconcile(first.inbox,[notice],true).show,[]);
   assert.equal(reconcile(first.inbox,[{...notice,token:"abc"}],true).show.length,1);
   assert.deepEqual(reconcile(first.inbox,[],true).clear,["x"]);
