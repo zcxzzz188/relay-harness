@@ -36,8 +36,9 @@ private const val LOCAL = "android.permission.ACCESS_LOCAL_NETWORK"
     Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "alerts"),
     Permission(strings = [LOCAL], alias = "local")
 ])
-class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
-    private val alerts = TaskAlerts(screen)
+class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
+    @Volatile private var screen = initialScreen
+    private val alerts = TaskAlerts(initialScreen.applicationContext)
     private var recognizing = false
 
     @Command
@@ -165,7 +166,7 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
     @Volatile private var remote: RemotePair? = null
     private val remoteLimit = RemoteLimit()
     @Volatile private var progress = "pending"
-    private val worker = Executors.newSingleThreadExecutor()
+    @Volatile private var worker = Executors.newSingleThreadExecutor()
     private var scanner: Dialog? = null
     private var scanned: JSONObject? = null
     private var busy = false
@@ -469,6 +470,9 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
     }
 
     override fun onResume(activity: AppCompatActivity) {
+        // Tauri keeps the plugin across Activity recreation, including during boot.
+        screen = activity
+        if (worker.isShutdown) worker = Executors.newSingleThreadExecutor()
         foreground = true
         alerts.cancelJob()
     }
@@ -476,6 +480,8 @@ class ConnectionPlugin(private val screen: Activity) : Plugin(screen) {
     override fun onDestroy(activity: AppCompatActivity) {
         remote?.cancel()
         current?.cancel()
-        worker.shutdownNow()
+        // onStop queued the thread-local JNI session cleanup and may still owe
+        // the WebView a completion. Dropping that queue leaves busy latched.
+        if (!activity.isChangingConfigurations) worker.shutdown()
     }
 }
