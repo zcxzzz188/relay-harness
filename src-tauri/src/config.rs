@@ -315,18 +315,33 @@ pub fn save_config_to(path: &Path, config: &AppConfig) -> Result<(), String> {
     fs::write(path, json).map_err(|e| format!("写入配置文件失败: {e}"))
 }
 
+pub(crate) fn load_state_for_startup(writable: bool) -> (PersistedState, Option<String>) {
+    let path = state_path();
+    let (state, changed) = recover_state_from(&path);
+    let error = if writable && changed {
+        save_state_to(&path, &state).err().map(|e| format!("未能保存重启恢复状态，请核实进度。{e}"))
+    } else {
+        None
+    };
+    (state, error)
+}
+
+#[cfg(test)]
 pub fn load_state() -> PersistedState {
     load_state_from(&state_path())
 }
 
 pub fn load_state_from(path: &Path) -> PersistedState {
+    recover_state_from(path).0
+}
+
+fn recover_state_from(path: &Path) -> (PersistedState, bool) {
     let mut state: PersistedState = match fs::read_to_string(path) {
         Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
         Err(_) => PersistedState::default(),
     };
 
-    // Reset runtime-only running_count/queued_count on startup and clear dangling project references
-    let valid_project_ids: HashSet<String> = state.projects.iter().map(|p| p.id.clone()).collect();
+    // A missing project is still a binding. Never turn it into an unbound session.
     for s in &mut state.sessions {
         s.running_count = 0;
         s.queued_count = 0;
@@ -335,11 +350,6 @@ pub fn load_state_from(path: &Path) -> PersistedState {
         }
         if s.allowed_agents.is_empty() {
             s.allowed_agents = AgentKind::all();
-        }
-        if let Some(ref pid) = s.project_id {
-            if !valid_project_ids.contains(pid) {
-                s.project_id = None;
-            }
         }
     }
 
@@ -373,11 +383,8 @@ pub fn load_state_from(path: &Path) -> PersistedState {
     }
 
     reconcile_task_records(&mut state.tasks);
-    for record in &mut state.tasks {
-        crate::quota::on_restart(record);
-    }
-    crate::runner::mobile::on_restart(&mut state);
-    state
+    let changed = crate::runner::mobile::on_restart(&mut state);
+    (state, changed)
 }
 
 /// Older versions inserted the same task ID for every follow-up. Preserve the paused
@@ -396,6 +403,11 @@ pub fn reconcile_task_records(tasks: &mut Vec<crate::models::TaskRecord>) {
                 && record.paused_state.is_some()
             {
                 std::mem::swap(existing, &mut record);
+            }
+            for file in record.delivered_attachments {
+                if !existing.delivered_attachments.iter().any(|f| f.saved_path == file.saved_path) {
+                    existing.delivered_attachments.push(file);
+                }
             }
             existing.logs = logs;
         } else {
@@ -521,6 +533,7 @@ mod tests {
                 attachments: Vec::new(),
                 is_status: false,
                 process_events: vec![ProcessEvent {
+                    seq: None, thought_source: None, summary_line: None,
                     id: "e-1".to_string(),
                     kind: ProcessEventKind::Command,
                     title: "Ran command: python hello.py".to_string(),
@@ -531,6 +544,7 @@ mod tests {
                 }],
                 process_duration_secs: Some(2),
                 is_queued: false,
+                turn_meta: None,
             }],
             sessions: Vec::new(),
             projects: Vec::new(),

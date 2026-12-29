@@ -1,4 +1,4 @@
-export type ExecutionMode = "Serial" | "Parallel";
+export type ExecutionMode = "Serial" | "Parallel" | "Collab" | "Loop";
 export type AgentKind = "Gemini" | "Gpt" | "DeepSeek";
 export type DispatchTarget = "Auto" | AgentKind;
 export type ChatSender = "Me" | "Muse" | "Gemini" | "Gpt" | "DeepSeek";
@@ -16,7 +16,12 @@ export type TaskStatus =
 
 export type EffortLevel = "Ultra" | "Max" | "XHigh" | "High" | "Medium" | "Low";
 
+export type StepRole = "execute" | "review";
+export type ModelChoice = { model?: string | null; effort?: string | null };
+export type RoleChoices = Record<StepRole, ModelChoice & { agent: AgentKind }>;
+
 export interface TaskStep {
+  role?: StepRole;
   index: number;
   agent: AgentKind;
   instruction: string;
@@ -71,6 +76,9 @@ export interface PausedTaskState {
 }
 
 export interface ProcessEvent {
+  seq?: number;
+  thought_source?: "NativeThought" | "OfficialSummary" | "Commentary" | "UsageNotice";
+  summary_line?: string;
   id: string;
   kind: ProcessEventKind;
   title: string;
@@ -91,6 +99,8 @@ export interface PendingApproval {
 }
 
 export interface LiveStepRun {
+  turn_meta?: ChatMessage["turn_meta"];
+  target?: { id: string; revision: string; expected: number; live_key: string };
   run_id: string;
   session_id: string;
   task_id: string;
@@ -136,6 +146,14 @@ export interface TaskRecord {
 }
 
 export interface ChatMessage {
+  turn_meta?: {
+    loop_attempt?: { batch_id: string; round: number; max_rounds: number; phase_attempt_id: number };
+    superseded?: boolean;
+    step: number; role: StepRole; requested: string; mapped?: string | null;
+    group?: string; mode?: ExecutionMode; status?: "completed" | "failed" | "paused" | "stopped" | "running";
+    model?: string; reported_model?: string; reported_effort?: string;
+    review?: { verdict: string; reason: string; independence: string };
+  };
   id: string;
   sender: ChatSender;
   content: string;
@@ -153,7 +171,20 @@ export interface AgentNativeSession {
   last_synced_message_id?: string | null;
 }
 
+export type LoopAction = "resume" | "next" | "redo" | "pause" | "end";
+export interface ActiveLoop {
+  target: TaskRecord["target"];
+  phase: "Executing" | "Reviewing" | "EvaluatingVerdict" | "PausedPendingNextRound" |
+    "PausedUnclearVerdict" | "PausedQuotaWait" | "PausedUser" | "PausedError";
+  current_round: number;
+  max_rounds: number;
+  queued: boolean;
+  pending: number;
+}
+
 export interface Session {
+  active_loop?: ActiveLoop;
+  search_aliases?: string[];
   id: string;
   title: string;
   allowed_agents: AgentKind[];
@@ -162,6 +193,7 @@ export interface Session {
   message_edits: number;
   last_execution?: string | null;
   running_count: number;
+  route_key?: string;
   queued_count?: number;
   project_id?: string | null;
 }
@@ -190,6 +222,7 @@ export interface AgentCapability {
 }
 
 export interface AgentModelSelection {
+  role_defaults?: Partial<Record<StepRole, ModelChoice | null>>;
   model: string;
   effort: string;
   available_efforts: string[];

@@ -217,6 +217,7 @@ fn selection(
     Ok(HashMap::from([(
         agent.to_string(),
         AgentModelSelection {
+            role_defaults: None,
             model,
             effort: input.effort,
             available_efforts,

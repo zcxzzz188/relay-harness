@@ -388,6 +388,7 @@ mod tests {
                 process_events: Vec::new(),
                 process_duration_secs: None,
                 is_queued: false,
+                turn_meta: None,
             });
         }
         msgs.push(ChatMessage {
@@ -401,6 +402,7 @@ mod tests {
             process_events: Vec::new(),
             process_duration_secs: None,
             is_queued: false,
+            turn_meta: None,
         });
 
         let (sys, user) = build_routing_prompts(

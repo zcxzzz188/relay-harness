@@ -419,6 +419,7 @@ pub fn build_watchdog_event(
         decision.reason
     );
     ProcessEvent {
+        seq: None, thought_source: None, summary_line: None,
         id,
         kind: ProcessEventKind::Watchdog,
         title,
@@ -436,6 +437,7 @@ pub fn build_watchdog_error_event(
     status: ProcessEventStatus,
 ) -> ProcessEvent {
     ProcessEvent {
+        seq: None, thought_source: None, summary_line: None,
         id,
         kind: ProcessEventKind::Watchdog,
         title: format!("watchdog：{}", fallback_note),
@@ -537,6 +539,7 @@ mod tests {
         rec.record_at(
             base,
             &ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: "old-1".into(),
                 kind: ProcessEventKind::FileOp,
                 title: "Edited old_file.rs".into(),
@@ -553,6 +556,7 @@ mod tests {
             rec.record_at(
                 recent_start + Duration::from_secs(i),
                 &ProcessEvent {
+                    seq: None, thought_source: None, summary_line: None,
                     id: format!("ev-{i}"),
                     kind: ProcessEventKind::FileOp,
                     title: format!("Edited module_{i}.rs"),
@@ -566,6 +570,7 @@ mod tests {
         rec.record_at(
             recent_start + Duration::from_secs(61),
             &ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: "cmd-running".into(),
                 kind: ProcessEventKind::Command,
                 title: "Ran command: cargo test --release".into(),
@@ -578,6 +583,7 @@ mod tests {
         rec.record_at(
             recent_start + Duration::from_secs(62),
             &ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: "wd-1".into(),
                 kind: ProcessEventKind::Watchdog,
                 title: "watchdog：正常推进".into(),

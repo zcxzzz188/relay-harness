@@ -104,3 +104,17 @@ test("接手模型辅助函数仅展示实时查询结果，查不到时给出�
   assert.equal(pickTakeoverDefaultEffort(liveGpt, "gpt-old-removed"), "");
   assert.equal(takeoverOtherAgentsNotice(["Gpt", "Gemini"], "Gpt", [liveGpt, failedGemini], "loading"), null);
 });
+
+test("协作默认值按角色读回，只改审查档位保留执行配置",()=>{
+  const caps=[{agent:"Gpt",name:"GPT",models:["one","two"],efforts:["high","max"]}];
+  const roles={execute:{model:"one",effort:"high"},review:{model:"two",effort:"max"}};
+  const before=buildEditableSelections(caps,{GPT:{model:"one",effort:"high",role_defaults:roles}});
+  assert.deepEqual(before.GPT.role_defaults,roles);
+  const after=structuredClone(before);
+  after.GPT.role_defaults.review.effort="high";
+  const changes=changedModelSelections(caps,before,after);
+  assert.deepEqual(changes.GPT.role_defaults.execute,roles.execute);
+  assert.equal(changes.GPT.role_defaults.review.model,"two");
+  assert.equal(changes.GPT.role_defaults.review.effort,"high");
+  assert.deepEqual(changedModelSelections(caps,before,structuredClone(before)),{});
+});

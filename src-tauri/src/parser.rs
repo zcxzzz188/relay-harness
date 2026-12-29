@@ -718,6 +718,7 @@ let decision = router::route_dispatch_with_allowed(
     allowed,
 );
 TaskStep {
+    role: None,
     index: raw.index,
     agent: decision.agent,
     instruction: raw.instruction,
@@ -738,6 +739,19 @@ fn push_step(steps: &mut Vec<RawParsedStep>, line: &str) -> Result<(), String> {
     }
     steps.push(step);
     Ok(())
+}
+
+pub(crate) fn record_only(value: &str) -> bool {
+    value.split(['\n', '，', '。', '；', ',', ';']).any(|part| {
+        matches!(part.trim(), "仅记录" | "只记录" | "仅供查阅" | "无需执行" | "不必执行")
+    })
+}
+
+pub(crate) fn implicit_dispatch_goal<'a>(description: &'a str, requirements: &'a str) -> Option<&'a str> {
+    let goal = if description.trim().is_empty() { requirements } else { description };
+    let deferred = ["下一封补步骤", "稍后补步骤", "步骤待补", "步骤随后", "步骤稍后", "步骤另发", "步骤下一封"]
+        .iter().any(|phrase| goal.contains(phrase) || requirements.contains(phrase));
+    (!goal.trim().is_empty() && !deferred && !record_only(goal) && !record_only(requirements)).then_some(goal)
 }
 
 /// Parse DISPATCH email body according to the fixed section-4 format (plus v4 optional `会话` / `准入` fields).
@@ -853,6 +867,16 @@ pub fn parse_dispatch_body(
 
     let return_files = checked_return_files(&return_files_raw)?;
 
+    // This parser is called for an explicit DISPATCH. Never turn a malformed
+    // step table, a control or an empty envelope into an automatic step.
+    if !is_takeover && !seen.contains("步骤") && raw_steps.is_empty() {
+        if let Some(goal) = implicit_dispatch_goal(&description, &requirements) {
+            raw_steps.push(RawParsedStep {
+                index: 1, agent_spec: ParsedStepAgent::Auto, instruction: goal.into(),
+                model: None, effort: None,
+            });
+        }
+    }
     let is_single_step = raw_steps.len() == 1;
     let steps: Vec<TaskStep> = raw_steps
         .into_iter()

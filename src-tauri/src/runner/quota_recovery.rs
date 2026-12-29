@@ -3,26 +3,6 @@ use crate::codex_accounts::AccountStore;
 use crate::quota::{Availability, Check, QuotaTarget, QuotaWait};
 use chrono::Utc;
 
-fn local_checkpoint(original: &DispatchTask, step: &TaskStep) -> DispatchTask {
-    // Parallel replies are independent. Serial participants after this step haven't run yet.
-    let mut task = original.clone();
-    task.steps.retain(|s| s.index == step.index
-        || original.mode == ExecutionMode::Serial && s.index > step.index);
-    task.mode = ExecutionMode::Serial;
-    task
-}
-
-fn local_parallel_checkpoint(original: &DispatchTask, step_indices: &[usize]) -> DispatchTask {
-    let mut task = original.clone();
-    task.steps.retain(|s| step_indices.contains(&s.index));
-    task.mode = if task.steps.len() > 1 {
-        ExecutionMode::Parallel
-    } else {
-        ExecutionMode::Serial
-    };
-    task
-}
-
 pub(crate) fn resolve_check_availability(
     check: &Check,
     gpt: Option<&Result<Availability, String>>,
@@ -123,6 +103,10 @@ pub(super) fn parallel_failure(
                     .push_str(&format!("\n并发步骤 {index} 失败：{}", other.error));
             }
         }
+        for mut event in other.process_events {
+            event.id = format!("step-{index}:{}", event.id);
+            failure.process_events.push(event);
+        }
     }
     Some((first, failure))
 }
@@ -155,6 +139,13 @@ pub(super) fn retry_context(
         extra.actions
     };
     wait.parallel.clear();
+    // Retain the checkpoint and actions. Loop attempts and collaboration
+    // reviews always start from their own explicit inputs in a new CLI session.
+    if paused.task.mode == ExecutionMode::Loop
+        || paused.task.mode == ExecutionMode::Collab && step.role == Some(StepRole::Review)
+    {
+        wait.native_session_id = None;
+    }
     Some((wait, progress))
 }
 
@@ -196,7 +187,16 @@ pub(crate) fn claim_recovery(
         .map(|s| normalize_allowed_agents(Some(s.allowed_agents.clone())))
         .unwrap_or_default();
     match check.claim(record, &allowed) {
-        Some(paused) => Some(Ok((paused, allowed, record.current_step.clone()))),
+        Some(mut paused) => {
+            mobile::latch_paused_origin(record);
+            let notice = record.current_step.clone();
+            if record.loop_state.is_some() {
+                loop_mode::resume(record, &mut paused);
+            }
+            execution::start(record, &paused);
+            record.current_step.clone_from(&notice);
+            Some(Ok((paused, allowed, notice)))
+        }
         None => {
             quota::stop(record, quota::Stop::System);
             record.current_step = "会话不存在或准入已变更，停止自动恢复".into();
@@ -210,12 +210,56 @@ fn save_change<R>(
     pos: usize,
     record: TaskRecord,
     out: R,
+    timeline: Option<(&[ProcessEvent], Option<u64>)>,
     save: impl FnOnce(&PersistedState) -> Result<(), String>,
 ) -> Result<R, String> {
+    // A quota checkpoint and the interrupted step's message must survive the same restart.
+    let appended = timeline.and_then(|(events, duration)| {
+        let index = state.sessions.iter().position(|s| Some(&s.id) == record.session_id.as_ref())?;
+        let session = &mut state.sessions[index];
+        let previous = std::mem::replace(&mut session.updated_at, record.updated_at.clone());
+        let mut process_events = events.to_vec();
+        for (i, event) in process_events.iter_mut().enumerate() {
+            event.seq = Some(i as u64 + 1);
+        }
+        let member = record.paused_state.as_ref()
+            .filter(|p| p.task.mode != ExecutionMode::Serial)
+            .and_then(|p| Some((p, p.task.steps.get(p.failed_step_pos)?)));
+        session.messages.push(ChatMessage {
+            id: next_message_id(),
+            sender: member.map_or(ChatSender::Muse, |(_, step)| ChatSender::from(step.agent)),
+            content: record.current_step.clone(),
+            timestamp: record.updated_at.clone(), task_id: Some(record.task_id.clone()),
+            attachments: vec![], is_status: true, is_queued: false,
+            turn_meta: member.map(|(p, step)| collaboration::metadata(p, step, "paused")),
+            process_events, process_duration_secs: duration,
+        });
+        Some((index, previous))
+    });
+    let loop_claim = record.loop_state.is_some() && record.status == TaskStatus::Running;
+    let prior = if loop_claim {
+        state.sessions.iter_mut().enumerate().find(|(_, s)| Some(&s.id) == record.session_id.as_ref()).map(|(index, s)| {
+            let old = s.clone();
+            loop_mode::mark_old(&record, s);
+            (index, old)
+        })
+    } else {
+        None
+    };
     let old = std::mem::replace(&mut state.tasks[pos], record);
     if let Err(e) = save(state) {
         state.tasks[pos] = old;
+        if let Some((index, session)) = prior {
+            state.sessions[index] = session;
+        }
+        if let Some((index, previous)) = appended {
+            state.sessions[index].messages.pop();
+            state.sessions[index].updated_at = previous;
+        }
         return Err(e);
+    }
+    if loop_claim {
+        loop_mode::sync_verdict(&state.tasks[pos]);
     }
     Ok(out)
 }
@@ -237,6 +281,15 @@ impl AppController {
         task_id: &str,
         change: impl FnOnce(&mut TaskRecord, Option<&Session>) -> Option<R>,
     ) -> Result<Option<R>, String> {
+        self.change_quota_with_progress(task_id, None, |r, s, _| change(r, s))
+    }
+
+    fn change_quota_with_progress<R>(
+        &self,
+        task_id: &str,
+        timeline: Option<(&[ProcessEvent], Option<u64>)>,
+        change: impl FnOnce(&mut TaskRecord, Option<&Session>, &PersistedState) -> Option<R>,
+    ) -> Result<Option<R>, String> {
         let mut guard = self.inner.lock().unwrap();
         let state = &mut guard.persisted;
         let Some(pos) = state.tasks.iter().position(|r| r.task_id == task_id) else {
@@ -247,7 +300,7 @@ impl AppController {
             .sessions
             .iter()
             .find(|s| Some(&s.id) == record.session_id.as_ref());
-        let Some(out) = change(&mut record, session) else {
+        let Some(out) = change(&mut record, session, state) else {
             return Ok(None);
         };
         record.updated_at = now_str();
@@ -255,7 +308,7 @@ impl AppController {
             "[{}] [额度恢复] {}",
             record.updated_at, record.current_step
         ));
-        let out = save_change(state, pos, record, out, config::save_state)?;
+        let out = save_change(state, pos, record, out, timeline, config::save_state)?;
         drop(guard);
         self.notify_quota.notify_one();
         self.emit_snapshot();
@@ -267,29 +320,11 @@ impl AppController {
         self.append_session_message(
             sid,
             ChatSender::Muse,
-            format!("[{tid}] {text}"),
+            text,
             Some(tid.into()),
             Vec::new(),
             true,
         );
-    }
-
-    pub(super) fn disable_queued_recovery(&self, sid: &str, tid: &str, expected: String) -> Result<String, String> {
-        // Never replace the originally selected revision with a newer checkpoint
-        // that happened to appear between validation and enqueue.
-        let stopped = self.change_quota(tid, |record, session| {
-            let s = session.filter(|s| s.id == sid)?;
-            if mobile::revision(record, s) != expected || !quota::stop(record, quota::Stop::Takeover) {
-                return None;
-            }
-            record.current_step = "已收到手动接手，取消自动恢复".into();
-            Some(mobile::revision(record, s))
-        })?;
-        let revision = stopped.unwrap_or(expected);
-        if self.paused_revision(sid, tid).as_ref() != Some(&revision) {
-            return Err("暂停任务已变化，请刷新后重新确认".into());
-        }
-        Ok(revision)
     }
 
     pub fn stop_quota_recovery(
@@ -326,154 +361,32 @@ impl AppController {
         } else {
             "恢复后再次遇到额度限制"
         };
-        let mut notice = format!("步骤 {step} {status}，{}", wait.notice());
-        let result = self.change_quota(&tid, |record, session| {
+        let notice = format!("步骤 {step} {status}，{}", wait.notice());
+        let result = self.change_quota_with_progress(&tid, Some((&events, duration)), |record, session, _| {
             session?;
-            if record.status != TaskStatus::Running {
+            if record.status != TaskStatus::Running || !loop_mode::current(record, &paused) {
                 return None;
             }
             if let Some(previous) = &record.paused_state {
                 retain_retry_progress(previous, &mut paused);
             }
             record.current_step = notice.clone();
+            if let Some(b) = record.batches.last_mut() {
+                b.control.generation += 1;
+            } else {
+                *record.legacy_generation.get_or_insert(0) += 1;
+            }
             record.paused_state = Some(paused.clone());
             record.status = TaskStatus::Paused;
-            if super::mobile::hold_quota(record) {notice=record.current_step.clone();}
+            loop_mode::paused(record, loop_mode::LoopPhase::PausedQuotaWait);
+            super::mobile::hold_quota(record);
             Some(())
         });
         match result {
-            Ok(None) => return,
-            Err(error) => {
-                notice = format!("额度等待状态写入失败，已暂停自动恢复，请手动接手。{error}");
-                self.update_task(&tid, |r| {
-                    r.status = TaskStatus::Paused;
-                    r.current_step = notice.clone();
-                    let mut checkpoint = paused;
-                    checkpoint.quota_wait = None;
-                    r.paused_state = Some(checkpoint);
-                    r.logs.push(notice.clone());
-                });
-            }
-            Ok(Some(())) => {}
+            Ok(None) => {}
+            Ok(Some(())) => { self.flush_task_log_file(&tid); }
+            Err(error) => self.execution_error(&sid, &tid, format!("额度等待状态写入失败。{error}")),
         }
-        self.flush_task_log_file(&tid);
-        self.append_session_message_with_process(
-            &sid,
-            ChatSender::Muse,
-            format!("[{tid}] {notice}"),
-            Some(tid),
-            Vec::new(),
-            true,
-            events,
-            duration,
-        );
-    }
-
-    pub(super) fn pause_local_quota(
-        &self,
-        sid: &str,
-        original: &DispatchTask,
-        step: &TaskStep,
-        trigger: &str,
-        fail: StepFailure,
-    ) {
-        let paused = PausedTaskState {
-            pause_reason: PauseReason::Unknown,
-            task: local_checkpoint(original, step),
-            session_id: sid.into(),
-            session_title: self.get_session_title(sid),
-            project_note: None,
-            muse_msg_id: trigger.into(),
-            failed_step_pos: 0,
-            failed_agent: fail.agent,
-            failure_reason: fail.error,
-            quota_wait: fail.quota_wait,
-            completed_outputs: vec![],
-            notes: vec![],
-            collected_events: vec![],
-            review_step_indices: vec![],
-            partial_progress_summary: extract_partial_progress_from_events(&fail.process_events),
-        };
-        self.persist_quota_pause(paused, fail.process_events, fail.duration_secs);
-    }
-
-    pub(super) fn pause_local_quota_batch(
-        &self,
-        sid: &str,
-        original: &DispatchTask,
-        trigger: &str,
-        mut failures: Vec<(usize, TaskStep, StepFailure)>,
-    ) {
-        failures.sort_by_key(|(pos, _, _)| *pos);
-        if failures.len() == 1 {
-            let (_, step, fail) = failures.remove(0);
-            self.pause_local_quota(sid, original, &step, trigger, fail);
-            return;
-        }
-        let step_indices: Vec<usize> = failures.iter().map(|(_, s, _)| s.index).collect();
-        let checkpoint_task = local_parallel_checkpoint(original, &step_indices);
-        let remapped: Vec<(usize, StepFailure)> = failures
-            .into_iter()
-            .filter_map(|(_, step, fail)| {
-                let pos = checkpoint_task
-                    .steps
-                    .iter()
-                    .position(|s| s.index == step.index)?;
-                Some((pos, fail))
-            })
-            .collect();
-        let Some((failed_step_pos, fail)) = parallel_failure(remapped, &checkpoint_task.steps)
-        else {
-            return;
-        };
-        let paused = PausedTaskState {
-            pause_reason: PauseReason::Unknown,
-            task: checkpoint_task,
-            session_id: sid.into(),
-            session_title: self.get_session_title(sid),
-            project_note: None,
-            muse_msg_id: trigger.into(),
-            failed_step_pos,
-            failed_agent: fail.agent,
-            failure_reason: fail.error,
-            quota_wait: fail.quota_wait,
-            completed_outputs: vec![],
-            notes: vec![],
-            collected_events: vec![],
-            review_step_indices: vec![],
-            partial_progress_summary: extract_partial_progress_from_events(&fail.process_events),
-        };
-        self.persist_quota_pause(paused, fail.process_events, fail.duration_secs);
-    }
-
-    pub(super) async fn resume_local_checkpoint(
-        &self,
-        sid: String,
-        task: DispatchTask,
-        trigger: String,
-    ) {
-        let history = self.get_session_messages_snapshot(&sid);
-        let attachments = history
-            .iter()
-            .find(|m| m.id == trigger)
-            .map(|m| m.attachments.clone())
-            .unwrap_or_default();
-        let generation = self
-            .inner
-            .lock()
-            .unwrap()
-            .latest_local_gen
-            .get(&sid)
-            .copied()
-            .unwrap_or(0);
-        let tid = task.task_id.clone();
-        self.execute_local_task_body(sid, task, history, trigger, attachments, generation)
-            .await;
-        self.update_task(&tid, |r| {
-            if r.status != TaskStatus::Paused {
-                r.paused_state = None;
-            }
-        });
     }
 
     pub(super) fn running_quota_retry(
@@ -605,7 +518,7 @@ impl AppController {
         }
     }
 
-    async fn finish_quota_check(
+    pub(super) async fn finish_quota_check(
         &self,
         check: &Check,
         availability: Result<Availability, String>,
@@ -630,56 +543,101 @@ impl AppController {
             }
             return Ok(());
         }
-        let _slot = self.session_locks.acquire_queued(sid).await;
-        let claim = self.change_quota(tid, |record, session| {
-            claim_recovery(check, record, session)
-        })?;
-        let (paused, allowed, notice) = match claim {
-            Some(Ok(data)) => data,
-            Some(Err(notice)) => {
-                self.quota_notice(sid, tid, notice);
-                return Ok(());
-            }
-            None => return Ok(()),
-        };
-        let _running = SessionRunningGuard::acquire(self.clone(), sid.clone());
-        self.quota_notice(sid, tid, notice);
-        if paused.task.email_id.starts_with("local:") && paused.task.reply_to.is_empty() {
-            self.resume_local_checkpoint(sid.clone(), paused.task, paused.muse_msg_id)
-                .await;
-        } else {
-            self.execute_pipeline_from_step(
-                sid.clone(),
-                paused.session_title,
-                allowed,
-                paused.muse_msg_id,
-                paused.project_note,
-                paused.task,
-                paused.failed_step_pos,
-                None,
-                paused.completed_outputs,
-                paused.notes,
-                paused.collected_events,
-                paused.review_step_indices,
-                true,
-            )
-            .await;
+        // A duplicate usage result for an already completed member has no turn to
+        // rejoin. Don't queue it behind the sibling that still holds the session.
+        if !self.inner.lock().unwrap().persisted.tasks.iter().any(|r| check.matches(r)) {
+            return Ok(());
         }
-        self.resume_suspended_email_task(sid).await;
-        Ok(())
+        let slot = self.reserve_retry_slot(sid, tid, false);
+        self.run_in_retry_slot(sid, slot, |generation| async move {
+            let claim = self.change_quota_with_progress(tid, None, |record, session, db| {
+                if !check.matches(record) { return None; }
+                if let Err(reason) = resolve_session_workdir_in_state(db, sid) {
+                    quota::stop(record, quota::Stop::System);
+                    record.current_step.clone_from(&reason);
+                    if let Some(p) = &mut record.paused_state { p.failure_reason.clone_from(&reason); }
+                    return Some(Err(reason));
+                }
+                claim_recovery(check, record, session)
+            })?;
+            match claim {
+                Some(Ok((paused, allowed, notice))) => {
+                    let _running = SessionRunningGuard::acquire(self.clone(), sid.clone());
+                    self.quota_notice(sid, tid, notice);
+                    self.execute_unified_job(paused, allowed, None, true, generation).await;
+                }
+                Some(Err(notice)) => self.quota_notice(sid, tid, notice),
+                None => {}
+            }
+            Ok(())
+        }).await
     }
 }
 
 #[test]
+fn collab_quota_recovery_restarts_only_the_reviewer_with_a_fresh_session() {
+    let mut p = super::overhaul_tests::quota_record().paused_state.unwrap();
+    p.task.mode = ExecutionMode::Collab;
+    p.task.steps[0].role = Some(StepRole::Execute);
+    p.task.steps[1].role = Some(StepRole::Review);
+    p.quota_wait.as_mut().unwrap().native_session_id = Some("previous".into());
+    let (executor, _) = retry_context(&p, &p.task.steps[0]).unwrap();
+    assert_eq!(executor.native_session_id.as_deref(), Some("previous"));
+    p.completed_outputs[0].step_index = 1;
+    p.completed_outputs[0].agent = p.task.steps[0].agent;
+    p.failed_step_pos = 1;
+    p.failed_agent = p.task.steps[1].agent;
+    p.partial_progress_summary = vec!["已核对文件".into()];
+    let (reviewer, actions) = retry_context(&p, &p.task.steps[1]).unwrap();
+    assert!(reviewer.native_session_id.is_none());
+    assert_eq!(actions, ["已核对文件"]);
+    assert_eq!(execution::remaining(&p), [1]);
+    assert_eq!(p.quota_wait.unwrap().native_session_id.as_deref(), Some("previous"));
+}
+
+#[test]
 fn chat_quota_keeps_later_serial_steps_and_never_replays_completed_participants() {
-    let mut task = super::overhaul_tests::quota_record().paused_state.unwrap().task;
-    task.mode = ExecutionMode::Serial;
-    assert_eq!(local_checkpoint(&task, &task.steps[0]).steps, task.steps);
-    assert_eq!(local_checkpoint(&task, &task.steps[1]).steps, task.steps[1..]);
-    task.mode = ExecutionMode::Parallel;
-    let retry = local_checkpoint(&task, &task.steps[0]);
-    assert_eq!(retry.steps, task.steps[..1]);
-    assert_eq!(retry.mode, ExecutionMode::Serial);
+    let mut p = super::overhaul_tests::quota_record().paused_state.unwrap();
+    p.task.mode = ExecutionMode::Serial;
+    assert_eq!(execution::remaining(&p), [0]);
+    p.completed_outputs.clear();
+    assert_eq!(execution::remaining(&p), [0, 1]);
+    p.failed_step_pos = 1;
+    assert_eq!(execution::remaining(&p), [1]);
+    p.task.mode = ExecutionMode::Parallel;
+    assert_eq!(execution::remaining(&p), [1]);
+}
+
+#[test]
+fn quota_pause_saves_and_rolls_back_the_complete_timeline_with_the_checkpoint() {
+    let record = super::overhaul_tests::quota_record();
+    let mut db = PersistedState { tasks: vec![record.clone()], ..Default::default() };
+    db.tasks[0].status = TaskStatus::Running;
+    db.sessions.push(serde_json::from_value(serde_json::json!({
+        "id":"session","title":"整理账单","allowed_agents":["Gpt"],"created_at":"t","updated_at":"old","messages":[]
+    })).unwrap());
+    let full = "完整正文  \n".repeat(5000);
+    let event: ProcessEvent = serde_json::from_value(serde_json::json!({
+        "id":"e", "kind":"Thinking", "status":"Done", "title":"首行", "timestamp":"t",
+        "detail":full, "thought_source":"NativeThought"
+    })).unwrap();
+    let events = [event];
+    for fail in [true, false] {
+        let result = save_change(&mut db, 0, record.clone(), (), Some((&events, Some(9))), |data| {
+            assert_eq!(data.tasks[0].status, TaskStatus::Paused);
+            assert!(data.tasks[0].paused_state.as_ref().unwrap().quota_wait.is_some());
+            let message = data.sessions[0].messages.last().unwrap();
+            assert_eq!(message.process_events[0].detail.as_deref(), Some(full.as_str()));
+            assert_eq!(message.process_duration_secs, Some(9));
+            if fail { Err("save failed".into()) } else { Ok(()) }
+        });
+        assert_eq!(result.is_err(), fail);
+        if fail {
+            assert_eq!(db.sessions[0].updated_at, "old");
+            assert_eq!(db.tasks[0].status, TaskStatus::Running);
+        }
+        assert_eq!(db.sessions[0].messages.len(), usize::from(!fail));
+    }
 }
 
 #[test]
@@ -688,7 +646,7 @@ fn quota_save_failure_rolls_back_claim_and_stops_without_dispatch() {
     let check = Check::begin(&mut record, 230).unwrap();
     let mut state = PersistedState { tasks: vec![record.clone()], ..Default::default() };
     let claim = check.claim(&mut record, &AgentKind::all()).unwrap();
-    let result = save_change(&mut state, 0, record, claim, |state| {
+    let result = save_change(&mut state, 0, record, claim, None, |state| {
         assert!(matches!(state.tasks[0].status, TaskStatus::Running));
         Err("simulated save failure".into())
     });
@@ -843,7 +801,25 @@ fn gemini_and_mixed_parallel_targets_resolve_and_preserve_pool_and_threads() {
     assert_eq!(w2.native_session_id.as_deref(), Some("agy-t2"));
     assert_eq!(w2.pool.as_deref(), Some(crate::usage::GEMINI_MODELS_POOL));
 
-    let local = local_parallel_checkpoint(&resumed.task, &[1, 2]);
-    assert_eq!(local.mode, ExecutionMode::Parallel);
-    assert_eq!(local.steps.len(), 2);
+    assert_eq!(resumed.task.mode, ExecutionMode::Parallel);
+    assert_eq!(execution::remaining(&resumed), [0, 1]);
+}
+
+#[test]
+fn repeated_identical_quota_wait_does_not_accept_a_previous_claim() {
+    for legacy in [true, false] {
+        let mut r = super::overhaul_tests::quota_record();
+        if !legacy { mobile::latch_paused_origin(&mut r); }
+        let old = Check::begin(&mut r, 230).unwrap();
+        assert!(quota::stop(&mut r, quota::Stop::UserPause));
+        assert!(old.claim(&mut r, &AgentKind::all()).is_none());
+        r.paused_state.as_mut().unwrap().quota_wait = super::overhaul_tests::quota_record()
+            .paused_state.unwrap().quota_wait;
+        let current = Check::begin(&mut r, 230).unwrap();
+        assert_eq!(old.wait, current.wait);
+        assert!(!old.matches(&r));
+        assert!(old.defer(&mut r, 230, None, true).is_none());
+        assert!(current.claim(&mut r, &AgentKind::all()).is_some());
+        assert!(!current.matches(&r));
+    }
 }

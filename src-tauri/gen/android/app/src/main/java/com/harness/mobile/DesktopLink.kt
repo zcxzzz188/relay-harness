@@ -222,6 +222,6 @@ internal fun lanRequestClient(client: OkHttpClient, path: String): OkHttpClient 
         .callTimeout(130, TimeUnit.SECONDS).build()
     // Allow the full connect budget plus capability discovery and process cleanup.
     "catalog" -> client.newBuilder().readTimeout(remoteReplySeconds(7, path), TimeUnit.SECONDS)
-        .callTimeout(25, TimeUnit.SECONDS).build()
+        .callTimeout(30, TimeUnit.SECONDS).build()
     else -> client
 }

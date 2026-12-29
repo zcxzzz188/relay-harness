@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { reconcile, type TaskAlert, type Inbox } from "./taskAlerts";
 
-export function useTaskAlerts(refresh: unknown, approvals: string, open: (target: TaskAlert) => void, mobile = false) {
+export function useTaskAlerts(refresh: unknown, approvals: string, open: (target: TaskAlert | null) => void, mobile = false) {
   const [enabled, setEnabled] = useState(() => localStorage.getItem("task-alerts") !== "off");
   const [unread, setUnread] = useState<TaskAlert[]>([]);
   const tasks = useRef<TaskAlert[]>([]);
@@ -36,13 +36,22 @@ export function useTaskAlerts(refresh: unknown, approvals: string, open: (target
   }, [refresh, approvals, enabled]);
   useEffect(() => {
     if (mobile) return;
-    const stop = listen<string>("harness:open-task", ({payload}) => {
-      const target = tasks.current.find(t => t.id === payload);
-      if (!target || !inbox.current?.unread.includes(payload)) return;
-      handler.current(target);
+    if (!refresh) return;
+    // Drain after subscribing. A cold-start click can precede both WebView and inbox.
+    let stale = false;
+    const drain = async (payload?: string) => {
+      if (stale) return;
+      const id = payload || await invoke<string | null>("take_notification_target");
+      if (!id) return;
+      const rows = await invoke<TaskAlert[]>("notification_tasks");
+      handler.current(rows.find(t => t.id === id) ?? null);
+    };
+    const stop = listen<string | null>("harness:open-task", ({payload}) => {
+      void drain(payload || undefined).catch(console.error);
     });
-    return () => { void stop.then(unlisten => unlisten()); };
-  }, []);
+    void stop.then(()=>drain()).catch(console.error);
+    return () => { stale = true; void stop.then(unlisten => unlisten()); };
+  }, [mobile, Boolean(refresh)]);
   function toggle(on: boolean) {
     localStorage.setItem("task-alerts", on ? "on" : "off");
     if (ready.current) update(tasks.current, on);

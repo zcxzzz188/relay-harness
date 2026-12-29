@@ -241,7 +241,7 @@ impl MailDispatchCoordinator {
         if mode == SemanticMode::Online {
             return semantic::online(mail, prior, states, model, invoke).await;
         }
-        semantic::parse_offline_explicit(mail, prior, mode)
+        semantic::parse_offline_explicit(mail, prior, mode, states)
     }
 }
 #[cfg(test)]

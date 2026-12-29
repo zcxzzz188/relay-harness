@@ -18,8 +18,7 @@ export interface GroupQuotaStatus {
 
 export function remainingPausedSteps(paused: PausedTaskState) {
   const steps = paused.task.steps.slice(paused.failed_step_pos);
-  if (!paused.quota_wait) return steps;
-  const done = new Set(paused.completed_outputs.map(output => output.step_index));
+  const done = new Set((paused.completed_outputs ?? []).map(output => output.step_index));
   return steps.filter(step => !done.has(step.index));
 }
 

@@ -31,12 +31,13 @@ class RelayLinkTest {
     }
 
     @Test fun onlyCatalogMayOutlastDesktopCapabilityRefresh() {
-        assertTrue(remoteReplySeconds(7, "catalog") > 10L)
-        for (task in listOf(null, "", "overview", "dispatch", "takeover", "receipt", "workspace")) {
-            org.junit.Assert.assertEquals(8L, remoteReplySeconds(7, task))
+        assertTrue(remoteReplySeconds(7, "catalog") >= 20L)
+        org.junit.Assert.assertEquals(15L, remoteReplySeconds(7, "workspace"))
+        for (task in listOf(null, "", "overview", "dispatch", "takeover", "receipt")) {
+            org.junit.Assert.assertEquals(12L, remoteReplySeconds(7, task))
         }
         for (operation in listOf(8, 9)) {
-            org.junit.Assert.assertEquals(8L, remoteReplySeconds(operation, "catalog"))
+            org.junit.Assert.assertEquals(12L, remoteReplySeconds(operation, "catalog"))
         }
     }
 

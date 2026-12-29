@@ -210,7 +210,7 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                     alerts.cancelJob()
                     access = null
                     current?.cancel()
-                    remote?.cancel()
+                    remote?.closeGracefully("disconnected")
                     worker.execute {
                         remote?.close()
                         remote = null
@@ -342,8 +342,12 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                         checkRemoteBody(args.optString("operation"), args.optString("payload"))
                         args
                     } else null
-                    val session = remote ?: RemotePair()
-                    val data = try {
+                    val retryableRead = (query == null && action == "refresh") ||
+                        (query != null && query.optString("operation") in listOf(
+                            "", "catalog", "receipt", "accounts", "models", "overview", "file"
+                        ))
+                    fun executeRemote(): ByteArray? {
+                        val session = remote ?: RemotePair()
                         val meta = if (remote == null) {
                             val url = stored.getString("relay_url")
                             val relay = RelayLink(url, requireNotNull(java.net.URI(url).host))
@@ -359,8 +363,21 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                         } else if (query == null) {
                             session.call(if (action == "unlink") 9 else 8, byteArrayOf(), current = active)
                         } else null
-                        if (query == null) meta else
+                        return if (query == null) meta else
                             session.call(7, query.toString().toByteArray(), query.optString("operation"), active)
+                    }
+                    val reused = remote != null
+                    val data = try {
+                        try {
+                            executeRemote()
+                        } catch (e: LinkError) {
+                            if (reused && retryableRead && active() &&
+                                e.state in listOf("interrupted", "relay_error")) {
+                                remote?.close(force = true)
+                                remote = null
+                                executeRemote()
+                            } else throw e
+                        }
                     } catch (e: LinkError) {
                         remoteLimit.record(e)
                         if (active() && e.state == "revoked" && !candidate.exists()) vault.clear()
@@ -458,10 +475,10 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
         scanned = null
         scanner?.cancel()
         remote?.let { session ->
-            session.cancel()
+            session.closeGracefully()
             worker.execute {
                 if (remote === session) {
-                    session.close()
+                    session.close(force = false)
                     remote = null
                 }
             }

@@ -13,13 +13,19 @@ pub const DEEPSEEK_ANTHROPIC_BASE_URL: &str = "https://api.deepseek.com/anthropi
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionMode {
     Serial,
+    Collab,
+    Loop,
     Parallel,
 }
 
 impl ExecutionMode {
+    pub fn paired(self) -> bool { matches!(self, Self::Collab | Self::Loop) }
+
     pub fn as_zh(&self) -> &'static str {
         match self {
             ExecutionMode::Serial => "串行",
+            ExecutionMode::Collab => "协作",
+            ExecutionMode::Loop => "循环",
             ExecutionMode::Parallel => "并发",
         }
     }
@@ -117,8 +123,17 @@ impl EffortLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepRole {
+    Execute,
+    Review,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<StepRole>,
     pub index: usize,
     pub agent: AgentKind,
     pub instruction: String,
@@ -137,6 +152,10 @@ pub struct TaskStep {
 }
 
 impl TaskStep {
+    pub(crate) fn requested_effort(&self) -> &str {
+        self.explicit_effort.as_deref().unwrap_or_else(|| self.effort.as_cli_str())
+    }
+
     /// Returns true when the resolved reasoning effort for this step is `ultra`.
     pub fn is_ultra_effort(&self) -> bool {
         self.effective_effort
@@ -295,6 +314,8 @@ pub enum PauseReason {
     ManualStop,
     StepBoundary,
     RecoveryInterrupted,
+    PendingNextRound,
+    UnclearVerdict,
     #[default]
     #[serde(other)]
     Unknown,
@@ -302,6 +323,8 @@ pub enum PauseReason {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PausedTaskState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) loop_attempt: Option<crate::runner::loop_mode::Attempt>,
     #[serde(default)]
     pub pause_reason: PauseReason,
     pub task: DispatchTask,
@@ -474,8 +497,22 @@ pub enum ProcessEventStatus {
     Denied,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThoughtSource {
+    NativeThought,
+    OfficialSummary,
+    Commentary,
+    UsageNotice,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_source: Option<ThoughtSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_line: Option<String>,
     pub id: String,
     pub kind: ProcessEventKind,
     /// Human-readable one-line summary (never raw JSON).
@@ -502,7 +539,19 @@ pub struct PendingApproval {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveBatchTarget {
+    pub id: String,
+    pub revision: String,
+    pub expected: usize,
+    pub live_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveStepRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_meta: Option<MessageTurnMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<LiveBatchTarget>,
     pub run_id: String,
     pub session_id: String,
     pub task_id: String,
@@ -529,7 +578,43 @@ pub struct Project {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewOutcome {
+    pub verdict: String,
+    pub reason: String,
+    pub independence: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MessageTurnMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) loop_attempt: Option<crate::runner::loop_mode::Attempt>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub superseded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ExecutionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub step: usize,
+    pub role: String,
+    pub requested: String,
+    pub mapped: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_meta: Option<MessageTurnMeta>,
     pub id: String,
     pub sender: ChatSender,
     pub content: String,
@@ -605,6 +690,8 @@ pub struct Session {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) loop_state: Option<crate::runner::loop_mode::LoopState>,
     #[serde(default)]
     pub delivered_attachments: Vec<SavedDispatchAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -702,7 +789,21 @@ pub struct AgentCapability {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleSelection {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleDefaults {
+    pub execute: Option<RoleSelection>,
+    pub review: Option<RoleSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentModelSelection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_defaults: Option<RoleDefaults>,
     pub model: String,
     pub effort: String,
     #[serde(default)]
@@ -778,12 +879,22 @@ pub struct SendMessageResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_loop: Option<crate::runner::loop_mode::LoopSummary>,
+    #[serde(default)]
+    pub search_aliases: Vec<String>,
+    #[serde(skip)]
+    pub mobile_title: Option<String>,
+    #[serde(skip)]
+    pub mobile_alias: Option<String>,
     pub id: String,
     pub title: String,
     pub allowed_agents: Vec<AgentKind>,
     pub updated_at: String,
     pub last_execution: Option<String>,
     pub running_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_key: Option<String>,
     pub queued_count: usize,
     pub project_id: Option<String>,
     pub message_count: usize,
@@ -795,10 +906,15 @@ impl SessionSummary {
         Self {
             id: s.id.clone(),
             title: s.title.clone(),
+            search_aliases: vec![s.title.clone()],
+            mobile_title: None,
+            mobile_alias: s.mobile_title.clone(),
             allowed_agents: s.allowed_agents.clone(),
             updated_at: s.updated_at.clone(),
             last_execution: s.last_execution.clone(),
             running_count,
+            active_loop: None,
+            route_key: None,
             queued_count,
             project_id: s.project_id.clone(),
             message_count: s.messages.len(),

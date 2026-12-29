@@ -88,7 +88,7 @@ internal class RelayLink(url: String, private val trustedHost: String) {
             require(request.isHttps)
             return client.newBuilder()
                 .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
-                .connectTimeout(8, TimeUnit.SECONDS).pingInterval(5, TimeUnit.SECONDS)
+                .connectTimeout(12, TimeUnit.SECONDS).pingInterval(15, TimeUnit.SECONDS)
                 .addInterceptor { chain ->
                     chain.proceed(chain.request().newBuilder().removeHeader("Sec-WebSocket-Extensions").build())
                 }.build().newWebSocket(request, listener)

@@ -25,6 +25,20 @@ private val labels = mapOf(
     "delivery" to "任务回信失败", "rejected" to "待补/未受理"
 )
 
+internal fun alertText(kind: String, title: String?, body: String?): Pair<String, String> {
+    val name = title?.takeIf { it.isNotBlank() } ?: "Harness"
+    val detail = body?.takeIf { it.isNotBlank() } ?: when (kind) {
+        "completed" -> "已完成，点按查看答复。"
+        "approval" -> "请打开对话批准或拒绝操作。"
+        "takeover" -> "已暂停，请查看原因并选择接手。"
+        "rejected" -> "尚未执行，请打开对话补充信息。"
+        "delivery" -> "回信失败，请检查邮箱设置。"
+        "interrupted" -> "已停止，点按查看进度。"
+        else -> "请打开对话查看结果和日志。"
+    }
+    return (name + " · " + labels[kind]) to detail
+}
+
 internal fun canNotify(api: Int, permission: Boolean, app: Boolean, channel: Boolean) =
     (api < 33 || permission) && app && (api < 26 || channel)
 
@@ -57,6 +71,13 @@ internal fun displacedAlerts(known: Set<String>, current: Set<String>, pending: 
     val unread = missing.filter { it.substringBefore('/') in pending }
     val recent = (known - current).filterNot(::isAction).take(ALERT_LIMIT)
     return (unread + recent).toSet()
+}
+
+// Reading a notification and routing a click have different lifetimes.
+internal fun openTarget(id: String?, source: String?, scope: String?, notification: Boolean): String? = when {
+    !notification -> null
+    !id.isNullOrBlank() && source != null && source == scope -> id
+    else -> "legacy"
 }
 
 internal fun clickTarget(target: String?, source: String?, scope: String?, unread: Set<String>) =
@@ -108,9 +129,17 @@ internal class TaskAlerts(private val context: Context) {
 
     fun status(intent: Intent?): JSObject {
         if (enabled && !allowed()) enable(false)
-        val target = alertAction("status", intent?.getStringExtra("alert"),
-            intent?.getStringExtra("scope"), scope, unread, ::clear)
-        intent?.removeExtra("alert")
+        val uri = intent?.data?.takeIf { it.scheme == "harness-task" }
+        val id = intent?.getStringExtra("alert") ?: uri?.lastPathSegment
+        val source = intent?.getStringExtra("scope") ?: uri?.host
+        // A background sync may already have removed a clicked notification from unread.
+        val target = openTarget(id, source, scope,
+            id != null || uri != null || intent?.action == "com.harness.mobile.OPEN_TASK")
+        if (target != null) {
+            intent?.removeExtra("alert")
+            intent?.data = null
+            intent?.action = Intent.ACTION_MAIN
+        }
         return JSObject().apply {
             put("enabled", enabled)
             put("allowed", allowed())
@@ -159,14 +188,19 @@ internal class TaskAlerts(private val context: Context) {
         for (event in newAlerts(if (previous == null) null else known, current, enabled)) {
             val (id, kind) = event.split('/')
             val intent = Intent(context, MainActivity::class.java)
+                .setAction("com.harness.mobile.OPEN_TASK")
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .setData(Uri.parse("harness-task://$instance/$id"))
                 .putExtra("alert", id).putExtra("scope", instance)
             val click = PendingIntent.getActivity(context, 0, intent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val (title, body) = alertText(kind, meta.optJSONObject("alert_titles")?.optString(id),
+                meta.optJSONObject("alert_bodies")?.optString(id))
             val notification = NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("Harness · " + labels[kind])
-                .setContentText("点按查看任务详情").setContentIntent(click)
+                .setContentTitle(title).setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setContentIntent(click)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setNumber(1).build()
             try {

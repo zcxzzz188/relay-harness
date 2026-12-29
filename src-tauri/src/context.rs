@@ -1966,6 +1966,7 @@ mod tests {
             process_events: Vec::new(),
             process_duration_secs: None,
             is_queued: false,
+            turn_meta: None,
         }
     }
 
@@ -2288,6 +2289,7 @@ mod tests {
 
         let events = vec![
             ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: "ev-1".to_string(),
                 kind: ProcessEventKind::ToolCall,
                 title: "Generated image".to_string(),
@@ -2297,6 +2299,7 @@ mod tests {
                 timestamp: "12:00:00".to_string(),
             },
             ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: "ev-2".to_string(),
                 kind: ProcessEventKind::FileOp,
                 title: format!("Explored file {}", input_img.display()),

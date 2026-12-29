@@ -10,7 +10,7 @@ const LEGACY_FEATURES: &[&str] = &["tasks", "task_control", "accounts"];
 const EXTENSIONS: &[&str] = &[
     "overview", "workspace", "chat_options", "grant_tasks", "results", "files",
     "extended", "interrupt", "message", "correct", "pause", "resume", "takeover", "approval",
-    "reverse_serial", "project_browser", "sync_usage",
+    "reverse_serial", "project_browser", "sync_usage", "submit_turn", "turn_receipts", "live_pause", "collab", "loop_mode",
 ];
 
 fn supported(minor: u16) -> impl Iterator<Item = &'static str> {
@@ -677,6 +677,8 @@ enum TaskData {
         order: Option<Vec<String>>,
         id: String,
         task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
         reason: String,
     },
     List {
@@ -750,6 +752,8 @@ struct TaskItem {
     id: String,
     task: String,
     session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
     project: String,
     status: String,
     source: String,
@@ -864,6 +868,10 @@ pub struct DesktopMeta {
     // Task detail key, state and opaque transition key. Never send prompt text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alerts: Option<Vec<(String, String, String)>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub alert_titles: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub alert_bodies: std::collections::BTreeMap<String, String>,
     pub desktop_version: String,
     pub protocol_major: u16,
     #[serde(default, skip_serializing_if = "legacy_minor")]
@@ -1191,7 +1199,7 @@ mod tests {
     #[test]
     fn only_protocol_major_can_require_an_upgrade() {
         let mut meta = DesktopMeta {
-            alerts: None,
+            alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(),
             desktop_version: env!("CARGO_PKG_VERSION").into(),
             protocol_major: PROTOCOL_MAJOR,
             protocol_minor: PROTOCOL_MINOR,
@@ -1202,9 +1210,16 @@ mod tests {
         };
         assert_eq!(meta.compatibility(), Compatibility::Compatible);
         meta = meta.negotiate(Some(&ClientHello::current())).unwrap();
-        for extension in ["reverse_serial", "project_browser", "sync_usage"] {
+        for extension in ["reverse_serial", "project_browser", "sync_usage", "submit_turn", "turn_receipts", "live_pause", "collab", "loop_mode"] {
             assert!(meta.features.iter().any(|name| name == extension));
         }
+        let mut previous = ClientHello::current();
+        previous.features.retain(|feature| !matches!(feature.as_str(), "live_pause" | "collab" | "loop_mode"));
+        meta = meta.negotiate(Some(&previous)).unwrap();
+        assert!(!meta.features.iter().any(|name| name == "live_pause"));
+        assert!(!meta.features.iter().any(|name| name == "collab"));
+        assert!(!meta.features.iter().any(|name| name == "loop_mode"));
+        assert!(meta.features.iter().any(|name| name == "pause"));
         meta = meta.negotiate(None).unwrap();
         assert_eq!(meta.features, LEGACY_FEATURES);
         meta.protocol_major += 1;

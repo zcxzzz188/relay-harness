@@ -265,29 +265,13 @@ where
     let mut audit = String::from("单次邮件语义理解");
     let decoded = SemanticModelOutput::decode(&response.content, prior, &mut audit).and_then(|o| {
         o.schema(fields.lines.len())?;
-        let mut o = o;
-        // A fresh DISPATCH envelope can refer to earlier materials without
-        // being a continuation of an existing task.
-        if let Some(id) = parser::parse_dispatch_subject(&mail.subject) {
-            let new_number = !states.iter().any(|s| s.id.eq_ignore_ascii_case(&id));
-            let same_target = match &o.target {
-                None => true,
-                Some(Target::Resolved(t)) => t.eq_ignore_ascii_case(&id),
-                _ => false,
-            };
-            if prior.is_none() && o.action == Intent::Followup && !o.steps.is_empty()
-                && parser::normalize_reply_subject(&mail.subject) == mail.subject
-                && new_number && same_target
-            {
-                o.action = Intent::Dispatch;
-            }
-        }
         assemble(
             mail,
             prior,
             o,
             &fields.lines,
             &quotes,
+            states,
             Some(FallbackAudit {
                 rule_error: "邮件用途及内容".into(),
                 model_name: model.into(),
@@ -783,6 +767,7 @@ fn natural(
         None,
     );
     TaskStep {
+        role: None,
         index: 1,
         agent: d.agent,
         instruction: text.into(),
@@ -933,6 +918,7 @@ fn assemble(
     mut o: SemanticModelOutput,
     lines: &[String],
     quotes: &[QuoteBlock],
+    states: &[MailState],
     audit: Option<FallbackAudit>,
 ) -> Result<Interpretation, String> {
     let cancel = prior.is_some() && o.prior_draft == Some(Relation::Cancel);
@@ -943,6 +929,30 @@ fn assemble(
         });
     }
     let mut m = Material::read(lines, &o);
+    if prior.is_none() && !m.values.contains_key("操作")
+        && ["任务", "要求"].iter().filter_map(|k| m.values.get(*k)).any(|s| parser::record_only(s))
+    {
+        return Ok(Interpretation { cancel, outcome: Outcome::Notify(audit) });
+    }
+    // Fresh, explicitly numbered steps may refer to earlier material without resuming it.
+    if prior.is_none() && o.action == Intent::Followup
+        && parser::normalize_reply_subject(&mail.subject) == mail.subject.trim()
+    {
+        if let Some(id) = parser::parse_dispatch_subject(&mail.subject) {
+            let can_dispatch = match states.iter().find(|s| s.id.eq_ignore_ascii_case(&id)) {
+                Some(s) => matches!(s.status, MailStatus::Completed | MailStatus::Interrupted)
+                    && (!o.steps.is_empty() || !m.locked.is_empty()),
+                // A table alone doesn't override an explicit follow-up on an unknown task.
+                None => !o.steps.is_empty(),
+            };
+            let same_target = match &o.target {
+                None => true,
+                Some(Target::Resolved(t)) => t.eq_ignore_ascii_case(&id),
+                _ => false,
+            };
+            if can_dispatch && same_target { o.action = Intent::Dispatch; }
+        }
+    }
     let requested = match o.action {
         Intent::Takeover => Action::Takeover,
         Intent::Followup => Action::Followup,
@@ -1033,7 +1043,10 @@ fn assemble(
     req.chain_seen_ids
         .extend(ids(&mail).into_iter().filter(|_| base.is_some()));
     let task = &mut req.task;
-    task.email_id = mail.email_id.clone();
+    // A correction completes the original dispatch. The full chain is marked seen.
+    if base.is_none() || action != Action::Dispatch {
+        task.email_id = mail.email_id.clone();
+    }
     task.raw_attachments.extend(mail.raw_attachments.clone());
     // Structural issues are derived afresh below. Preserve unanswered scalar choices.
     let mut issues = std::mem::take(&mut d.pending_issues);
@@ -1051,12 +1064,24 @@ fn assemble(
     let canonical = parser::parse_dispatch_subject(&mail.subject).filter(|_| {
         parser::normalize_reply_subject(&mail.subject) == mail.subject && base.is_none() && !cancel
     });
+    let envelope = parser::parse_dispatch_subject(&mail.subject);
     if reserved {
         task.task_id.clear();
+    } else if base.is_none() && envelope.as_ref().zip(m.values.get("任务编号"))
+        .is_some_and(|(id, body)| id != body)
+    {
+        task.task_id.clear();
+        issues.push((Slot::TaskId, "主题与正文任务编号不一致".into()));
     } else if let Some(id) = field("任务编号", canonical.as_ref().or(resolved)) {
         task.task_id = id
-    } else if task.task_id.is_empty() && base.is_none() && action == Action::Dispatch {
-        task.task_id = crate::mail::generated_id(&mail.uid_key)
+    } else if task.task_id.is_empty() && base.is_none() {
+        if action == Action::Dispatch {
+            task.task_id = crate::mail::generated_id(&mail.uid_key);
+        } else if let Some(id) = envelope {
+            task.task_id = id;
+        } else if let [only] = states {
+            task.task_id = only.id.clone();
+        }
     }
     if let Some(v) = field("会话", o.session.as_ref()) {
         task.session_name = Some(v)
@@ -1251,18 +1276,18 @@ fn assemble(
             .collect::<Vec<_>>()
     };
     let mut rows = slots(&m, &o.steps);
-    if action == Action::Dispatch
-        && base.is_none()
-        && o.steps.is_empty()
-        && rows.is_empty()
-        && o.agent.is_some()
-        && !task.description.trim().is_empty()
-    {
+    let specified_steps = lines.iter().enumerate().any(|(i, l)| {
+        !o.ignored_lines.contains(&(i + 1)) && matches!(split_key_value(l), Some(("步骤", _)))
+    });
+    let goal = parser::implicit_dispatch_goal(&task.description, &task.requirements).filter(|_| {
+        action == Action::Dispatch && base.is_none() && !specified_steps
+            && !m.values.contains_key("操作") && !reserved && !mail.raw_body.trim().is_empty()
+            && o.steps.is_empty() && rows.is_empty()
+    });
+    let inferred_step = goal.is_some();
+    if let Some(goal) = goal {
         rows.push(DraftStep::Ready(natural(
-            &task.description,
-            o.agent.as_deref(),
-            o.model.clone(),
-            o.effort.clone(),
+            goal, o.agent.as_deref(), o.model.clone(), o.effort.clone(),
         )));
     }
     // A free-form note can arrive in the old step envelope. Keep its text
@@ -1336,13 +1361,16 @@ fn assemble(
             DraftStep::Missing(e) => issues.push((Slot::StepSlot(i), e.clone())),
         }
     }
-    req.independent_steps = !d.step_slots.is_empty();
+    // Correcting a field on an automatic step doesn't make it a new step table.
+    if reset || o.patches.iter().any(|p| p.slot == "step") {
+        req.independent_steps = !inferred_step && !d.step_slots.is_empty();
+    }
     if d.step_slots.is_empty() && (action == Action::Dispatch || matches!(slot, Some(Slot::Steps)))
     {
         issues.push((Slot::Steps, "请说明需要执行的步骤".into()));
     }
     if action == Action::Takeover && (o.needs_agent == Some(true)
-        || (base.is_none() && o.needs_agent.is_none()
+        || (base.is_none() && o.needs_agent.is_none() && !m.values.get("操作").is_some_and(|v| v == "接手")
             && req.takeover_request.as_ref().is_some_and(|r| r.agent.is_none()))) {
         req.takeover_request.as_mut().unwrap().agent = None;
         issues.insert(
@@ -1409,6 +1437,7 @@ pub(super) fn parse_offline_explicit(
     mail: Source,
     prior: Option<&Draft>,
     mode: SemanticMode,
+    states: &[MailState],
 ) -> Interpretation {
     let unavailable = |why: &str| Interpretation {
         cancel: false,
@@ -1477,8 +1506,14 @@ pub(super) fn parse_offline_explicit(
         }
     }
     if o.prior_draft != Some(Relation::Answer) {
+        let envelope = parser::parse_dispatch_subject(&mail.subject);
+        let reply = parser::normalize_reply_subject(&mail.subject) != mail.subject.trim()
+            || !mail.references.is_empty();
+        let goal = m.values.get("任务").is_some_and(|v| !v.trim().is_empty())
+            || (envelope.is_some() || reply) && m.values.get("要求").is_some_and(|v| !v.trim().is_empty());
         if fields.is_empty()
-            || (m.locked.is_empty() && !m.values.get("操作").is_some_and(|v| v == "接手"))
+            || (m.locked.is_empty() && !m.values.get("操作").is_some_and(|v| v == "接手")
+                && (!goal || prior.is_some() || fields.contains(&"步骤")))
         {
             return unavailable("没有可直接执行的明写协议或匹配缺项的单字段补答");
         }
@@ -1493,8 +1528,13 @@ pub(super) fn parse_offline_explicit(
         }
         if m.values.contains_key("操作") {
             o.action = Intent::Takeover;
+        } else if reply || (m.locked.is_empty() && states.iter().any(|s| {
+            matches!(s.status, MailStatus::Paused | MailStatus::Suspended)
+                && envelope.as_ref().or(m.values.get("任务编号")).is_some_and(|id| *id == s.id)
+        })) {
+            o.action = Intent::Followup;
         }
-        o.target = parser::parse_dispatch_subject(&mail.subject).map(Target::Resolved);
+        o.target = envelope.map(Target::Resolved);
     }
-    assemble(mail, prior, o, &lines, &[], None).unwrap_or_else(|e| unavailable(&e))
+    assemble(mail, prior, o, &lines, &[], states, None).unwrap_or_else(|e| unavailable(&e))
 }

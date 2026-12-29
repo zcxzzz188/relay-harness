@@ -5,53 +5,17 @@ import { version } from "../../package.json";
 import "../styles.css";
 import "./mobile.css";
 import App from "../App";
-import { desktopBridge } from "./workspace";
+import { desktopBridge, runSerialized } from "./workspace";
 import { TaskScreen } from "./TaskScreen";
 import { AccountScreen } from "./AccountScreen";
-import { usePhoneBack, usePhoneNavigation } from "./ChatChrome";
-import { boundedRefresh, interruptedNotice, isConnectionLoss, mergeConnection, mobileCapabilities, type DesktopMeta } from "./protocol";
+import { usePhoneBack, usePhoneNavigation, type Phone } from "./ChatChrome";
+import { boundedRefresh, dispatchForDesktop, isConnectionLoss, mergeConnection, mobileCapabilities, nextConnectionLoss, type DesktopMeta, type DispatchTarget } from "./protocol";
+import { messages, permissions, type Connection } from "./connection";
 // Apply the phone theme after all screen-specific styles.
 import "./workspace.css";
 
 type Action = "refresh" | "scan" | "retry" | "disconnect" | "unlink";
-type Page = "home" | "tasks" | "dispatch" | "accounts" | "connection";
-export type Connection = {
-  state: string; paired: boolean; code?: string; retry_after?: number;
-  meta?: DesktopMeta;
-};
-export const messages: Record<string, string> = {
-  disconnected: "已断开，配对已保留。重新连接后恢复同步和通知。",
-  unauthorized: "连接授权已过期，请重新连接。", missing: "记录已变化，请刷新重试。",
-  oversize: "内容过长，请缩短后再试。",
-  unpaired: "在桌面设置中开启手机访问，生成二维码后扫码。",
-  paired: "配对成功，正在连接桌面端。", busy: "正在连接…",
-  scanning: "请扫码，在桌面核对确认码后批准。",
-  relay_connect: "正在连接中继。", desktop_contact: "正在联系桌面。", desktop_verify: "正在验证桌面身份。",
-  remote_check: "桌面已收到，请核对两端确认码。", activation: "正在核实授权并激活设备。",
-  approval_pending: "确认码已到期，正在核实桌面是否已批准。",
-  verify_later: "等待核实。请重新连接，或在桌面核实后重新扫码。",
-  desktop_offline: "桌面离线，请确认电脑运行和联网。", route_missing: "连接授权不可用，请在桌面核实。",
-  relay_error: "中继连接失败，请检查网络和中继配置。",
-  relay_connect_timeout: "连接中继超时，请重试。", desktop_contact_timeout: "联系桌面超时，请重试。",
-  desktop_verify_timeout: "验证桌面身份或等待桌面收件超时，请重试。",
-  offline: "连接中断，正在重试。请检查桌面和网络连接。",
-  camera: "未获相机权限。请允许使用相机后再次扫码。",
-  local: "未获局域网访问权限。请在系统设置中允许访问后重试。",
-  invalid: "连接信息无效，请使用桌面端生成的配对码。",
-  expired: "二维码已过期，请重新生成。", cancelled: "已取消扫码。",
-  denied: "配对码无效或桌面拒绝了配对，请重新扫码。",
-  interrupted: interruptedNotice(false),
-  scan_interrupted: interruptedNotice(true),
-  certificate: "证书校验失败。连接已停止，请在桌面核实后重新配对。",
-  forbidden: "没有访问权限，请在桌面核实授权。",
-  limited: "请求过于频繁，请稍后再试。",
-  revoked: "设备授权已失效，请重新配对。",
-  rejected: "桌面未接受请求。", storage: "无法读取或保存设备授权，请重新配对。",
-  incompatible: "两端协议主版本不兼容，请更新后重新连接。",
-  update: "已连接，可用功能以双方支持的范围为准。",
-  unavailable: "原生连接不可用，请在 Android 应用中重试。",
-};
-export const permissions: Record<string, string> = { view: "查看", tasks: "任务控制", accounts: "账号与设置" };
+type Page = "home" | Parameters<Phone["open"]>[0];
 
 function ConnectionPage() {
   type Alerts = {enabled:boolean; allowed:boolean; unread:string[]; target?:string; scope?:string};
@@ -59,6 +23,8 @@ function ConnectionPage() {
   const [alerts,setAlerts] = useState<Alerts>();
   const [pending,setPending] = useState<Alerts>();
   const [target,setTarget] = useState<{id:string}>();
+  const [dispatchTarget,setDispatchTarget] = useState<DispatchTarget>();
+  const dispatchSeq = useRef(0);
   const canLeaveTask = useRef<(back?:boolean)=>boolean>(null);
   async function notifications(action = "status", id?:string) {
     if (document.hidden) return;
@@ -81,6 +47,7 @@ function ConnectionPage() {
     };
   }, []);
   const [page,setPage] = useState<Page>("home");
+  const report = typeof page === "object" ? page : undefined;
   usePhoneNavigation();
   usePhoneBack(()=>{exit(); return true}, page==="connection");
   useEffect(()=>{ window.scrollTo(0,0); },[page]);
@@ -91,20 +58,52 @@ function ConnectionPage() {
   const meta = link.meta;
   const unread = meta && alerts?.scope===meta.instance_id ? alerts.unread ?? [] : [];
   const identity = meta ? JSON.stringify([meta.instance_id,meta.receipt_scope]) : "";
-  if (binding.id !== identity) setBinding({id:identity,epoch:binding.epoch + (binding.id ? 1 : 0)});
+  if (binding.id !== identity) {
+    setBinding({id:identity,epoch:binding.epoch + (binding.id ? 1 : 0)});
+    setDispatchTarget(undefined);
+    if (report) setPage("home");
+  }
   const access=mobileCapabilities(meta);
   const {canList,canControl,canManage,canView,canDispatch,workspace,grantOnDesktop}=access;
-  const bridge=React.useMemo(()=>desktopBridge(exit),[meta?.instance_id,meta?.receipt_scope]);
-  useEffect(()=>()=>bridge.close(),[bridge]);
   const [busy, setBusy] = useState(false);
   const [offline,setOffline] = useState(false);
   const [checking,setChecking] = useState(false);
+  const lossStreak = useRef(0);
+  const hasMeta = useRef(false);
+  hasMeta.current = !!meta;
+  const markHealthy = React.useCallback(() => {
+    lossStreak.current = 0;
+    setChecking(false);
+    setOffline(false);
+  }, []);
+  const markLoss = React.useCallback(() => {
+    if (!hasMeta.current) {
+      setChecking(false);
+      setOffline(true);
+      return;
+    }
+    const next = nextConnectionLoss(lossStreak.current, true);
+    lossStreak.current = next.streak;
+    setChecking(false);
+    if (next.offline) setOffline(true);
+  }, []);
+  const bridge=React.useMemo(()=>desktopBridge(exit,markHealthy),[meta?.instance_id,meta?.receipt_scope,markHealthy]);
+  useEffect(()=>()=>bridge.close(),[bridge]);
   function updateConnection(next: Connection) {
     const transient=isConnectionLoss(next.state);
     setLink(prev=>mergeConnection(prev,next));
     if (next.state==="busy" || next.state==="limited") return;
+    if (transient) {
+      markLoss();
+      return;
+    }
+    if (next.meta) {
+      markHealthy();
+      return;
+    }
+    lossStreak.current = 0;
     setChecking(false);
-    setOffline(transient);
+    setOffline(false);
   }
   const [lastSync, setLastSync] = useState("");
   const [code, setCode] = useState("");
@@ -204,7 +203,7 @@ function ConnectionPage() {
   }, [monitorConnection]);
   useEffect(() => {
     if (!pending?.target || !meta || busy) return;
-    if (canList && pending.scope === meta.instance_id && canLeaveTask.current?.() !== false) {
+    if (canList && (pending.scope === meta.instance_id || pending.target === "legacy") && canLeaveTask.current?.() !== false) {
       setTarget({id:pending.target});
       setPage(workspace ? "home" : "tasks");
     }
@@ -218,8 +217,7 @@ function ConnectionPage() {
   // The tool pages refresh the same authenticated link. Apply a downgrade
   // to the mounted chat immediately, even while it is hidden behind a tool.
   function updateMeta(updated: DesktopMeta) {
-    setChecking(false);
-    setOffline(false);
+    markHealthy();
     setLink(prev=>prev.meta?.instance_id===updated.instance_id &&
       prev.meta.receipt_scope===updated.receipt_scope ? {...prev,meta:updated} : prev);
   }
@@ -227,57 +225,73 @@ function ConnectionPage() {
     if (active.current || document.hidden || limitedUntil.current > Date.now()) return false;
     active.current = true;
     try {
-      const next = await boundedRefresh(invoke<Connection>("connection",{action:"refresh"}));
+      const next = await runSerialized(() => boundedRefresh(invoke<Connection>("connection",{action:"refresh"})));
+      if (next.state==="busy") return false;
       if (next.state==="limited") limitedUntil.current=Date.now()+(next.retry_after||60)*1000;
       if (next.meta) {
         const updated=next.meta;
-        setChecking(false);
-        setOffline(false);
+        markHealthy();
         setLink(prev=>prev.meta===meta ? next : prev);
         setLastSync(new Date().toLocaleTimeString());
         return updated.instance_id===meta?.instance_id && updated.receipt_scope===meta.receipt_scope &&
           mobileCapabilities(updated).canDispatch;
       }
       if (["revoked","unpaired","unauthorized","forbidden","incompatible","route_missing"].includes(next.state)) exit(next);
-      else if (isConnectionLoss(next.state)) {setChecking(false);setOffline(true)}
-    } catch { setChecking(true); }
+      else if (isConnectionLoss(next.state)) markLoss();
+    } catch { markLoss(); }
     finally { active.current=false; }
     return false;
   }
   useEffect(()=>{
     if(!workspace || page!=="home") return;
-    let stopped=false,timer=0;
-    const interval=offline || checking ? 2500 : alerts?.enabled || !canDispatch ? 5000 : 15000;
+    let stopped=false,timer=0,resumeTimer=0;
+    const interval=offline ? 3000 : alerts?.enabled || !canDispatch ? 10000 : 25000;
     async function sync(){
       await refreshPermissions();
       if(!stopped) timer=window.setTimeout(sync,interval);
     }
-    const resume=()=>{if(!document.hidden) void refreshPermissions()};
+    const resume=()=>{
+      clearTimeout(resumeTimer);
+      if(!document.hidden) resumeTimer=window.setTimeout(()=>void refreshPermissions(),250);
+    };
     document.addEventListener("visibilitychange",resume);
     window.addEventListener("online",resume);
     timer=window.setTimeout(sync,interval);
-    return ()=>{stopped=true;clearTimeout(timer);document.removeEventListener("visibilitychange",resume);window.removeEventListener("online",resume)};
-  },[workspace,page,alerts?.enabled,meta,canDispatch,offline,checking]);
-  const status = offline ? "离线 · 正在重连" : checking ? "正在核实连接" : meta ? meta.receipt_scope ? "远程中继 · 在线" : "私网 · 在线"
+    return ()=>{stopped=true;clearTimeout(timer);clearTimeout(resumeTimer);document.removeEventListener("visibilitychange",resume);window.removeEventListener("online",resume)};
+  },[workspace,page,alerts?.enabled,meta,canDispatch,offline]);
+  const status = offline ? "离线 · 重连中" : !meta && checking ? "连接中" : meta ? meta.receipt_scope ? "远程中继 · 在线" : "私网 · 在线"
     : link.state==="disconnected" ? "已断开" : link.state==="busy" || link.state==="paired" ? "连接中" : "未连接";
   const home = <div hidden={page!=="home"}><App key={binding.epoch} phone={{
     invoke:bridge.invoke, paused:page!=="home", ready:workspace, status, offline,
     ...access, refresh:refreshPermissions,
     tasks:workspace && canDispatch, accounts:workspace && canManage,
+    instanceId:meta?.instance_id,
+    receiptScope:meta?.receipt_scope,
+    onControlDisconnect:meta?.receipt_scope ? next => {
+      if (["revoked","unpaired","incompatible","route_missing","forbidden","unauthorized"].includes(next.state)) exit(next);
+      else updateConnection(next);
+    } : exit,
     open:next=>{setTarget(undefined);setPage(next)}, alerts:alerts?.enabled??false,
+    dispatched:info=>{
+      if (workspace) setDispatchTarget({...info,desktop:identity,seq:++dispatchSeq.current});
+      else if (info.id) {setTarget({id:info.id});setPage("tasks")}
+    },
     notice:!meta ? checking ? status : messages[link.state] || status : !workspace ?
-      (canDispatch ? "当前电脑支持表单派发，请从下方进入。" : canList || canView ? "可从下方查看已开放的功能。" : "当前电脑未开放手机功能。") :
+      (canDispatch ? "当前电脑仅支持多步骤派发。" : canList || canView ? "可通过侧边栏或底部查看已开放的功能。" : "当前电脑未开放手机功能。") :
       !canControl ? "当前电脑未开放任务控制，可查看会话。" : undefined,
     target:page==="home" && workspace ? target?.id : undefined,consumed:()=>setTarget(undefined),
+    dispatchTarget:page==="home" && workspace ? dispatchForDesktop(dispatchTarget,identity) : undefined,
+    clearDispatchTarget:()=>setDispatchTarget(undefined),
+    onHealthy:markHealthy,
+    onSyncLoss:markLoss,
     unread, read:id=>void notifications("read",id),
     notify:on=>void notifications(on?"enable":"disable")}}/></div>;
   // Retain the draft, attachments and scroll position while opening a tool.
   return <>{home}
-    {page==="accounts" && meta && <AccountScreen desktop={meta} setMeta={updateMeta} unread={unread.length}
-      onExit={exit} onTasks={dispatch=>setPage(dispatch?"dispatch":"tasks")}/>}
-    {(page==="tasks" || page==="dispatch") && meta && <TaskScreen canLeave={canLeaveTask} target={target} consumed={()=>setTarget(undefined)} unread={unread.length}
-      startDispatch={page==="dispatch"} desktop={meta} setMeta={updateMeta} lastSync={lastSync} onExit={exit}
-      onAccounts={()=>setPage("accounts")} />}
+    {page==="accounts" && meta && <AccountScreen desktop={meta} setMeta={updateMeta} onExit={exit}/>}
+    {(page==="tasks" || report) && meta && <TaskScreen key={binding.epoch} canLeave={canLeaveTask}
+      target={target} consumed={()=>setTarget(undefined)} report={report}
+      desktop={meta} setMeta={updateMeta} lastSync={lastSync} onExit={exit}/>}
     {page==="connection" &&
     <div className="mobile-shell">
       <header>

@@ -985,7 +985,7 @@ impl Desk {
                 Some(hello)
             };
             let meta = DesktopMeta {
-                alerts: tasks::phone_alerts(&self.task_source),
+                alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(),
                 desktop_version: env!("CARGO_PKG_VERSION").into(),
                 protocol_major: PROTOCOL_MAJOR,
                 protocol_minor: 0,
@@ -995,7 +995,7 @@ impl Desk {
                 features: vec![],
             };
             match meta.negotiate(hello.as_ref()) {
-                Ok(meta) => peer.pipe.send(&r.rid, response(200), &meta)?,
+                Ok(meta) => peer.pipe.send(&r.rid, response(200), &tasks::with_alerts(meta, &self.task_source))?,
                 Err(status) => peer.pipe.send_bytes(&r.rid, response(status), &[])?,
             }
         } else if r.op != Op::Unlink {

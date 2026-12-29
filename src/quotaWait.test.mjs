@@ -19,6 +19,7 @@ test("并发等待卡片仅列出未完成的步骤", () => {
     failed_step_pos: 0, completed_outputs: [{ step_index: 3 }], quota_wait: wait,
   };
   assert.deepEqual(remainingPausedSteps(paused), [{ index: 1 }, { index: 4 }]);
+  assert.deepEqual(remainingPausedSteps({...paused,quota_wait:null}), [{ index: 1 }, { index: 4 }]);
 });
 
 test("GPT 与 Gemini 已知恢复时间均统一显示预计恢复与自动继续", () => {

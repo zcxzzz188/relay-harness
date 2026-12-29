@@ -89,7 +89,8 @@ export function buildEditableSelections(caps: AgentCapability[], stored: Selecti
     if (!effort || (available.length && !available.includes(effort))) {
       effort = available.find((e) => e === "medium" || e === "high") || available[0] || "high";
     }
-    next[cap.name] = { model, effort, available_efforts: available };
+    next[cap.name] = { model, effort, available_efforts: available,
+      ...(existing?.role_defaults && {role_defaults: existing.role_defaults}) };
   }
   return next;
 }
@@ -103,8 +104,10 @@ export function changedModelSelections(caps: AgentCapability[], initial: Selecti
     if (!after) continue;
     const model = after.model.trim();
     const effort = after.effort.trim();
-    if (model === before?.model && effort === before.effort) continue;
-    edits[cap.name] = { model, effort, available_efforts: settingsEfforts(cap, model) };
+    const rolesEdited = JSON.stringify(before?.role_defaults) !== JSON.stringify(after.role_defaults);
+    if (model === before?.model && effort === before.effort && !rolesEdited) continue;
+    edits[cap.name] = { model, effort, available_efforts: settingsEfforts(cap, model),
+      ...(rolesEdited && {role_defaults: after.role_defaults}) };
   }
   return edits;
 }

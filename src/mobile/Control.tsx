@@ -1,5 +1,6 @@
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { displayTitle } from "../progress";
 import {
   takeoverLiveEfforts,
   takeoverLiveModels,
@@ -7,10 +8,10 @@ import {
   takeoverQueryNotice,
   type TakeoverQueryStatus,
 } from "../modelSettings";
-import type { AgentCapability, AgentKind, AgentModelSelection, ModelSettingsPayload } from "../types";
-import { desktopBridge, WorkspaceProtocolError } from "./workspace";
-import { messages, type Connection } from "./main";
-import { canReplaceTakeover, chooseModel, dispatchOptions, protocolLabel, visibleActions, type DispatchSupport } from "./protocol";
+import type { AgentCapability, AgentKind, AgentModelSelection, AttachmentUpload, ModelSettingsPayload } from "../types";
+import { desktopBridge, runSerialized, WorkspaceProtocolError } from "./workspace";
+import { messages, type Connection } from "./connection";
+import { batchAction, type BatchTarget, canReplaceTakeover, chooseModel, dispatchOpenMeta, dispatchOptions, protocolLabel, sendWhenIdle, visibleActions, type DispatchSupport } from "./protocol";
 
 type Model = {agent:string;model:string;preferred:boolean;efforts:Record<string,string>};
 type Catalog = {
@@ -20,7 +21,7 @@ type Catalog = {
   live?:Record<string,boolean>;
   notes?:Record<string,string>;
 };
-type Receipt = {state:string;reason:string;id:string;task:string};
+type Receipt = {state:string;reason:string;id:string;task:string;session?:string};
 type Line = {agent:string;model:string;effort:string;instruction:string};
 export type StepConfig = Partial<Line> & {pending?:boolean;requested?:string;supplement?:boolean};
 export type Approval={key:string;step:number;agent:string;tool:string;summary:string;detail:string};
@@ -32,7 +33,22 @@ const levels=["low","medium","high","xhigh","max","ultra"];
 const empty:Line={agent:"Gpt",model:"",effort:"",instruction:""};
 
 async function send<T>(query:Query) {
-  return invoke<Connection & {page?:{data:T}}>("connection",{action:"tasks",query});
+  return runSerialized(() => invoke<Connection & {page?:{data:T}}>("connection",{action:"tasks",query}));
+}
+
+export async function runBatchAction(item: BatchTarget | undefined, operation: Parameters<typeof batchAction>[1],
+  selection?: Parameters<typeof batchAction>[2], scope?: string) {
+  const query = batchAction(item, operation, selection);
+  const previous = scope && localStorage.getItem(scope);
+  const key = previous || Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, "0")).join("");
+  if (scope) localStorage.setItem(scope, key);
+  const reply = await sendWhenIdle(() => send<Receipt>(previous ? {operation:"receipt",key} : {...query,key}),
+    { stopped: () => document.hidden });
+  const receipt = reply.page?.data;
+  if (scope && (receipt || reply.state === "busy" && !previous)) localStorage.removeItem(scope);
+  if (!receipt || !["accepted", "done"].includes(receipt.state)) {
+    throw new Error(receipt?.reason || messages[reply.state] || "未收到回执，请刷新对话核对当前状态。");
+  }
 }
 
 function catalogToCapabilities(catalog: Catalog): AgentCapability[] {
@@ -75,10 +91,15 @@ function catalogToDefaults(catalog: Catalog): Record<string, AgentModelSelection
   return defaults;
 }
 
-export function Control({support,instance,scope,enabled,target,detailId,dispatch,open,refresh,disconnect,canLeave}:{
+export function Control({support,instance,scope,enabled,target,detailId,dispatch,draft,open,refresh,disconnect,canLeave,submitting}:{
   detailId:string;
+  draft?:{
+    project:string; session:string; allowed:string[]; title:string; requirements:string;
+    attachments:AttachmentUpload[]; submitted:()=>void;
+  };
   canLeave:Ref<(back?:boolean)=>boolean>;
-  support:DispatchSupport & {workspace?:boolean};instance:string;scope?:string;enabled:boolean;target?:Target;dispatch:boolean;open:(id:string)=>void;refresh:()=>void;disconnect:(c:Connection)=>void;
+  submitting?:{current:boolean};
+  support:DispatchSupport & {workspace?:boolean;livePause?:boolean};instance:string;scope?:string;enabled:boolean;target?:Target;dispatch:boolean;open:(id:string,meta?:{sessionId?:string;task?:string})=>void;refresh:()=>void;disconnect:(c:Connection)=>void;
 }) {
   const {extended,dispatchFields,uploads:canUpload,workspace:canWorkspace}=support;
   const storage="operations."+instance+(scope?"."+scope:"");
@@ -105,18 +126,21 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
   const [info,setInfo]=useState("");
   const [busy,setBusy]=useState(false);
   const lock=useRef(false);
-  const [project,setProject]=useState("");
-  const [session,setSession]=useState("");
-  const [allowed,setAllowed]=useState<string[]>(["Gpt","Gemini"]);
-  const [taskId,setTaskId]=useState("");
+  const initial=useRef(draft).current;
+  const [project,setProject]=useState(initial?.project ?? "");
+  const [session,setSession]=useState(initial?.session ?? "");
+  const [allowed,setAllowed]=useState(initial?.allowed ?? ["Gpt","Gemini"]);
+  const first={...empty,agent:initial?.allowed[0] || empty.agent};
   const [sessionName,setSessionName]=useState("");
   const [expectedReturn,setExpectedReturn]=useState("");
   const [checkpoints,setCheckpoints]=useState("");
-  const [title,setTitle]=useState("");
-  const [requirements,setRequirements]=useState("");
+  const [title,setTitle]=useState(initial?.title ?? "");
+  const [requirements,setRequirements]=useState(initial?.requirements ?? "");
+  const dispatchTitle=title.trim() || Array.from(requirements.trim().split(/[\r\n]/)[0]).slice(0,20).join("");
   const [uploads,setUploads]=useState<File[]>([]);
+  const attached=canUpload ? initial?.attachments ?? [] : [];
   const [files,setFiles]=useState("");
-  const [lines,setLines]=useState<Line[]>([empty]);
+  const [lines,setLines]=useState<Line[]>([first]);
   const [mode,setMode]=useState("Serial");
   const [request,setRequest]=useState("");
   const [decision,setDecision]=useState("");
@@ -124,6 +148,7 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
   const chat=verb==="message"||verb==="correct";
   const compose=dispatch||chat;
   const current=dispatch?"dispatch":verb;
+  const pauseLive = current==="pause" && target?.status==="running" && support.livePause;
   const existing=catalog?.sessions.find(s=>s.id===session && s.project===project);
   const agents=(dispatch?(session ? existing?.allowed ?? [] : allowed):target?.allowed||[])
     .filter(agent=>protocolLabel(names,agent));
@@ -131,7 +156,7 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
   latest.current={open,refresh,disconnect};
   const delay=useRef(0);
   function clearInputs(){
-    setExpectedReturn("");setTaskId("");setSessionName("");setCheckpoints("");setTitle("");setRequirements("");setFiles("");setUploads([]);setLines([empty]);
+    setExpectedReturn("");setSessionName("");setCheckpoints("");setTitle("");setRequirements("");setFiles("");setUploads([]);setLines([empty]);
   }
   // Back unwinds the preview and the current operation before leaving the task.
   useImperativeHandle(canLeave,()=> (back=false)=>{
@@ -139,14 +164,12 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
     if(back && preview){setPreview(undefined);return false}
     const edited=lines.some(line=>line.model || line.effort || line.instruction);
     const dirty=dispatch
-      ? edited || lines.length>1 || lines[0].agent!==empty.agent || mode!=="Serial" || project || session ||
-        allowed.join(",")!=="Gpt,Gemini" || taskId || sessionName || expectedReturn || checkpoints || title || requirements || uploads.length || files
+      ? edited || lines.length>1 || lines[0].agent!==first.agent || mode!=="Serial" ||
+        project!==initial?.project || session!==initial?.session || allowed.join()!==initial?.allowed.join() ||
+        sessionName || expectedReturn || checkpoints || title!==initial?.title ||
+        requirements!==initial?.requirements || uploads.length || files
       : verb && (edited || decision);
     if(dirty && !window.confirm("离开会丢弃未提交的内容，确定离开？")) return false;
-    if(dispatch && dirty){
-      clearInputs();
-      setProject("");setSession("");setAllowed(["Gpt","Gemini"]);
-    }
     if(back && verb){setVerb("");return false}
     return true;
   });
@@ -156,7 +179,7 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
     takeoverBridge.current?.close();
     takeoverBridge.current=null;
     setTakeoverQuery({status:"idle",error:null});
-    setPreview(undefined);setVerb("");setLines([empty]);setCatalog(undefined);setRefreshCatalog(false);setMode("Serial");
+    setPreview(undefined);setVerb("");setLines([first]);setCatalog(undefined);setRefreshCatalog(false);setMode("Serial");
   },[instance,scope,dispatch,detailId]);
   const unavailable=!!(verb && !dispatch && target && !target.actions?.includes(verb));
   useEffect(()=>{
@@ -187,22 +210,24 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
     setPending(next);
   }
   function handle(key:string,r:Receipt,submitted:boolean){
-    setInfo((r.task?r.task+" · ":"")+r.reason);
+    setInfo(r.reason);
     originals.current.delete(key);
     if(scope&&r.state==="rejected"){setCatalog(undefined);setPreview(undefined)}
     if(scope)setAccepted(keys=>r.state==="accepted" ?
       (keys.includes(key)?keys:[...keys,key]) : keys.filter(k=>k!==key));
     if(r.state!=="accepted")remember(key);
     else if(submitted || pending[key]==="")remember(key,r.id);
+    const openMeta = dispatch ? dispatchOpenMeta(r, session, submitted) : undefined;
     if(!submitted && pending[key]==="" && r.id && ["done","accepted"].includes(r.state)){
       clearInputs();
-      latest.current.open(r.id);
+      latest.current.open(r.id, openMeta);
     }
     if(submitted){
       setPreview(undefined);setVerb("");
       if(r.state==="accepted" || r.state==="done"){
         clearInputs();
-        latest.current.open(r.id);
+        initial?.submitted();
+        latest.current.open(r.id, openMeta);
       }
       latest.current.refresh();
     }else if(r.state!=="accepted")latest.current.refresh();
@@ -365,23 +390,31 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
     if(dispatch){
       if(session && !existing)return setInfo("会话或项目已变化，请重新选择。");
       if(!dispatchFields&&!project)return setInfo("当前电脑要求先选择项目。");
-      if(!agents.length||!title.trim()||!requirements.trim())return setInfo("请选择会话准入并填写标题和要求。");
+      if(!agents.length||!requirements.trim())return setInfo("请选择会话准入并填写任务要求。");
       const steps=lines.map(line=>({...line,model:selectedModel(line)}));
       const invalid=steps.findIndex((s,i)=>!agents.includes(s.agent)||!s.model||!modelFor(lines[i])?.efforts[s.effort]||!s.instruction.trim());
       if(invalid>=0)return setInfo("请检查第 "+(invalid+1)+" 步的准入、模型、档位和指令。");
-      body={...dispatchOptions(support,{mode,taskId,session,sessionName,checkpoints,expectedReturn}),
-        project,session:session||undefined,allowed:session?undefined:agents,title,requirements,steps,
+      body={...dispatchOptions(support,{mode,taskId:"",session,sessionName,checkpoints,expectedReturn}),
+        project,session:session||undefined,allowed:session?undefined:agents,title:dispatchTitle,requirements,steps,
         files:files.trim()?files.trim().split(/\r?\n/).map(v=>v.trim()):[]};
     }else{
-      if(!target?.actions?.includes(current)||!target.revision)return setInfo("任务已变化，请刷新。");
+      if(!target?.id||!target.actions?.includes(current)||!target.revision)return setInfo("缺少任务信息或任务已变化，请刷新后再试。");
+      if (pauseLive || current==="interrupt") {
+        try {
+          setPreview(batchAction(target, pauseLive ? "pauseLive" : "interrupt"));
+          setInfo("");
+        } catch (error) { setInfo(String(error)); }
+        return;
+      }
+      if (!target.expected || current==="correct" && !target.live_key)
+        return setInfo("缺少当前步骤的信息，请刷新任务后再试。");
       const line=lines[0];
       if(current==="takeover"&&!agents.includes(line.agent))return setInfo("请选择已准入的接手 Agent。");
       if(chat&&(!agents.includes(line.agent)||!modelFor(line)?.efforts[line.effort]||!line.instruction.trim()))
         return setInfo("请选择准入的 Agent、模型、档位并输入消息。");
       if(current==="approval"&&(!approval||!decision))return setInfo("请选择待审批操作和决定。");
       body={batch:id,expected:target.expected,kind:current==="approval"?decision:current==="pause"?target.status:
-
-        current==="correct"||current==="interrupt"?target.live_key:undefined,
+        current==="correct"?target.live_key:undefined,
         ...(current==="approval"?{extra:request}:{}),
         ...(chat?{agent:line.agent,model:modelFor(line)?.model,effort:line.effort,extra:line.instruction.trim()}:{}),
         ...(current==="takeover"?{agent:line.agent,model:line.model||undefined,effort:line.effort||undefined,extra:line.instruction}: {})};
@@ -395,7 +428,9 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
       setInfo("任务已变化，请重新确认。");setPreview(undefined);return;
     }
     if(current==="approval"&&!approval){setInfo("审批状态已变化，请重新核对。");setPreview(undefined);return}
-    if((current==="interrupt"||current==="correct")&&JSON.parse(preview.payload!).kind!==target?.live_key){
+    const payload=JSON.parse(preview.payload!);
+    if(((current==="interrupt"||current==="correct") && payload.kind!==target?.live_key) ||
+       (pauseLive && payload.live_key!==target?.live_key)){
       setInfo("运行步骤已变化，请重新确认。");setPreview(undefined);return;
     }
     if(scope && retryKey) {
@@ -404,12 +439,12 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
         setPreview(undefined);setInfo("原请求仍待核实，只能用原内容和修订重试。");return;
       }
     }
-    lock.current=true;setBusy(true);
+    lock.current=true;if(submitting)submitting.current=true;setBusy(true);
     const key=retryKey||Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,"0")).join("");
     try{
       if(scope)originals.current.set(key,preview);
       remember(key,preview.id||"");
-      if(dispatch && canUpload && uploads.length) {
+      if(dispatch && canUpload && (attached.length || uploads.length)) {
         const attachments=await Promise.all(uploads.map(async file=>{
           const data_base64=await new Promise<string>((resolve,reject)=>{
             const reader=new FileReader();
@@ -421,13 +456,13 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
         }));
         const bridge=desktopBridge(disconnect);
         try {
-          const payload=JSON.stringify({...JSON.parse(preview.payload!),attachments});
+          const payload=JSON.stringify({...JSON.parse(preview.payload!),attachments:[...attached,...attachments]});
           handle(key,await bridge.invoke<Receipt>("dispatch",{key,payload}),true);
         } finally { bridge.close(); }
         return;
       }
-      const reply=await send<Receipt>({...preview,key});
-      if (preview.operation === "takeover") {
+      const reply=await sendWhenIdle(()=>send<Receipt>({...preview,key}),{stopped:()=>document.hidden});
+      if (preview.operation === "takeover" && reply.state !== "busy") {
         const receipt = reply.page?.data;
         window.alert(receipt ? "接手反馈 · " + receipt.reason :
           "未收到接手回执，请刷新任务核对状态，避免重复提交。");
@@ -449,7 +484,7 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
       if(scope)error({state:"interrupted",paired:true});
       else setInfo("未能确认提交结果，请核对桌面任务。");
     }
-    finally{lock.current=false;setBusy(false);setPreview(undefined)}
+    finally{lock.current=false;if(submitting)submitting.current=false;setBusy(false);setPreview(undefined)}
   }
 
   const blocked=busy||!enabled||!!(scope&&retryKey&&!originals.current.has(retryKey))||
@@ -458,7 +493,7 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
   const show=dispatch||!!target;
   const label=(v:string)=>v==="resume"&&target?.original?.pending?"继续接手":verbs[v];
   return <section className="control">
-    {info&&<div role="status">{info}</div>}
+    {info&&(!dispatch||!catalog)&&<div role="status">{info}</div>}
     {Object.keys(pending).length>0&&<p>正在核对 {Object.keys(pending).length} 条回执，不会自动重新提交。</p>}
     {show&&enabled&&!current&&target&&visibleActions(target.mode,target.actions??[],target.original?.pending)
       .filter(v=>verbs[v] && (!target.allowed || agents.length || !["takeover","resume","message","correct"].includes(v))).map(v=><button key={v} disabled={blocked} onClick={()=>{
@@ -467,7 +502,7 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
     {target&&enabled&&!target.actions?.length&&["queued","running","paused","quota"].includes(target.status)&&
       <p>此批次当前没有可安全执行的操作，请在桌面核对项目、队列或检查点。</p>}
     {show&&enabled&&current&&<article>
-      <h2>{label(current)}{target?" · "+target.task:""}</h2>
+      {!dispatch&&<h2>{label(current)}</h2>}
       {verb==="message"&&<p>沿用本会话的项目、准入与上下文，按顺序执行，不打断正在运行的步骤。</p>}
       {verb==="correct"&&<p>打断本批次正在执行的步骤，优先在原会话执行新指令。原批次不会自动继续，已产生的修改保留。</p>}
       {verb==="interrupt"&&<p>将打断本批次所有正在运行的步骤，保留已产生的修改和其他排队任务。</p>}
@@ -483,36 +518,33 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
               </select></label></>:<p>申请已变化，请取消后重新核对。</p>}
           </>}
           {dispatch&&catalog&&<>
-            {!catalog.projects.length&&<p>{dispatchFields?"可在无项目会话中派发。":"当前电脑要求选择项目，请先在电脑上添加可用项目。"}</p>}
-            <label>项目<select value={project} onChange={e=>{setProject(e.target.value);setSession("")}}>
-              <option value="" disabled={!dispatchFields}>{dispatchFields?"无项目 · 普通会话":"请选择项目"}</option>
-              {catalog.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
-            </select></label>
-            <label>会话<select value={session} onChange={e=>setSession(e.target.value)}><option value="">新建会话</option>
-              {catalog.sessions.filter(s=>s.project===project).map(s=><option key={s.id} value={s.id}
-                disabled={!s.allowed.some(a=>protocolLabel(names,a))}>{s.name} · {s.id.slice(-6)}</option>)}
-            </select></label>
-            <div>准入{existing?"（沿用会话）":""}</div>
-            <div className="choices">{Object.entries(names).map(([a,name])=><label key={a}>
-              <input type="checkbox" disabled={!!existing || agents.length===1 && agents.includes(a)} checked={agents.includes(a)} onChange={e=>setAllowed(e.target.checked?[...allowed,a]:allowed.filter(v=>v!==a))}/>{name}
-            </label>)}</div>
+            {initial?.session ? <small>{existing ? "当前对话 · "+displayTitle(existing.name) : "会话或项目已变化，请重新打开对话。"}</small> : <details open={!dispatchFields}>
+              <summary>{catalog.projects.find(p=>p.id===project)?.name || (dispatchFields?"无项目":"选择项目")} · {agents.map(a=>names[a]).join(" / ")}</summary>
+              <label>项目<select value={project} onChange={e=>{setProject(e.target.value);setSession("")}}>
+                <option value="" disabled={!dispatchFields}>{dispatchFields?"无项目 · 新对话":"请选择项目"}</option>
+                {catalog.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
+              </select></label>
+              {!canWorkspace&&<label>会话<select value={session} onChange={e=>setSession(e.target.value)}><option value="">新建会话</option>
+                {catalog.sessions.filter(s=>s.project===project).map(s=><option key={s.id} value={s.id}
+                  disabled={!s.allowed.some(a=>protocolLabel(names,a))}>{displayTitle(s.name)}</option>)}
+              </select></label>}
+              <div className="choices">准入{Object.entries(names).map(([a,name])=><label key={a}>
+                <input type="checkbox" disabled={!!existing || agents.length===1 && agents.includes(a)} checked={agents.includes(a)} onChange={e=>setAllowed(e.target.checked?[...allowed,a]:allowed.filter(v=>v!==a))}/>{name}
+              </label>)}</div>
+            </details>}
             {extended&&<label>执行方式<select value={mode} onChange={e=>setMode(e.target.value)}>
               <option value="Serial">串行 · 按步骤顺序执行</option><option value="Parallel">并发 · 独立步骤同时执行</option>
             </select></label>}
-            {dispatchFields&&<label>任务编号<input placeholder="留空自动分配" value={taskId} onChange={e=>setTaskId(e.target.value)}/></label>}
-            {dispatchFields&&!session&&<label>新会话名称<input placeholder="留空使用任务标题" value={sessionName} onChange={e=>setSessionName(e.target.value)}/></label>}
-            {canUpload&&<label>输入附件<input type="file" multiple onChange={e=>{setUploads(Array.from(e.target.files??[]));e.target.value=""}}/>
-              {uploads.map((f,i)=><span key={i}>{f.name}（{f.size} 字节）</span>)}
-              {!!uploads.length&&<button onClick={()=>setUploads([])}>清空附件</button>}</label>}
-            {dispatchFields&&<label>检查点<textarea rows={2} value={checkpoints} onChange={e=>setCheckpoints(e.target.value)}/></label>}
-            <label>标题<input value={title} maxLength={120} onChange={e=>setTitle(e.target.value)}/></label>
-            <label>任务要求<textarea rows={3} value={requirements} onChange={e=>setRequirements(e.target.value)}/></label>
+            {attached.map((file,i)=><small key={i}>随消息发送 · {file.file_name}</small>)}
+            <label>任务要求<textarea rows={2} value={requirements} onChange={e=>setRequirements(e.target.value)}/></label>
           </>}
-          {compose&&catalog&&<button type="button" className="back" disabled={refreshCatalog} onClick={()=>{setInfo("");setRefreshCatalog(true)}}>{refreshCatalog?"刷新中…":"刷新模型"}</button>}
           {compose&&catalog&&lines.map((line,i)=>{
             const model=modelFor(line);
             return <div key={i} className="step-edit">
-              <strong>{dispatch?"第 "+(i+1)+" 步":"回复配置"}</strong>
+              <div className="step-edit-head">
+                <strong>{dispatch?"第 "+(i+1)+" 步":"回复配置"}</strong>
+                {i===0&&<button type="button" className="back" disabled={refreshCatalog} onClick={()=>{setInfo("");setRefreshCatalog(true)}}>{refreshCatalog?"刷新中…":"刷新模型"}</button>}
+              </div>
               <select aria-label="执行 Agent" value={agents.includes(line.agent)?line.agent:""} onChange={e=>update(i,{...line,agent:e.target.value,model:"",effort:""})}>
                 <option value="" disabled>选择 Agent</option>{agents.map(a=><option key={a} value={a}>{names[a]}</option>)}
               </select>
@@ -571,15 +603,25 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
           })}
           {dispatch&&<>
             {!preview&&<button onClick={()=>setLines([...lines,{...empty,agent:agents[0]||"Gpt"}])}>添加{mode==="Parallel"?"并发":"串行"}步骤</button>}
-            {dispatchFields&&<label>预期返回内容<textarea rows={2} value={expectedReturn} onChange={e=>setExpectedReturn(e.target.value)}/></label>}
-            <label>返回文件（可选）<textarea value={files} rows={2} placeholder={dispatchFields?"每行一个项目内电脑绝对路径，或单独填“审查所需”":"每行一个项目内电脑绝对路径"} onChange={e=>setFiles(e.target.value)}/></label>
+            <details>
+              <summary>标题、附件与返回选项</summary>
+              <label>标题<input value={title} placeholder="默认取任务要求首行前 20 字" maxLength={120} onChange={e=>setTitle(e.target.value)}/></label>
+              {dispatchFields&&!session&&<label>新会话名称<input placeholder="留空使用任务标题" value={sessionName} onChange={e=>setSessionName(e.target.value)}/></label>}
+              {canUpload&&<label>输入附件<input type="file" multiple onChange={e=>{setUploads(Array.from(e.target.files??[]));e.target.value=""}}/>
+                {uploads.map((f,i)=><span key={i}>{f.name}（{f.size} 字节）</span>)}
+                {!!uploads.length&&<button onClick={()=>setUploads([])}>清空附件</button>}</label>}
+              {dispatchFields&&<label>检查点<textarea rows={2} value={checkpoints} onChange={e=>setCheckpoints(e.target.value)}/></label>}
+              {dispatchFields&&<label>预期返回内容<textarea rows={2} value={expectedReturn} onChange={e=>setExpectedReturn(e.target.value)}/></label>}
+              <label>返回文件（可选）<textarea value={files} rows={2} placeholder={dispatchFields?"每行一个项目内电脑绝对路径，或单独填“审查所需”":"每行一个项目内电脑绝对路径"} onChange={e=>setFiles(e.target.value)}/></label>
+            </details>
           </>}
         </fieldset>
-        {current==="pause"&&<p>{target?.status==="running"?target.mode==="并发"?"暂停未完成的并发步骤，继续时将从这些步骤重新执行。":"当前步骤继续执行。若已是末步，将按实际结果结束。":target?.status==="quota"?"停止自动恢复，保留原步骤。":"停止排队，继续时重新入队。"}</p>}
+        {current==="pause"&&<p>{target?.status==="running"?target.mode==="并发"?"暂停未完成的并发步骤，继续时将从这些步骤重新执行。":pauseLive?"暂停当前步骤并保留进度，接手时从这一步继续。":"当前步骤继续执行。若已是末步，将按实际结果结束。":target?.status==="quota"?"停止自动恢复，保留原步骤。":"停止排队，继续时重新入队。"}</p>}
         {target&&(current==="resume"||current==="takeover")&&<p>{target.original?.pending?"待接手配置":"原配置"} · {protocolLabel(names,target.original?.agent||"")} {target.original?.model} {target.original?.requested&&target.original.requested+" → "}{target.original?.effort}{target.original?.supplement&&" · 含补充指令"}。{target.original?.pending&&current==="takeover"&&"重新接手将替换这份配置和补充指令。"}请先核对已产生的操作，重试可能重复产生影响。</p>}
         {preview&&<><p>请核对以上内容，确认后将由桌面执行。</p>
-          {dispatch&&<pre>{[mode==="Parallel"?"并发":"串行",dispatchFields&&taskId||"自动编号",existing?.name||dispatchFields&&sessionName||title,agents.join(" / "),title,requirements,...(dispatchFields?[checkpoints,expectedReturn]:[]),...lines.map((l,i)=>(i+1)+". "+names[l.agent]+" · "+selectedModel(l)+" · "+l.effort+" → "+(selectedModel(l)===modelFor(l)?.model?modelFor(l)?.efforts[l.effort]:"按桌面能力映射")+"\n"+l.instruction),...uploads.map(f=>f.name),files].join("\n")}</pre>}
+          {dispatch&&<pre>{[mode==="Parallel"?"并发":"串行",existing?.name||dispatchFields&&sessionName||dispatchTitle,agents.join(" / "),dispatchTitle,requirements,...(dispatchFields?[checkpoints,expectedReturn]:[]),...lines.map((l,i)=>(i+1)+". "+names[l.agent]+" · "+selectedModel(l)+" · "+l.effort+" → "+(selectedModel(l)===modelFor(l)?.model?modelFor(l)?.efforts[l.effort]:"按桌面能力映射")+"\n"+l.instruction),...attached.map(f=>f.file_name),...uploads.map(f=>f.name),files].join("\n")}</pre>}
         </>}
+        {dispatch&&info&&<div role="status">{info}</div>}
         <div className="control-actions" ref={actionsRef}>
           {!preview&&current==="resume"&&target&&canReplaceTakeover(target.mode,target.actions??[],target.original?.pending)&&
             <button className="back" disabled={blocked} onClick={()=>{setInfo("");setVerb("takeover")}}>修改接手配置</button>}

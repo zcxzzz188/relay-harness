@@ -4,45 +4,91 @@ use std::{
 };
 use tauri::{Emitter, Manager as _, UserAttentionType, WebviewWindow};
 use windows::{
-    core::{IInspectable, HSTRING},
+    core::HSTRING,
     Data::Xml::Dom::XmlDocument,
-    Foundation::TypedEventHandler,
     UI::Notifications::{ToastNotification, ToastNotificationManager as Manager},
 };
 
-// Retain the WinRT object and its activation callback until read or superseded.
 static ACTIVE: LazyLock<Mutex<HashMap<String, ToastNotification>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static PENDING: Mutex<Option<String>> = Mutex::new(None);
+const OPEN: &str = "harness-task://open/";
 
-fn build_toast(id: &str, title: &str) -> windows::core::Result<ToastNotification> {
+fn parse_target(uri: &str) -> Option<String> {
+    let id = uri.strip_prefix(OPEN)?.trim_end_matches('/');
+    Some(if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        id.to_owned()
+    } else { "legacy".into() })
+}
+
+fn activation_pipe() -> String {
+    use sha2::{Digest, Sha256};
+    let user = std::env::var("USERPROFILE").unwrap_or_default();
+    format!(r"\\.\pipe\Harness-task-{:x}", Sha256::digest(user.as_bytes()))
+}
+
+// Protocol activation also works when the process that raised the toast is gone.
+// Forward to an existing window before constructing any controller or taking a writer lock.
+pub fn forward_activation() -> bool {
+    use std::io::Write;
+    let Some(target) = std::env::args().skip(1).find_map(|s| parse_target(&s)) else { return false; };
+    if let Ok(mut client) = std::fs::OpenOptions::new().write(true).open(activation_pipe()) {
+        if client.write_all(target.as_bytes()).is_ok() { return true; }
+    }
+    *PENDING.lock().unwrap() = Some(target);
+    false
+}
+
+pub fn take_target() -> Option<String> {
+    PENDING.lock().unwrap().take()
+}
+
+pub fn listen(window: WebviewWindow) {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    tauri::async_runtime::spawn(async move {
+        let name = activation_pipe();
+        let Ok(mut server) = ServerOptions::new().first_pipe_instance(true).create(&name) else { return };
+        loop {
+            if server.connect().await.is_err() { break; }
+            let Ok(next) = ServerOptions::new().create(&name) else { break };
+            let mut id = String::new();
+            if (&mut server).take(65).read_to_string(&mut id).await.is_ok() {
+                *PENDING.lock().unwrap() = parse_target(&format!("{OPEN}{id}"));
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+                let _ = window.emit("harness:open-task", ());
+            }
+            server = next;
+        }
+    });
+}
+
+fn register_protocol() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let key = windows_registry::CURRENT_USER.create(r"Software\Classes\harness-task").map_err(|e| e.to_string())?;
+    key.set_string("", "URL:Harness conversation").map_err(|e| e.to_string())?;
+    key.set_string("URL Protocol", "").map_err(|e| e.to_string())?;
+    key.create(r"shell\open\command").and_then(|key|
+        key.set_string("", format!(r#""{}" "%1""#, exe.display()))).map_err(|e| e.to_string())
+}
+
+fn build_toast(id: &str, title: &str, body: &str) -> windows::core::Result<ToastNotification> {
     let xml = XmlDocument::new()?;
-    xml.LoadXml(&HSTRING::from("<toast><visual><binding template='ToastGeneric'><text>Harness</text><text/></binding></visual></toast>"))?;
-    let node = xml.GetElementsByTagName(&HSTRING::from("text"))?.Item(1)?;
-    node.SetInnerText(&HSTRING::from(title))?;
+    xml.LoadXml(&HSTRING::from(format!("<toast activationType='protocol' launch='{OPEN}{id}'><visual><binding template='ToastGeneric'><text/><text/></binding></visual></toast>")))?;
+    let nodes = xml.GetElementsByTagName(&HSTRING::from("text"))?;
+    nodes.Item(0)?.SetInnerText(&HSTRING::from(title))?;
+    nodes.Item(1)?.SetInnerText(&HSTRING::from(body))?;
     let toast = ToastNotification::CreateToastNotification(&xml)?;
     toast.SetTag(&HSTRING::from(&id[..16]))?;
     toast.SetGroup(&HSTRING::from("tasks"))?;
     Ok(toast)
 }
 
-fn toast(
-    window: &WebviewWindow,
-    id: &str,
-    title: &str,
-) -> windows::core::Result<ToastNotification> {
-    let toast = build_toast(id, title)?;
+fn toast(window: &WebviewWindow, id: &str, title: &str, body: &str) -> windows::core::Result<ToastNotification> {
+    let toast = build_toast(id, title, body)?;
     let app = HSTRING::from(window.config().identifier.as_str());
-    let w = window.clone();
-    let target = id.to_owned();
-    toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
-        move |_, _| {
-            let _ = w.unminimize();
-            let _ = w.show();
-            let _ = w.set_focus();
-            let _ = w.emit("harness:open-task", &target);
-            Ok(())
-        },
-    ))?;
     Manager::CreateToastNotifierWithId(&app)?.Show(&toast)?;
     Ok(toast)
 }
@@ -100,13 +146,13 @@ fn overlay(count: usize) -> Option<tauri::image::Image<'static>> {
 pub fn update(
     window: WebviewWindow,
     count: usize,
-    show: Vec<(String, String)>,
+    show: Vec<(String, String, String)>,
     clear: Vec<String>,
 ) -> Result<(), String> {
     if window.label() != "main"
         || show
             .iter()
-            .map(|(id, _)| id)
+            .map(|(id, _, _)| id)
             .chain(&clear)
             .any(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
     {
@@ -129,8 +175,9 @@ pub fn update(
         }
     }
     let mut result = Ok(());
-    for (id, title) in show {
-        match toast(&window, &id, &title) {
+    if !show.is_empty() { register_protocol()?; }
+    for (id, title, body) in show {
+        match toast(&window, &id, &title, &body) {
             Ok(t) => {
                 active.insert(id, t);
             }
@@ -143,7 +190,10 @@ pub fn update(
 #[test]
 fn winrt_toast_uses_task_tag_and_plain_text() {
     let id = "ab".repeat(32);
-    let toast = build_toast(&id, "T1 <&> · 任务完成").unwrap();
+    let toast = build_toast(&id, "核对 <&>", "已完成，审查通过。").unwrap();
+    assert_eq!(parse_target(&format!("{OPEN}{id}")), Some(id.clone()));
+    assert_eq!(parse_target(OPEN).as_deref(), Some("legacy"));
+    assert!(toast.Content().unwrap().GetXml().unwrap().to_string().contains(&format!("{OPEN}{id}")));
     assert_eq!(toast.Tag().unwrap().to_string(), &id[..16]);
     assert_eq!(toast.Group().unwrap().to_string(), "tasks");
     let text = toast
@@ -151,9 +201,10 @@ fn winrt_toast_uses_task_tag_and_plain_text() {
         .unwrap()
         .GetElementsByTagName(&HSTRING::from("text"))
         .unwrap();
+    assert_eq!(text.Item(0).unwrap().InnerText().unwrap().to_string(), "核对 <&>");
     assert_eq!(
         text.Item(1).unwrap().InnerText().unwrap().to_string(),
-        "T1 <&> · 任务完成"
+        "已完成，审查通过。"
     );
 }
 

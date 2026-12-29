@@ -16,6 +16,8 @@ const EMBEDDED_ROLES_JSON: &str = include_str!("../../agent-roles.json");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRoleEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_defaults: Option<crate::models::RoleDefaults>,
     pub name: String,
     pub cli: String,
     pub roles: Vec<String>,
@@ -145,6 +147,7 @@ pub(crate) fn selections(cfg: RolesConfig) -> HashMap<String, AgentModelSelectio
         out.insert(
             entry.name,
             AgentModelSelection {
+                role_defaults: entry.role_defaults,
                 model: entry.model,
                 effort: entry.effort,
                 available_efforts: entry.available_efforts,
@@ -264,6 +267,16 @@ fn write_selections(
 
     for entry in &mut cfg.agents {
         if let Some(sel) = selections.get(&entry.name) {
+            if let Some(roles) = &sel.role_defaults {
+                for setting in [roles.execute.as_ref(), roles.review.as_ref()].into_iter().flatten() {
+                    if setting.model.as_deref().is_some_and(|m| dispatch_model(m).is_none())
+                        || setting.effort.as_deref().is_some_and(|e| !crate::models::PROTOCOL_EFFORTS.contains(&e))
+                    {
+                        return Err(format!("{} 的角色模型或推理强度不可用", entry.name));
+                    }
+                }
+                entry.role_defaults = Some(roles.clone());
+            }
             entry.model = sel.model.trim().to_string();
             entry.effort = sel.effort.trim().to_ascii_lowercase();
             let mut effs: Vec<String> = sel
@@ -338,6 +351,15 @@ fn match_rules(
     None
 }
 
+pub(crate) fn role_selection(agent: AgentKind, role: crate::models::StepRole) -> Option<crate::models::RoleSelection> {
+    let cfg = roles_lock().read().unwrap();
+    let roles = cfg.agents.iter().find(|e| parse_agent_name(&e.name) == Some(agent))?.role_defaults.as_ref()?;
+    match role {
+        crate::models::StepRole::Execute => roles.execute.clone(),
+        crate::models::StepRole::Review => roles.review.clone(),
+    }
+}
+
 /// Official DeepSeek effort compatibility mapping:
 /// minimal -> low, medium / xhigh -> high, max / ultra -> max, none -> none, low -> low.
 pub fn map_deepseek_effort(raw: &str) -> String {
@@ -400,7 +422,7 @@ fn resolve_effort_and_model_from_cfg(
     (effective_effort, configured_model)
 }
 
-fn fallback_builtin_model(agent: AgentKind) -> Option<String> {
+pub(crate) fn fallback_builtin_model(agent: AgentKind) -> Option<String> {
     match agent {
         AgentKind::Gemini => Some("gemini-4-hydrogen".to_string()),
         AgentKind::DeepSeek => Some("deepseek-v4-pro".to_string()),
@@ -554,6 +576,7 @@ fn nearest_effort(requested: &str, available: &[String]) -> String {
     let rank = capabilities::effort_rank(requested);
     available.iter()
         .filter(|level| crate::models::PROTOCOL_EFFORTS.iter().any(|e| level.trim().eq_ignore_ascii_case(e)))
+        .filter(|level| requested != "high" || capabilities::effort_rank(level) <= rank)
         .min_by_key(|level| {
             let supported_rank = capabilities::effort_rank(level);
             (supported_rank.abs_diff(rank), supported_rank)
@@ -602,6 +625,8 @@ mod tests {
             assert_eq!(resolve_dispatch_effort(AgentKind::Gpt, Some("restricted-model"), requested, &caps), expected);
         }
         assert_eq!(resolve_dispatch_effort(AgentKind::Gpt, Some("other-model"), "low", &caps), "ultra");
+        assert_eq!(resolve_dispatch_effort(AgentKind::Gpt, Some("other-model"), "high", &caps), "high");
+        assert_eq!(nearest_effort("high", &["medium".into(), "max".into()]), "medium");
         assert_eq!(nearest_effort("low", &["none".into(), "minimal".into(), "medium".into()]), "medium");
         let legacy: crate::models::TaskStep = serde_json::from_value(serde_json::json!({
             "index": 1, "agent": "Gpt", "instruction": "check", "model": "restricted-model",
@@ -762,6 +787,7 @@ mod tests {
         let original: RolesConfig = serde_json::from_str(EMBEDDED_ROLES_JSON).unwrap();
         let rev = settings_revision(&original);
         let edit = HashMap::from([("GPT".into(), AgentModelSelection {
+            role_defaults: None,
             model: "gpt-test".into(), effort: "high".into(), available_efforts: vec!["low".into(),"high".into()],
         })]);
         let changed = checked_save(&path, &rev, &edit, None, None, None).unwrap();
@@ -780,6 +806,29 @@ mod tests {
     }
 
     #[test]
+    fn execution_and_review_settings_roundtrip_and_survive_legacy_edit() {
+        let path = std::env::temp_dir().join(format!("harness-role-pair-{}.json",std::process::id()));
+        fs::write(&path,EMBEDDED_ROLES_JSON).unwrap();
+        let mut preferences = selections(serde_json::from_str(EMBEDDED_ROLES_JSON).unwrap());
+        let original = preferences["GPT"].clone();
+        let roles=serde_json::from_value(serde_json::json!({
+            "execute":{"model":"first-model","effort":"high"},
+            "review":{"model":"other-model","effort":"max"}
+        })).unwrap();
+        preferences.get_mut("GPT").unwrap().role_defaults=Some(roles);
+        save_model_selections_to(&path,&preferences,None,None,None).unwrap();
+        for _ in 0..2 {
+            let saved=selections(serde_json::from_slice(&fs::read(&path).unwrap()).unwrap());
+            let settings=saved["GPT"].role_defaults.as_ref().unwrap();
+            assert_eq!(saved["GPT"].role_defaults,preferences["GPT"].role_defaults);
+            assert_eq!(settings.execute.as_ref().unwrap().effort.as_deref(),Some("high"));
+            assert_eq!(settings.review.as_ref().unwrap().model.as_deref(),Some("other-model"));
+            save_model_selections_to(&path,&HashMap::from([("GPT".into(),original.clone())]),None,None,None).unwrap();
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn save_model_selections_roundtrip_and_validation() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -792,6 +841,7 @@ mod tests {
         bad.insert(
             "GPT".to_string(),
             AgentModelSelection {
+                role_defaults: None,
                 model: "   ".to_string(),
                 effort: "high".to_string(),
                 available_efforts: vec!["low".into(), "high".into()],
@@ -804,6 +854,7 @@ mod tests {
         good.insert(
             "DeepSeek".to_string(),
             AgentModelSelection {
+                role_defaults: None,
                 model: "deepseek-flash".to_string(),
                 effort: "none".to_string(),
                 available_efforts: vec!["none".into(), "low".into(), "high".into(), "max".into()],
@@ -812,6 +863,7 @@ mod tests {
         good.insert(
             "GPT".to_string(),
             AgentModelSelection {
+                role_defaults: None,
                 model: "gpt-6.3-astra".to_string(),
                 effort: "xhigh".to_string(),
                 available_efforts: vec![

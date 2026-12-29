@@ -37,7 +37,7 @@ test("history is silent, distinct outcomes and repeated approvals notify once", 
   for(const kind of [...Object.keys(titles),"approval"]) {
     const items = [row("1",kind,kind==="approval" ? "next" : "0")];
     state = reconcile(state.inbox,items,true);
-    assert.deepEqual(state.show,[["1","T1 · "+titles[kind]]]);
+    assert.deepEqual(state.show,[["1","新对话",titles[kind]]]);
     state = reconcile(state.inbox,items,true);
     assert.deepEqual(state.show,[]);
     assert.deepEqual(state.inbox.unread,["1"]);
@@ -69,8 +69,25 @@ test("disabled switch clears badges and does not replay muted changes", () => {
 test("待补邮件重启去重、更新再提示、结案清除",()=>{
   const notice=row("x","rejected","deadbeef");
   const first=reconcile(null,[notice],true);
-  assert.equal(first.show[0][1],"Tx · 待补邮件 · 尚未执行");
+  assert.deepEqual(first.show[0],["x","新对话","待补邮件 · 尚未执行"]);
   assert.deepEqual(reconcile(first.inbox,[notice],true).show,[]);
   assert.equal(reconcile(first.inbox,[{...notice,token:"abc"}],true).show.length,1);
   assert.deepEqual(reconcile(first.inbox,[],true).clear,["x"]);
+});
+
+test("两张暂停卡按批次、步骤和版本定向，过期目标不选中另一张", () => {
+  const target = {...row("a","takeover"), pause:{batch:"b",step:2,revision:"v2"}};
+  const hits = [];
+  const node = (batch,rev) => ({dataset:{alertPaused:target.task,alertStep:"2",alertRevision:rev,alertBatch:batch},
+    scrollIntoView(){hits.push(batch+rev);}});
+  const old = [node("b","v1"),node("other","v2")];
+  assert.equal(revealAlert(target,old),false);
+  assert.equal(revealAlert(target,[...old,node("b","v2")]),true);
+  assert.deepEqual(hits,["bv2"]);
+});
+
+test("通知把人话标题和审查结论分开发送，内部编号只用于关联", () => {
+  const task = {...row("461"),title:"修复通知跳转",body:"审查未通过，请查看审查意见。"};
+  const {show} = reconcile({seen:{},unread:[]},[task],true);
+  assert.deepEqual(show,[[task.id,task.title,task.body]]);
 });

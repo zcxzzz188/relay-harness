@@ -187,7 +187,7 @@ pub(crate) async fn workspace_desktop_roundtrip(controller: crate::runner::AppCo
     {
         let mut hub = c.service.0.lock().unwrap();
         hub.task_source = Arc::downgrade(&c.source);
-        hub.desktop = Some(app);
+        hub.desktop = Some(app.clone());
         hub.save = crate::config::save_state;
     }
     let initial = workspace_value(&mut c, json!({"cmd":"get_snapshot"})).await;
@@ -243,7 +243,454 @@ pub(crate) async fn workspace_desktop_roundtrip(controller: crate::runner::AppCo
     assert_eq!(tail["data"]["more"], false);
     let messages = workspace_value(&mut c, json!({"cmd":"get_session_messages","sessionId":db.sessions[0].id})).await;
     assert!(!messages.as_array().unwrap().is_empty());
-    println!("workspace: Wry settings, models, mobile access, project CRUD, dispatch, file and history OK");
+    {
+        let mut g = c.source.lock().unwrap();
+        g.config.gmail_account.clear();
+        g.config.gmail_app_password.clear();
+    }
+    // The second upload uses a new transfer id after a lost reply. The device
+    // and logical request key must still identify exactly one submitted turn.
+    let command = json!({"cmd":"submit_turn","clientRequestKey":"first",
+        "turn":{"content":"核对资料","selectedAgent":"Gpt","attachments":[],
+            "chatOptions":{"selections":{"Gpt":{"model":"gpt-6.3-astra","effort":"high"}}}}});
+    let first = workspace_value(&mut c, command.clone()).await;
+    let sid = &first["session_id"];
+    assert!(sid.is_string());
+    c.desk(|d| d.peers.get_mut(&CH).unwrap().access.as_mut().unwrap().expires=now());
+    let query = json!({"cmd":"get_turn_receipt","clientRequestKey":"first"});
+    let found = workspace_value(&mut c, query).await;
+    assert_eq!(found["session_id"], *sid);
+    assert_eq!(workspace_value(&mut c, command).await["session_id"], *sid);
+    for _ in 0..100 {
+        if c.source.lock().unwrap().persisted.tasks.iter().any(|t| t.session_id.as_deref()==sid.as_str()
+            && t.status == crate::models::TaskStatus::Completed) { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let add = json!({"cmd":"submit_turn","clientRequestKey":"append",
+        "turn":{"sessionId":sid,"content":"补充一条","selectedAgent":null}});
+    for _ in 0..2 { assert_eq!(workspace_value(&mut c, add.clone()).await["session_id"], *sid); }
+    let messages = workspace_value(&mut c,json!({"cmd":"get_session_messages","sessionId":sid})).await;
+    let rows = messages.as_array().unwrap();
+    for text in ["核对资料","补充一条"] {
+        assert_eq!(rows.iter().filter(|m| m["content"] == text).count(), 1);
+    }
+    let replies: Vec<_> = rows.iter().filter_map(|m| m.get("turn_meta")).collect();
+    assert_eq!(replies, [&json!({"step":1,"role":"execute","requested":"high","mapped":"high"})]);
+    let db = crate::config::load_state();
+    let tasks: Vec<_> = db.tasks.iter().filter(|t| t.session_id.as_deref()==sid.as_str()).collect();
+    assert_eq!(tasks.len(),1);
+    let task = tasks[0];
+    assert_eq!(task.status, crate::models::TaskStatus::Completed);
+    assert_eq!(task.logs.iter().filter(|s| s.contains("dispatch-smoke-start")).count(),1);
+    assert_eq!(task.batches.len(),1);
+    assert_eq!(json!(task.batches[0])["control"]["origin"],"LocalOnly");
+    assert!(task.pending_done.is_none() && db.sent_done_tasks.is_empty());
+    assert!(db.operations.values().any(|r| r.session.as_deref()==sid.as_str() && r.hash.starts_with("turn:")));
+    let old = json!({"cmd":"send_chat_message","content":"旧版仅记录","sessionId":sid,"attachments":[]});
+    assert_eq!(workspace_value(&mut c, old).await["session_id"], *sid);
+    exercise_live_controls(&mut c, &app, sid.as_str().unwrap()).await;
+    println!("workspace: Wry settings, models, mobile access, project CRUD, dispatch, turn receipts, file and history OK");
+}
+
+#[cfg(windows)]
+async fn exercise_live_controls(c: &mut Client, app: &tauri::AppHandle, sid: &str) {
+    use crate::{desktop::interrupt_session, models::{LiveStepRun, TaskStatus}, runner::AppController};
+    use tauri::{Listener, Manager};
+    use tokio::time::{sleep, timeout, Duration};
+    let controller = app.state::<AppController>();
+    let start = |text: &str, agent: &str| {
+        let turn = serde_json::from_value(json!({"sessionId":sid,"content":text,"selectedAgent":agent})).unwrap();
+        controller.send_user_chat(None, turn).unwrap();
+    };
+    let idle = || async {
+        timeout(Duration::from_secs(4), async {
+            while controller.inner.lock().unwrap().session_running_counts.contains_key(sid) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+    };
+    idle().await;
+    let before = c.source.lock().unwrap().persisted.tasks.len();
+    let mut previous = String::new();
+    for phone in [false, true] {
+        start("hold-route", "Auto");
+        timeout(Duration::from_secs(4), async {
+            while !c.source.lock().unwrap().active_cancels.contains_key(sid) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let snap = workspace_value(c, json!({"cmd":"get_snapshot"})).await;
+        let session = snap["sessions"].as_array().unwrap().iter().find(|s| s["id"] == sid).unwrap();
+        assert_eq!(session["running_count"], 1);
+        assert_eq!(snap["live_runs"], json!([]));
+        let key = session["route_key"].as_str().unwrap().to_owned();
+        assert!(interrupt_session(app.state(), sid.into(), None, None, None).is_err());
+        assert!(interrupt_session(app.state(), sid.into(), None, Some(previous), None).is_err());
+        if phone {
+            workspace_value(c, json!({"cmd":"interrupt_session","sessionId":sid,"routeKey":key})).await;
+        } else {
+            interrupt_session(app.state(), sid.into(), None, Some(key.clone()), None).unwrap();
+        }
+        previous = key;
+        idle().await;
+        let g = c.source.lock().unwrap();
+        assert_eq!(g.persisted.tasks.len(), before);
+        assert!(g.persisted.sessions.iter().find(|s| s.id == sid).unwrap().messages.last().unwrap()
+            .content.contains("用户打断了语义路由"));
+    }
+
+    // Read the actual event delivered to the desktop, not a reconstructed target.
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let listener = app.listen("harness:live-runs-changed", move |event| {
+        let runs: Vec<LiveStepRun> = serde_json::from_str(event.payload()).unwrap();
+        if let [run] = runs.as_slice() {
+            tx.send(run.clone()).unwrap();
+        }
+    });
+    async fn next(events: &mut tokio::sync::mpsc::UnboundedReceiver<LiveStepRun>, step: usize) -> LiveStepRun {
+        timeout(Duration::from_secs(4), async {
+            loop {
+                let run = events.recv().await.unwrap();
+                if run.step_index == step { return run; }
+            }
+        }).await.expect("missing desktop live-runs update")
+    }
+    for (phone, pause) in [(false,false), (false,true), (true,false), (true,true)] {
+        start(&format!("hold-parallel-{phone}-{pause}"), "All");
+        let mut remaining = next(&mut events, 2).await;
+        // Step 2 can start first. Wait for the post-commit target for the same run.
+        let stale = remaining.target.take().unwrap();
+        assert_eq!(stale.expected, 1);
+        let current = loop {
+            let run = next(&mut events, 2).await;
+            assert_eq!(run.run_id, remaining.run_id);
+            let t = run.target.unwrap();
+            if t.expected == 2 { break t; }
+        };
+        assert_ne!(stale.revision, current.revision);
+        assert!(interrupt_session(app.state(),sid.into(),Some(stale),None,Some(pause)).is_err());
+        assert!(interrupt_session(app.state(),sid.into(),None,Some(previous.clone()),None).is_err());
+        assert!(interrupt_session(app.state(),sid.into(),None,None,None).is_err());
+        let token = c.source.lock().unwrap().active_cancels[sid][0].token.clone();
+        assert!(!token.is_cancelled());
+        if phone {
+            let snap = workspace_value(c, json!({"cmd":"get_snapshot"})).await;
+            let t = &snap["live_runs"][0]["target"];
+            assert_eq!(*t, json!(current));
+            let mut body = json!({"batch":t["id"],"expected":t["expected"],"kind":t["live_key"]});
+            if pause {
+                body["kind"] = json!("running");
+                body["live_key"] = t["live_key"].clone();
+            }
+            let op = if pause { "pause" } else { "interrupt" };
+            let request = change(op, t["id"].as_str().unwrap(), t["revision"].as_str().unwrap(), body);
+            assert_eq!(c.page(request).await["data"]["state"], "done");
+        } else {
+            interrupt_session(app.state(),sid.into(),Some(current),None,Some(pause)).unwrap();
+        }
+        idle().await;
+        assert!(token.is_cancelled());
+        let g = c.source.lock().unwrap();
+        let r = g.persisted.tasks.iter().find(|r| r.task_id == remaining.task_id).unwrap();
+        assert_eq!(r.status, if pause { TaskStatus::Paused } else { TaskStatus::Interrupted });
+        if pause {
+            let p = r.paused_state.as_ref().unwrap();
+            assert_eq!(p.failed_step_pos, 1);
+            assert_eq!(p.completed_outputs.len(), 1);
+            assert_eq!(p.completed_outputs[0].step_index, 1);
+        }
+        while events.try_recv().is_ok() {}
+    }
+    // The legacy boundary action is available after advancing to the second serial step.
+    let serial = serde_json::from_value(json!({"sessionId":sid,"content":"hold-boundary",
+        "selectedAgent":"All","chatOptions":{"mode":"Serial"}})).unwrap();
+    controller.send_user_chat(None, serial).unwrap();
+    let run = next(&mut events, 2).await;
+    let old = run.target.unwrap();
+    assert_eq!(old.expected, 2);
+    let project = controller.add_project(std::env::temp_dir().display().to_string(), None).unwrap().projects[0].id.clone();
+    controller.set_session_project(sid, Some(project.clone())).unwrap();
+    let moved = next(&mut events, 2).await.target.unwrap();
+    assert_ne!(moved.revision, old.revision);
+    controller.delete_project(&project).unwrap();
+    let unbound = next(&mut events, 2).await.target.unwrap();
+    assert_ne!(unbound.revision, moved.revision);
+    let legacy = change("pause", &unbound.id, &unbound.revision,
+        json!({"batch":unbound.id,"expected":unbound.expected,"kind":"running"}));
+    let response = c.page(legacy).await;
+    assert_eq!(response["data"]["state"], "done", "{response}");
+    let paused = next(&mut events, 2).await.target.unwrap();
+    assert_ne!(paused.revision, unbound.revision);
+    assert!(!c.source.lock().unwrap().active_cancels[sid][0].token.is_cancelled());
+    interrupt_session(app.state(),sid.into(),Some(paused),None,None).unwrap();
+    idle().await;
+    app.unlisten(listener);
+    println!("workspace: routing, remaining parallel step, project changes and legacy boundary pause OK");
+    exercise_collaboration(c, app, sid).await;
+}
+
+#[cfg(windows)]
+async fn exercise_collaboration(c: &mut Client, app: &tauri::AppHandle, sid: &str) {
+    use crate::{desktop::interrupt_session, models::{AgentKind, TaskStatus}, runner::AppController};
+    use tauri::Manager;
+    use tokio::time::{sleep, timeout, Duration};
+    let controller = app.state::<AppController>().inner();
+    // The file-retrieval fixture above captures jobs without running them. Here a
+    // phone takeover needs the actual queue, including its authorization recheck.
+    let desktop = controller.clone();
+    c.service.0.lock().unwrap().queue = Some(Arc::new(move |job, service, epoch, device| {
+        if let Some(job) = job {
+            desktop.queue_mobile(job, service, epoch, device);
+        }
+        desktop.emit_snapshot();
+    }));
+    let wait_status = |id: String, status| async move {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(r) = controller.inner.lock().unwrap().persisted.tasks.iter()
+                    .find(|r| r.task_id==id && r.status==status).cloned() { return r; }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("missing branch transition")
+    };
+    let turn = |content:&str, options:Value| json!({"cmd":"submit_turn","clientRequestKey":content,
+        "turn":{"sessionId":sid,"content":content,"selectedAgent":"All","chatOptions":options}});
+    let both_running = || async {
+        timeout(Duration::from_secs(4),async {
+            loop {
+                let mut runs=controller.initial_snapshot().live_runs;
+                if runs.len()==2 {
+                    runs.sort_by_key(|r|r.step_index);
+                    break runs;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| {
+            let g = controller.inner.lock().unwrap();
+            panic!("missing concurrent runs: {:?}", g.persisted.tasks.iter()
+                .take(2).map(|r| (&r.description, r.status, &r.current_step)).collect::<Vec<_>>())
+        })
+    };
+    let collab=turn("协作核对原始文件", json!({"mode":"Collab",
+        "roles":{"execute":{"agent":"Gpt","effort":"high"},"review":{"agent":"Gpt","effort":"max"}}}));
+    for _ in 0..2 {assert_eq!(workspace_value(c,collab.clone()).await["session_id"],sid);}
+    timeout(Duration::from_secs(5), async {
+        while !controller.initial_snapshot().tasks.iter().any(|r|r.paused_state.task.description=="协作核对原始文件") {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let card = controller.initial_snapshot().tasks.into_iter().find(|r|r.paused_state.task.description=="协作核对原始文件").unwrap();
+    assert_eq!(card.target.step,1);
+    assert!(card.paused_state.completed_outputs.is_empty());
+    assert!(card.paused_state.task.steps[0].instruction.contains("补测负值"));
+    let messages = json!({"cmd":"get_session_messages","sessionId":sid});
+    let history=workspace_value(c,messages.clone()).await;
+    let replies:Vec<_>=history.as_array().unwrap().iter().filter(|m|m["task_id"]==card.task_id).collect();
+    assert_eq!(replies.len(),2);
+    assert!(replies[0]["turn_meta"]["review"].is_null());
+    let decision=&replies[1]["turn_meta"]["review"];
+    assert_eq!(decision["verdict"],"不通过");
+    assert_eq!(decision["reason"],"补测负值");
+    assert!(decision["independence"].as_str().unwrap().contains("待核实"));
+    let mut restored=crate::config::load_state();
+    crate::runner::mobile::on_restart(&mut restored);
+    let original=restored.sessions.iter().find(|s|s.id==sid).unwrap().messages.iter()
+        .find(|m|m.id==card.paused_state.muse_msg_id).unwrap();
+    assert!(!original.is_queued);
+    let checkpoint=restored.tasks.iter().find(|r|r.task_id==card.task_id).unwrap();
+    assert_eq!(checkpoint.status,TaskStatus::Paused);
+    assert_eq!(checkpoint.paused_state.as_ref().unwrap().task.steps[0].instruction,
+        card.paused_state.task.steps[0].instruction);
+    let tid=card.task_id;
+    controller.takeover_paused_task(sid.into(), tid.clone(), card.target, AgentKind::Gpt, None,None,Some("按意见修正".into())).unwrap();
+    let done=wait_status(tid.clone(),TaskStatus::Completed).await;
+    assert_eq!(done.logs.iter().filter(|s|s.contains("dispatch-smoke-start")).count(),4);
+    let history=workspace_value(c,messages.clone()).await;
+    assert_eq!(history.as_array().unwrap().last().unwrap()["turn_meta"]["review"]["verdict"],"通过");
+    // A missing final answer never accepts the executor's claim. Only retry the reviewer.
+    let reverse=turn("审查未返回答复",json!({"mode":"Collab",
+        "roles":{"execute":{"agent":"Gemini"},"review":{"agent":"Gpt"}}}));
+    assert_eq!(workspace_value(c,reverse).await["session_id"],sid);
+    let card=timeout(Duration::from_secs(5),async {
+        loop {
+            if let Some(t)=controller.initial_snapshot().tasks.into_iter()
+                .find(|r|r.paused_state.task.description=="审查未返回答复") {break t;}
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(card.target.step,2);
+    assert_eq!(card.paused_state.completed_outputs.len(),1);
+    assert_eq!(card.paused_state.completed_outputs[0].agent,AgentKind::Gemini);
+    let history=workspace_value(c,messages.clone()).await;
+    let last=history.as_array().unwrap().last().unwrap();
+    assert_eq!(last["turn_meta"]["review"]["verdict"],"未明确");
+    assert_eq!(last["content"],"执行端未提供审查最终答复");
+    let tid=card.task_id;
+    controller.takeover_paused_task(sid.into(),tid.clone(),card.target,AgentKind::Gpt,
+        None,None,Some("重新核对原件".into())).unwrap();
+    let done=wait_status(tid,TaskStatus::Completed).await;
+    assert_eq!(done.logs.iter().filter(|s|s.ends_with("dispatch-smoke-start 1")).count(),1);
+    assert_eq!(done.logs.iter().filter(|s|s.ends_with("dispatch-smoke-start 2")).count(),2);
+    for phone_first in [true,false] {
+        let request=turn(&format!("hold-members-{phone_first}"),json!({"mode":"Parallel"}));
+        assert_eq!(workspace_value(c,request).await["session_id"],sid);
+        let runs=both_running().await;
+        assert_ne!(runs[0].task_id,runs[1].task_id);
+        assert_eq!(runs[0].turn_meta.as_ref().unwrap().group,runs[1].turn_meta.as_ref().unwrap().group);
+        let snapshot=workspace_value(c,json!({"cmd":"get_snapshot"})).await;
+        for (i,run) in runs.iter().enumerate(){
+            let target=run.target.as_ref().unwrap().clone();
+            let pause=i==0;
+            assert!(snapshot["live_runs"].as_array().unwrap().iter().any(|r|r["target"]==json!(target)));
+            if phone_first == pause {
+                let mut body=json!({"batch":target.id,"expected":target.expected,"kind":target.live_key});
+                if pause {body["kind"]=json!("running");body["live_key"]=json!(target.live_key);}
+                let request=change(if pause {"pause"}else{"interrupt"},&target.id,&target.revision,body);
+                assert_eq!(c.page(request).await["data"]["state"],"done");
+            } else {
+                interrupt_session(app.state(),sid.into(),Some(target),None,Some(pause)).unwrap();
+            }
+            wait_status(run.task_id.clone(),if pause {TaskStatus::Paused}else{TaskStatus::Interrupted}).await;
+            if pause {
+                // A claimed member must be able to finish before the second member exits.
+                let card = controller.initial_snapshot().tasks.into_iter().find(|t| t.task_id == run.task_id).unwrap();
+                if phone_first {
+                    workspace_value(c, json!({"cmd":"takeover_paused_task","sessionId":sid,
+                        "taskId":run.task_id,"target":card.target,"agent":"Gpt"})).await;
+                } else {
+                    controller.takeover_paused_task(sid.into(), run.task_id.clone(), card.target,
+                        AgentKind::Gpt, None, None, None).unwrap();
+                }
+                let retried = wait_status(run.task_id.clone(), TaskStatus::Completed).await;
+                assert_eq!(retried.logs.iter().filter(|s| s.contains("dispatch-smoke-start")).count(), 2);
+                let other=controller.initial_snapshot().live_runs;
+                assert_eq!(other.len(),1);
+                assert_eq!(other[0].run_id,runs[1].run_id);
+                assert_eq!(json!(other[0].target),json!(runs[1].target));
+            }
+        }
+    }
+    // Both members leave the original session slot. A later pair of takeovers must
+    // share the next slot even when it is queued behind unrelated work.
+    assert_eq!(workspace_value(c,turn("hold-members-reopen",json!({"mode":"Parallel"}))).await["session_id"],sid);
+    let first = both_running().await;
+    for run in &first {
+        interrupt_session(app.state(),sid.into(),run.target.clone(),None,Some(true)).unwrap();
+        wait_status(run.task_id.clone(),TaskStatus::Paused).await;
+    }
+    let prior = timeout(Duration::from_secs(4), controller.session_locks.acquire_queued(sid)).await.unwrap();
+    for run in &first {
+        let card = controller.initial_snapshot().tasks.into_iter().find(|t| t.task_id == run.task_id).unwrap();
+        let t = card.target;
+        let request = change("takeover", &t.batch, &t.revision,
+            json!({"batch":t.batch,"expected":t.step,"agent":run.agent}));
+        assert_eq!(c.page(request).await["data"]["state"], "accepted");
+        wait_status(run.task_id.clone(),TaskStatus::Pending).await;
+    }
+    assert!(controller.initial_snapshot().live_runs.is_empty());
+    drop(prior);
+    let resumed = both_running().await;
+    for (before,run) in first.iter().zip(resumed) {
+        assert_eq!(before.task_id, run.task_id);
+        assert_ne!(before.run_id, run.run_id);
+        assert!(controller.session_locks.is_busy(sid));
+        interrupt_session(app.state(),sid.into(),run.target,None,None).unwrap();
+        wait_status(run.task_id,TaskStatus::Interrupted).await;
+    }
+    assert_eq!(workspace_value(c, turn("hold-members-quota",json!({"mode":"Parallel"}))).await["session_id"],sid);
+    let (blocked, sibling) = timeout(Duration::from_secs(4), async {
+        loop {
+            let snap = controller.initial_snapshot();
+            let paused = snap.tasks.into_iter().find(|t| t.paused_state.task.description == "hold-members-quota");
+            if let Some(pair) = paused.zip(snap.live_runs.into_iter().find(|r| r.step_index == 2)) {
+                break pair;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    controller.recover_parallel_member_for_test(&blocked.task_id).await;
+    let recovered = wait_status(blocked.task_id.clone(), TaskStatus::Completed).await;
+    assert_eq!(recovered.logs.iter().filter(|s| s.contains("dispatch-smoke-start")).count(), 2);
+    let messages_on_disk = controller.get_session_messages_snapshot(sid);
+    let statuses = messages_on_disk.iter().filter(|m| m.task_id.as_ref() == Some(&blocked.task_id))
+        .filter_map(|m| m.turn_meta.as_ref()?.status.as_deref()).collect::<Vec<_>>();
+    assert_eq!(statuses, ["paused", "completed"]);
+    assert_eq!(controller.initial_snapshot().live_runs[0].run_id, sibling.run_id);
+    interrupt_session(app.state(),sid.into(),sibling.target,None,None).unwrap();
+    wait_status(sibling.task_id, TaskStatus::Interrupted).await;
+    assert_eq!(workspace_value(c,turn("fail-member",json!({"mode":"Parallel"}))).await["session_id"],sid);
+    let (failed,ok)=timeout(Duration::from_secs(4),async{
+        loop {
+            let pair={
+                let g=controller.inner.lock().unwrap();
+                let get=|status|g.persisted.tasks.iter().find(|r|r.description=="fail-member"&&r.status==status).map(|r|r.task_id.clone());
+                get(TaskStatus::Paused).zip(get(TaskStatus::Completed))
+            };
+            if let Some(pair)=pair{break pair;}
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let paused=controller.initial_snapshot().tasks.into_iter().find(|r|r.task_id==failed).unwrap();
+    controller.takeover_paused_task(sid.into(),failed.clone(),paused.target,AgentKind::Gpt,None,None,None).unwrap();
+    wait_status(failed.clone(),TaskStatus::Completed).await;
+    let restored=crate::config::load_state();
+    for (id,n) in [(failed,2),(ok,1)] {
+        let record=restored.tasks.iter().find(|r|r.task_id==id).unwrap();
+        assert_eq!(record.logs.iter().filter(|s|s.contains("dispatch-smoke-start")).count(),n);
+    }
+    let history=workspace_value(c,messages).await;
+    assert!(history.as_array().unwrap().iter().any(|m|m["turn_meta"]["mode"]=="Parallel" && m["turn_meta"]["status"]=="failed"));
+    assert!(restored.sent_done_tasks.is_empty());
+    println!("workspace: collaboration feedback, takeover, independent parallel controls and partial retry OK");
+
+    let open = turn("hold-loop-amend", json!({"mode":"Loop","max_rounds":4,
+        "roles":{"execute":{"agent":"Gemini"},"review":{"agent":"Gpt"}}}));
+    assert_eq!(workspace_value(c,open).await["session_id"],sid);
+    let get_loop = |snapshot: &Value| snapshot["sessions"].as_array().unwrap().iter()
+        .find(|s| s["id"] == sid).unwrap()["active_loop"].clone();
+    for (phase, text) in [("Executing","执行期间补充甲"),("Reviewing","审查期间补充乙")] {
+        timeout(Duration::from_secs(5),async {
+            loop {
+                let active = get_loop(&workspace_value(c,json!({"cmd":"get_snapshot"})).await);
+                if active["phase"] == phase && active["queued"] == false {break;}
+                sleep(Duration::from_millis(15)).await;
+            }
+        }).await.unwrap();
+        let amend = turn(text,json!({}));
+        for _ in 0..2 {
+            assert_eq!(workspace_value(c,amend.clone()).await["session_id"],sid);
+        }
+        let found = workspace_value(c,json!({"cmd":"get_turn_receipt","clientRequestKey":text})).await;
+        assert_eq!(found["session_id"],sid);
+    }
+    let card = timeout(Duration::from_secs(5),async {
+        loop {
+            if let Some(t)=controller.initial_snapshot().tasks.into_iter().find(|t|
+                t.session_id.as_deref()==Some(sid) && t.paused_state.task.description=="hold-loop-amend") {break t;}
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let paused = get_loop(&workspace_value(c,json!({"cmd":"get_snapshot"})).await);
+    assert_eq!(paused["phase"], "PausedUnclearVerdict");
+    assert_eq!(paused["pending"],2);
+    assert_eq!(paused["target"]["step"],2);
+    let recheck = json!({"cmd":"submit_turn","clientRequestKey":"loop-recheck",
+        "turn":{"sessionId":sid,"content":"","chatOptions":{"loop_action":{"kind":"resume","target":paused["target"]}}}});
+    for _ in 0..2 {
+        assert_eq!(workspace_value(c,recheck.clone()).await["session_id"],sid);
+    }
+    let done = wait_status(card.task_id,TaskStatus::Completed).await;
+    let starts:Vec<_> = (1..=4).map(|n|done.logs.iter()
+        .filter(|line|line.ends_with(&format!("dispatch-smoke-start {n}"))).count()).collect();
+    assert_eq!(starts,[1,2,1,1]);
+    let history = workspace_value(c,json!({"cmd":"get_session_messages","sessionId":sid})).await;
+    let rows:Vec<_> = history.as_array().unwrap().iter().filter(|m|m["task_id"]==done.task_id).collect();
+    assert_eq!(rows.iter().filter(|m|m["sender"]=="Me").count(),2);
+    assert!(rows.iter().any(|m|m["turn_meta"]["superseded"]==true && m["turn_meta"]["review"]["verdict"]=="未明确"));
+    assert!(rows.iter().any(|m|m["turn_meta"]["loop_attempt"]["round"]==2 && m["turn_meta"]["review"]["verdict"]=="通过"));
+    assert!(rows.last().unwrap()["content"].as_str().unwrap().contains("循环完成"));
+    assert!(get_loop(&workspace_value(c,json!({"cmd":"get_snapshot"})).await).is_null());
+    println!("workspace: loop amendments, duplicate receipts, stale verdict, re-review and round history OK");
 }
 
 fn receipt(key: &str) -> Value {
@@ -1149,15 +1596,20 @@ async fn linked_overview_is_read_only_and_preserves_four_accounts() {
 
 #[tokio::test]
 async fn linked_parallel_dispatch_progress_message_approval_and_interrupt() {
-    linked_task_actions(&["interrupt", "correct", "message", "approval", "pause"], false).await;
+    linked_task_actions(&["interrupt", "correct", "message", "approval", "pause"], false, false).await;
 }
 
 #[tokio::test]
 async fn legacy_meta_keeps_dispatch_tasks_interrupt_followups_and_overview() {
-    linked_task_actions(&["interrupt", "correct", "message"], true).await;
+    linked_task_actions(&["interrupt", "correct", "message"], true, false).await;
 }
 
-async fn linked_task_actions(operations: &[&str], legacy: bool) {
+#[tokio::test]
+async fn serial_stop_and_pause_use_only_the_workspace_live_snapshot() {
+    linked_task_actions(&["interrupt", "pause"], false, true).await;
+}
+
+async fn linked_task_actions(operations: &[&str], legacy: bool, from_snapshot: bool) {
     use crate::{agent::StepCancelToken,runner::ActiveCancelEntry};
     for &op in operations {
         let (mut c,jobs)=writes();
@@ -1187,7 +1639,7 @@ async fn linked_task_actions(operations: &[&str], legacy: bool) {
         }
         let mut q=dispatch();
         let mut req:Value=serde_json::from_str(q["payload"].as_str().unwrap()).unwrap();
-        req["mode"]=json!("Parallel");
+        req["mode"]=json!(if from_snapshot { "Serial" } else { "Parallel" });
         let line=req["steps"][0].clone();
         req["steps"]=json!([line,line]);
         q["payload"]=json!(req.to_string());
@@ -1200,7 +1652,7 @@ async fn linked_task_actions(operations: &[&str], legacy: bool) {
         {
             let mut g=c.source.lock().unwrap();
             let r=&g.persisted.tasks[0];
-            assert_eq!(r.mode,crate::models::ExecutionMode::Parallel);
+            assert_eq!(r.mode == crate::models::ExecutionMode::Serial, from_snapshot);
             sid=r.session_id.clone().unwrap();
             let tid=r.task_id.clone();
             g.live_runs.push(serde_json::from_value(json!({
@@ -1216,12 +1668,47 @@ async fn linked_task_actions(operations: &[&str], legacy: bool) {
             let other=ActiveCancelEntry{run_key:"run2".into(),task_id:"unrelated".into(),token:unrelated.clone(),..entry.clone()};
             g.active_cancels.insert(sid.clone(),vec![entry,other]);
         }
+        if from_snapshot {
+            c.permissions(&["view", "tasks"]);
+            let snap = workspace_value(&mut c, json!({"cmd":"get_snapshot"})).await;
+            assert!(snap["tasks"].as_array().unwrap().is_empty());
+            let t = &snap["live_runs"][0]["target"];
+            assert_eq!(t["id"], id);
+            assert_eq!(t["expected"], 1);
+            let mut body = json!({"batch":t["id"],"expected":t["expected"],"kind":t["live_key"]});
+            if op == "pause" {
+                body["kind"] = json!("running");
+                body["live_key"] = t["live_key"].clone();
+            }
+            let request = change(op, t["id"].as_str().unwrap(), t["revision"].as_str().unwrap(), body);
+            c.once(request, "done").await;
+            assert!(cancel.is_cancelled() && !unrelated.is_cancelled());
+            assert_eq!(c.source.lock().unwrap().persisted.tasks[0].batches[0].control.pause, op == "pause");
+            assert!(jobs.try_recv().is_err());
+            continue;
+        }
         c.permissions(&["view"]);
         let read=c.page(json!({"id":id})).await;
         assert!(read["data"]["approvals"].is_null());
         assert!(!read.to_string().contains("private"));
+        let batches = json!({"cmd":"get_session_batches","sessionId":sid});
+        if op == "approval" {
+            let viewer = workspace_value(&mut c, batches.clone()).await;
+            assert_eq!(viewer[0]["id"], id);
+            assert_eq!(viewer[0]["runs"][0]["approval"], true);
+            assert!(viewer[0].get("approvals").is_none());
+            assert!(!viewer[0]["actions"].as_array().unwrap().contains(&json!("approval")));
+            assert!(!viewer.to_string().contains("cargo build"));
+        }
         c.permissions(&["view","tasks"]);
         let detail=c.page(json!({"id":id})).await["data"].clone();
+        if op == "approval" {
+            let operator = workspace_value(&mut c, batches).await;
+            assert_eq!(operator[0]["id"], id);
+            assert_eq!(operator[0]["approvals"], detail["approvals"]);
+            assert_eq!(operator[0]["approvals"][0]["detail"], "cargo build");
+            assert!(operator[0]["actions"].as_array().unwrap().contains(&json!("approval")));
+        }
         assert_eq!(detail["mode"],"并发");
         assert_eq!(detail["runs"][0]["model"],"model-a");
         assert_eq!(detail["runs"][0]["effort"],"high");

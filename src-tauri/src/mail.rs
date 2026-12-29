@@ -782,6 +782,9 @@ pub fn build_done_email_message_with_id(
     Ok((msg, skipped))
 }
 
+#[cfg(test)]
+pub(crate) static TEST_DONE_SENDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Send `[HARNESS] <任务编号> DONE` email via Gmail SMTP (with optional MIME multipart attachments).
 /// - First tries smtp.gmail.com:587 (STARTTLS).
 /// - ONLY falls back to smtp.gmail.com:465 (implicit TLS) if 587 failed with `ConnectionBlocked` (e.g. port 587 blocked).
@@ -813,6 +816,7 @@ pub async fn send_done_email(
 
     #[cfg(test)]
     if gmail_account == "dispatch-test@example.invalid" {
+        TEST_DONE_SENDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(to_raw, gmail_account);
         assert!(subject.ends_with(" DONE") && body.contains("dispatch-smoke-ok"));
         assert!(!email.formatted().is_empty());
@@ -893,6 +897,10 @@ pub async fn check_done_email_already_delivered(
     message_id: Option<String>,
     dispatch_scoped: bool,
 ) -> Result<Option<String>, String> {
+    #[cfg(test)]
+    if gmail_account == "dispatch-test@example.invalid" {
+        return Ok(None);
+    }
     tokio::task::spawn_blocking(move || {
         check_done_email_already_delivered_sync(
             &gmail_account,
@@ -997,7 +1005,7 @@ fn check_done_email_already_delivered_sync(
     Ok(found_folder)
 }
 
-fn parse_target_mailbox(raw: &str) -> Option<Mailbox> {
+pub(crate) fn parse_target_mailbox(raw: &str) -> Option<Mailbox> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

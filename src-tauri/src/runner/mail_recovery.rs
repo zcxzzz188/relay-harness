@@ -38,7 +38,7 @@ pub(super) fn reserve(
     let db = &mut next;
     let sid = record.session_id.as_deref().ok_or("邮件缺少会话")?;
     let first = task.steps.first().ok_or("邮件缺少步骤")?;
-    let root = resolve_session_workdir_in_state(db, sid);
+    let root = resolve_session_workdir_in_state(db, sid)?;
     let s = db
         .sessions
         .iter_mut()
@@ -55,18 +55,19 @@ pub(super) fn reserve(
     let p = mobile::checkpoint(task, s, &id, note);
     record.batches.push(b);
     record.paused_state = Some(p.clone());
-    s.updated_at = record.created_at.clone();
+    s.updated_at = record.updated_at.clone();
     s.messages.push(ChatMessage {
         id,
         sender: ChatSender::Muse,
         content,
-        timestamp: record.created_at.clone(),
+        timestamp: record.updated_at.clone(),
         task_id: Some(record.task_id.clone()),
         attachments: vec![],
         is_status: false,
         process_events: vec![],
         process_duration_secs: None,
         is_queued: true,
+        turn_meta: None,
     });
     db.tasks.insert(0, record);
     db.processed_email_ids.extend(chain.iter().cloned());
@@ -96,7 +97,7 @@ pub(super) fn claim(
         let allowed = normalize_allowed_agents(Some(s.allowed_agents.clone()));
         if (!b.control.admission.is_empty() && b.control.admission != allowed)
             || !p.task.steps.iter().all(|st| allowed.contains(&st.agent))
-            || b.control.root.as_ref().is_some_and(|old| old != &root)
+            || root.is_err() || b.control.root.as_ref().is_some_and(|old| Some(old) != root.as_ref().ok())
             || (b.control.root.is_none() && s.project_id.is_none())
         {
             return None;
@@ -111,15 +112,17 @@ pub(super) fn claim(
     b.control.queued = false;
     let Some((allowed, msg)) = target else {
         r.status = TaskStatus::Paused;
-        r.current_step = "会话、项目或准入变化，未启动".into();
+        b.control.generation += 1;
+        r.current_step = root.err().unwrap_or_else(|| "会话、项目或准入变化，未启动，请核实后接手。".into());
+        if let Some(p) = &mut r.paused_state { p.failure_reason.clone_from(&r.current_step); }
         r.logs.push(r.current_step.clone());
         save(db)?;
         *persisted = next;
         return Ok(None);
     };
     msg.is_queued = false;
-    r.status = TaskStatus::Running;
-    r.current_step = "已领取，准备执行".into();
+    execution::start(r, p);
+    // The initial mail command has no completed step to recover yet.
     r.paused_state = None;
     save(db)?;
     *persisted = next;
@@ -135,60 +138,40 @@ fn resume_checkpoint(
     g: &mut SharedInner,
     sid: &str,
     save: impl FnOnce(&PersistedState) -> Result<(), String>,
-) -> Result<Option<SuspendedEmailTask>, String> {
+) -> Result<Option<(PausedTaskState, Vec<AgentKind>)>, String> {
     let snapshot = loop {
-        let Some(t) = g.suspended_email_tasks.get(sid).and_then(|v| v.last()) else {
-            break None;
-        };
-        let valid = g.persisted.sessions.iter().any(|s| s.id == sid)
-            && g.persisted.tasks.iter().any(|r| {
-                r.session_id.as_deref() == Some(sid)
-                    && r.task_id == t.task.task_id
-                    && r.status == TaskStatus::Pending
-                    && r.paused_state.is_none()
-                    && r.batches.last().is_some_and(|b| b.suspended(sid, &t.task))
-            });
-        if valid {
-            break Some(t.clone());
-        }
+        let Some(id) = g.suspended_email_tasks.get(sid).and_then(|v| v.last()) else { break None };
+        let checkpoint = g.persisted.tasks.iter().find(|r| &r.task_id == id && r.status == TaskStatus::Pending
+            && r.session_id.as_deref() == Some(sid)).and_then(|r| r.paused_state.as_ref()
+                .filter(|p| r.batches.last().is_some_and(|b| b.suspended(sid, &p.task))));
+        if let Some(p) = checkpoint { break Some(p.clone()); }
         let stack = g.suspended_email_tasks.get_mut(sid).unwrap();
         stack.pop();
-        if stack.is_empty() {
-            g.suspended_email_tasks.remove(sid);
-        }
+        if stack.is_empty() { g.suspended_email_tasks.remove(sid); }
     };
-    if snapshot.is_none() && g.ephemeral_mail_notices.is_empty() {
-        return Ok(None);
-    }
-    let mut db = g.notice_view().into_owned();
-    if let Some(t) = &snapshot {
-        let r = db
-            .tasks
-            .iter_mut()
-            .find(|r| r.task_id == t.task.task_id && r.session_id.as_deref() == Some(sid))
-            .unwrap();
-        let now = now_str();
-        let step = t.task.steps[t.resume_step_pos].index;
-        let text = format!("自动恢复任务 {}，从步骤 {} 继续", r.task_id, step);
-        Batch::resume(r, &t.task, sid, t.resume_step_pos);
-        r.status = TaskStatus::Running;
-        r.updated_at = now.clone();
-        r.current_step = text.clone();
-        r.logs.push(text.clone());
-        let session = db.sessions.iter_mut().find(|s| s.id == sid).unwrap();
-        session.updated_at = now.clone();
-        session.messages.push(ChatMessage {
-            id: next_message_id(),
-            sender: ChatSender::Muse,
-            content: text,
-            timestamp: now,
-            task_id: Some(r.task_id.clone()),
-            attachments: vec![],
-            is_status: true,
-            process_events: vec![],
-            process_duration_secs: None,
-            is_queued: false,
-        });
+    if snapshot.is_none() && g.ephemeral_mail_notices.is_empty() { return Ok(None); }
+    let mut db = g.mail_notice_view().into_owned();
+    let mut job = None;
+    if let Some(p) = &snapshot {
+        let root = resolve_session_workdir_in_state(&db, sid);
+        let r = db.tasks.iter_mut().find(|r| r.task_id == p.task.task_id).unwrap();
+        let allowed = db.sessions.iter().find(|s| s.id == sid)
+            .map(mobile::session_participants).unwrap_or_default();
+        if let Err(reason) = root {
+            r.batches.last_mut().unwrap().clear_suspension();
+            mobile::boundary(r, p.clone());
+            r.current_step.clone_from(&reason);
+            r.paused_state.as_mut().unwrap().failure_reason = reason;
+        } else {
+            execution::start(r, p);
+            let step = p.task.steps[p.failed_step_pos].index;
+            r.current_step = format!("自动恢复任务 {}，从步骤 {} 继续", r.task_id, step);
+            job = Some((p.clone(), allowed));
+        }
+        r.logs.push(r.current_step.clone());
+        if let Some(s) = db.sessions.iter_mut().find(|s| s.id == sid) {
+            execution::notice(s, &r.task_id, r.current_step.clone());
+        }
     }
     save(&db)?;
     g.persisted = db;
@@ -203,7 +186,7 @@ fn resume_checkpoint(
             g.suspended_email_tasks.remove(sid);
         }
     }
-    Ok(snapshot)
+    Ok(job)
 }
 
 impl AppController {
@@ -234,24 +217,12 @@ impl AppController {
                 })?
             };
             self.emit_snapshot();
-            let Some(t) = next else { return Ok(()) };
+            let Some((p, allowed)) = next else {
+                if self.inner.lock().unwrap().suspended_email_tasks.contains_key(sid) { continue; }
+                return Ok(());
+            };
             let _running = SessionRunningGuard::acquire(self.clone(), sid.into());
-            self.execute_pipeline_from_step(
-                t.session_id,
-                t.session_title,
-                t.allowed_agents,
-                t.muse_msg_id,
-                t.project_note,
-                t.task,
-                t.resume_step_pos,
-                None,
-                t.completed_outputs,
-                t.notes,
-                t.collected_events,
-                t.review_step_indices,
-                true,
-            )
-            .await;
+            self.execute_unified_job(p, allowed, None, true, None).await;
         }
     }
 
@@ -357,6 +328,7 @@ impl AppController {
                 other => {
                     if let Err(e) = other {
                         append_poller_log_lines(&[format!("{} 领取失败：{e}", p.task.task_id)]);
+                        c.execution_error(&sid, &p.task.task_id, format!("领取邮件任务失败。{e}"));
                     }
                     c.emit_snapshot();
                     c.resume_suspended_email_task(&sid).await;
@@ -364,16 +336,8 @@ impl AppController {
                 }
             };
             let _running = SessionRunningGuard::acquire(c.clone(), sid.clone());
-            c.execute_task(
-                sid,
-                p.session_title,
-                allowed,
-                p.muse_msg_id,
-                p.project_note,
-                p.task,
-                None,
-            )
-            .await;
+            c.execute_unified_job(p, allowed, None, false, None).await;
+            c.resume_suspended_email_task(&sid).await;
         });
     }
 }
@@ -455,10 +419,11 @@ pub(super) mod tests {
                         .any(|a| a.kind == "rejected"));
                     let attempts = RECOVERIES.load(Ordering::SeqCst);
                     if attempts <= failures {
-                        let t = &g.suspended_email_tasks[&sid][0];
+                        assert_eq!(g.suspended_email_tasks[&sid][0], "T905");
+                        let t = g.persisted.tasks[0].paused_state.as_ref().unwrap();
                         assert_eq!(
                             (
-                                t.resume_step_pos,
+                                t.failed_step_pos,
                                 t.completed_outputs.len(),
                                 t.completed_outputs[0].step_index
                             ),
@@ -531,6 +496,7 @@ pub(super) mod tests {
             &task,
         );
         let r = TaskRecord {
+            loop_state: None,
             delivered_attachments: vec![],
             legacy_generation: None,
             batches: vec![],
@@ -687,6 +653,100 @@ pub(super) mod tests {
             };
             if phase == "workspace" {
                 tauri::async_runtime::block_on(crate::mobile_access::workspace_desktop_roundtrip(c));
+            } else if phase == "unified" {
+                tauri::async_runtime::block_on(mobile::unified_tests::exercise(&c,
+                    mail_task("T909"), mail_task("T910"), mail_task("T911")));
+            } else if phase == "legacy" {
+                let mut old = super::super::overhaul_tests::paused_record();
+                old.task_id = "T906".into();
+                old.paused_state = None;
+                old.status = TaskStatus::SendFailed;
+                old.current_step = "发信失败".into();
+                let pending: PendingDoneEmail = serde_json::from_value(serde_json::json!({
+                    "subject":"[HARNESS] T906 DONE", "reply_to":"dispatch-test@example.invalid",
+                    "body":"dispatch-smoke-ok 原始正文", "message_id":"<old@dispatch.invalid>"
+                })).unwrap();
+                old.pending_done = Some(pending.clone());
+                c.inner.lock().unwrap().persisted.tasks.push(old);
+                c.resume_pending_done_emails();
+                c.resume_pending_done_emails();
+                for _ in 0..200 {
+                    {
+                        let g = c.inner.lock().unwrap();
+                        if g.active_sends.is_empty() && g.persisted.tasks[0].pending_done.is_none() {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                {
+                    let mut g = c.inner.lock().unwrap();
+                    let sent = &g.persisted.sent_done_tasks["T906"];
+                    assert_eq!(sent.via, "test-transport");
+                    assert_eq!(sent.message_id, pending.message_id);
+                    assert_eq!(sent.dispatch_email_id, None);
+                    assert!(g.persisted.tasks[0].pending_done.is_none());
+                    // Simulate a crash between the disk marker and clearing the pending state.
+                    g.persisted.sent_done_tasks.clear();
+                    g.persisted.tasks[0].pending_done = Some(pending);
+                }
+                c.resume_pending_done_emails();
+                let mut g = c.inner.lock().unwrap();
+                assert!(g.persisted.tasks[0].pending_done.is_none() && g.active_sends.is_empty());
+                assert_eq!(g.persisted.tasks[0].logs.iter().filter(|l| l.contains("已发送完成邮件")).count(), 1);
+                let sends = || mail::TEST_DONE_SENDS.load(std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(sends(), 1);
+
+                // Consume both pre-batch pauses via the desktop command, with the same mail settings.
+                g.persisted.sessions.insert(0, serde_json::from_value(serde_json::json!({
+                    "id":"session", "title":"旧会话", "allowed_agents":["Gpt","Gemini"],
+                    "created_at":"a","updated_at":"a","messages":[]
+                })).unwrap());
+                for id in ["T907", "T908"] {
+                    let mut r = super::super::overhaul_tests::paused_record();
+                    r.task_id = id.into();
+                    r.legacy_generation = Some(7);
+                    let p = r.paused_state.as_mut().unwrap();
+                    p.task = mail_task(id);
+                    p.completed_outputs.clear();
+                    if id == "T907" {
+                        p.task.reply_to.clear();
+                        p.task.email_id = "old-chat".into();
+                    }
+                    g.persisted.tasks.push(r);
+                }
+                for _ in 0..2 {
+                    config::save_state(&g.persisted).unwrap();
+                    g.persisted = config::load_state();
+                }
+                drop(g);
+                for (id, is_mail) in [("T907", false), ("T908", true)] {
+                    let (target, dispatch) = {
+                        let g = c.inner.lock().unwrap();
+                        let r = g.persisted.tasks.iter().find(|r| r.task_id == id).unwrap();
+                        assert!(r.batches.is_empty());
+                        (mobile::pause_target(r, &g.persisted.sessions[0]).unwrap(),
+                            r.paused_state.as_ref().unwrap().task.email_id.clone())
+                    };
+                    c.takeover_paused_task("session".into(), id.into(), target, AgentKind::Gpt,
+                        None, None, None).unwrap();
+                    for _ in 0..200 {
+                        {
+                            let g = c.inner.lock().unwrap();
+                            if g.active_sends.is_empty() && g.persisted.tasks.iter()
+                                .any(|r| r.task_id == id && r.status == TaskStatus::Completed) { break; }
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    let g = c.inner.lock().unwrap();
+                    let r = g.persisted.tasks.iter().find(|r| r.task_id == id).unwrap();
+                    assert_eq!(r.status, TaskStatus::Completed, "{id}: {:?}", r.logs);
+                    assert!(r.paused_state.is_none() && r.pending_done.is_none());
+                    assert_eq!(r.legacy_generation, Some(8));
+                    assert_eq!(g.persisted.sent_done_tasks.get(id).and_then(|s| s.dispatch_email_id.as_ref()),
+                        is_mail.then_some(&dispatch));
+                    assert_eq!(sends(), 1 + usize::from(is_mail));
+                }
             } else if phase.starts_with("last-") {
                 last_followup(&c, &phase);
             } else if phase == "accept" {
@@ -780,6 +840,16 @@ pub(super) mod tests {
             "harness.config.json",
             "harness.state.json",
             "harness.state.lock",
+            "logs/T909.log", "done_sent/T909.json",
+            "logs/T910.log", "done_sent/T910.json",
+            "logs/T911.log", "done_sent/T911.json",
+            "logs/T912.log", "done_sent/T912.json",
+            "logs/T906.log",
+            "done_sent/T906.json",
+            "logs/T907.log",
+            "done_sent/T907.json",
+            "logs/T908.log",
+            "done_sent/T908.json",
             "logs/T905.log",
             "done_sent/T905.json",
             "logs/T901.log",
@@ -792,7 +862,7 @@ pub(super) mod tests {
         for path in paths {
             assert!(!dir.join(path).exists(), "smoke path occupied: {path}");
         }
-        for phase in ["workspace", "last-once", "last-repeat", "accept", "restart"] {
+        for phase in ["workspace", "unified", "legacy", "last-once", "last-repeat", "accept", "restart"] {
             let status = std::process::Command::new(&exe)
                 .args([
                     "--exact",

@@ -1,4 +1,4 @@
-import { applyProgress, type LiveProgress } from "./progress";
+import { loopActions, applyProgress, displayTitle, eventLabel, matchesSession, messageText, systemText, type LiveProgress } from "./progress";
 import {
   buildEditableSelections,
   changedModelSelections,
@@ -15,18 +15,38 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke as native } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Update } from "@tauri-apps/plugin-updater";
+import { TurnStream, TurnDetails } from './TurnStream';
 import { MarkdownView, normalizeLocalPathKey } from "./MarkdownView";
 import { CodexAccountsSettings } from "./CodexAccountsSettings";
 import { MobileAccessSettings } from "./MobileAccessSettings";
 import { useTaskAlerts } from "./useTaskAlerts";
 import { revealAlert, titles as alertTitles, type TaskAlert } from "./taskAlerts";
 import { Icon, PhoneBar, PhoneLinks, PhoneNav, useDrawerSwipe, usePhoneBack, type Phone } from "./mobile/ChatChrome";
-import { ChatOptions, phoneAgents, type ChatMode, type Overrides } from "./mobile/ChatOptions";
-import { editSentMask, WorkspacePaused } from "./mobile/protocol";
+import { GrantHelp, MessageModels, RolePicker, phoneAgents, type ChatMode, type Overrides } from "./mobile/ChatOptions";
+import { Control, runBatchAction } from "./mobile/Control";
+import { runSerialized } from "./mobile/workspace";
+import {
+  batchAction,
+  batchReport,
+  chatRequest,
+  interruptRequest,
+  receiptRequest,
+  editSentMask,
+  resolveDispatchedTarget,
+  resolveDispatchSession,
+  resolveRemountScroll,
+  selectSessionBatch,
+  shouldReloadHistory,
+  WorkspacePaused,
+  type InterruptRequest,
+  type SavedScrollState,
+  type SessionBatchItem,
+} from "./mobile/protocol";
 import type {
   AgentCapability,
   AgentKind,
   AgentModelSelection,
+  RoleChoices,
   AppConfig,
   AppSnapshot,
   Attachment,
@@ -35,6 +55,7 @@ import type {
   ChatSender,
   DispatchTarget,
   LiveStepRun,
+  LoopAction,
   ModelSettingsPayload,
   PausedTaskState,
   PermissionMode,
@@ -67,7 +88,6 @@ const MEMBER_META: Record<ChatSender, MemberMeta> = {
 const NO_MESSAGES: ChatMessage[] = [];
 const ALL_AGENTS: AgentKind[] = ["Gemini", "Gpt"];
 const CUSTOM_MODEL_SENTINEL = "__CUSTOM_MODEL__";
-
 function sessionAgents(session: Session) {
   // An explicit list containing only future agents must not expand to everyone.
   return session.allowed_agents?.length
@@ -87,6 +107,12 @@ interface PendingAttachment {
 
 function agentDisplayName(agent: AgentKind): string {
   return agent === "Gpt" ? "GPT" : agent;
+}
+
+function takeoverDefault(paused: PausedTaskState, agent: AgentKind, selections: Record<string, AgentModelSelection>) {
+  const saved = selections[agentDisplayName(agent)];
+  const role = paused.task.steps[paused.failed_step_pos]?.role;
+  return (role && saved?.role_defaults?.[role]?.model) || saved?.model?.trim() || "";
 }
 
 function agentShortBadge(agent: AgentKind): string {
@@ -294,10 +320,12 @@ function ProjectSessions({ sessions, renderItem }: {
 export default function App({phone}:{phone?:Phone}) {
   const invoke=phone?.invoke??native;
   const [sidebar,setSidebar]=useState(false);
+  const [editingSteps,setEditingSteps]=useState(false);
+  const stepControlCanLeave=useRef<(back?:boolean)=>boolean>(null);
+  const [sessionMenu,setSessionMenu]=useState<Session | null>(null);
   const [search, setSearch] = useState("");
   const [readingHistory, setReadingHistory] = useState(false);
   const [options,setOptions]=useState(false);
-  const [syncError,setSyncError]=useState("");
   const edited = useRef(new Set<keyof AppConfig>());
   const [mobileAlerts,setMobileAlerts] = useState<TaskAlert[]>([]);
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
@@ -397,10 +425,10 @@ export default function App({phone}:{phone?:Phone}) {
 
   // Session navigation & lazy new-session draft state
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [isDraftNew, setIsDraftNew] = useState(!!phone);
-  const [draftTitle, setDraftTitle] = useState("");
+  const isDraftNew = activeSessionId === null;
   const [draftAllowed, setDraftAllowed] = useState<AgentKind[]>(phone ? phoneAgents : ALL_AGENTS);
   const [draftOrigin, setDraftOrigin] = useState<string | null>(null);
+  const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<Session | null>(null);
 
   // Projects sidebar state & modals
@@ -421,7 +449,6 @@ export default function App({phone}:{phone?:Phone}) {
   const [projectError, setProjectError] = useState<string | null>(null);
 
   // Expandable thinking/process panels for completed messages & live event details
-  const [expandedProcessMsgs, setExpandedProcessMsgs] = useState<Record<string, boolean>>({});
   const [expandedLiveDetails, setExpandedLiveDetails] = useState<Record<string, boolean>>({});
   const [submittingApprovalId, setSubmittingApprovalId] = useState<string | null>(null);
 
@@ -463,20 +490,16 @@ export default function App({phone}:{phone?:Phone}) {
   const [modelWarnings, setModelWarnings] = useState<string[]>([]);
 
   // Composer & attachments
-  // A phone can switch chats while a file is being read or a send is in flight.
-  const phoneComposer = useRef(0);
-  // Keep drafts in this desktop binding only. Async file reads and send receipts
-  // retain their original key even if a notification opens another conversation.
-  type Draft = { text: string; sent?: boolean[]; files: PendingAttachment[]; projectId?: string | null };
+  // A notification can open another chat before a file read or send finishes.
+  const composerRevision = useRef(0);
+  type Draft = { text: string; sent?: boolean[]; files: PendingAttachment[] };
   const [drafts, setDrafts] = useState(() => new Map<string, Draft>());
-  // Changing the destination in the options sheet must not switch drafts.
-  // Only opening a new chat from the drawer selects a different project draft.
-  const draftKey = !phone ? "desktop" : isDraftNew ? "new:" + (draftOrigin ?? "") : "session:" + activeSessionId;
+  // The composer project can change without switching the draft opened from the drawer.
+  const draftKey = isDraftNew ? "new:" + (draftOrigin ?? "") : "session:" + activeSessionId;
   // File reads started before the first receipt follow the new session, even
   // when the file finishes loading after the input has switched to it.
   const draftTarget = useMemo(() => ({key: draftKey}), [draftKey]);
   const draft = drafts.get(draftKey);
-  const draftProjectId = draft?.projectId === undefined ? draftOrigin : draft.projectId;
   const {text: inputText, files: pendingFiles} = draft ?? {text:"", files:[]};
   function editDraft(edit: (draft: Draft) => Draft, destination?: string) {
     const source = draftTarget.key;
@@ -486,13 +509,9 @@ export default function App({phone}:{phone?:Phone}) {
       const next = new Map(prev);
       const value = edit(prev.get(source) ?? {text:"", files:[]});
       next.delete(source);
-      if (value.text || value.files.length || value.projectId !== undefined) next.set(target, value);
+      if (value.text || value.files.length) next.set(target, value);
       return next;
     });
-  }
-  function setDraftProjectId(projectId: string | null) {
-    if (!phone || !isDraftNew) setDraftOrigin(projectId);
-    else editDraft(d => ({...d, projectId: projectId === draftOrigin ? undefined : projectId}));
   }
   function setInputText(text: React.SetStateAction<string>) {
     editDraft(d => {
@@ -505,12 +524,15 @@ export default function App({phone}:{phone?:Phone}) {
   }
   const [selectedAgent, setSelectedAgent] = useState<DispatchTarget | null>("Auto");
   const [chatMode, setChatMode] = useState<ChatMode | null>(null);
+  const [maxRounds,setMaxRounds]=useState(3);
   const [overrides, setOverrides] = useState<Overrides>({});
+  const [roles,setRoles] = useState<Partial<RoleChoices>>({});
   const [listening, setListening] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [confirmInterruptModal, setConfirmInterruptModal] = useState(false);
+  const [stopRequest, setStopRequest] = useState<InterruptRequest>();
+  const confirmInterruptModal = !!stopRequest;
   const [interrupting, setInterrupting] = useState(false);
   const [takeoverModal, setTakeoverModal] = useState<{
     task: TaskRecord;
@@ -541,7 +563,7 @@ export default function App({phone}:{phone?:Phone}) {
     const effectiveModel =
       takeoverModal.model.trim() ||
       origModel ||
-      loadedSelections[agentDisplayName(takeoverModal.agent)]?.model ||
+      takeoverDefault(takeoverModal.paused, takeoverModal.agent, loadedSelections) ||
       "";
     const available = takeoverLiveEfforts(cap, effectiveModel);
     if (available.length && takeoverModal.effort && !available.includes(takeoverModal.effort)) {
@@ -561,8 +583,49 @@ export default function App({phone}:{phone?:Phone}) {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const streamRef = useRef<HTMLElement | null>(null);
+  const scrollPositionsRef = useRef(new Map<string, SavedScrollState>());
+  const streamMountGenRef = useRef(0);
+  const lastRestoredKeyRef = useRef("");
+  const wasStreamVisibleRef = useRef(false);
   const dragDepthRef = useRef(0);
-  const initializedSelectionRef = useRef(false);
+  const activeHistoryIdRef = useRef<string | undefined>(undefined);
+  const [jump, setJump] = useState<TaskAlert | null>(null);
+  const [historyRetry, setHistoryRetry] = useState(0);
+  const [dispatchRetry, setDispatchRetry] = useState(0);
+  const snapshotRef = useRef<AppSnapshot | null>(null);
+  snapshotRef.current = snapshot;
+  const [sessionBatches, setSessionBatches] = useState<{
+    sessionId: string;
+    items: SessionBatchItem[];
+    loading: boolean;
+    error?: string;
+  }>({ sessionId: "", items: [], loading: false });
+  const [batchRefresh, setBatchRefresh] = useState(0);
+  const [missingAlert, setMissingAlert] = useState("");
+  const [logBatch, setLogBatch] = useState<string | null>(null);
+  const [batchLogs, setBatchLogs] = useState<Record<string, { lines: string[]; loading: boolean }>>({});
+
+  // Reapply desktop events that arrive while an initial or manual snapshot is in flight.
+  const snapshotEvents = useRef<(() => void)[] | null>(null);
+  async function readSnapshot() {
+    const pending: (() => void)[] = [];
+    snapshotEvents.current = pending;
+    try {
+      const next = await invoke<AppSnapshot>("get_snapshot");
+      if (snapshotEvents.current !== pending) return;
+      setSnapshot(next);
+      setLiveRuns(next.live_runs);
+      syncSettings(next);
+      phone?.onHealthy?.();
+      return next;
+    } finally {
+      if (snapshotEvents.current === pending) {
+        snapshotEvents.current = null;
+        pending.forEach(update => update());
+      }
+    }
+  }
 
   useEffect(() => {
     if (phone && !phone.ready) return;
@@ -572,11 +635,11 @@ export default function App({phone}:{phone?:Phone}) {
       if (disposed) stop();
       else stops.push(stop);
     };
-    // Register before reading the initial state. Replay events received during the IPC round trip.
-    let pending: (() => void)[] | null = [];
+    // Register before reading the initial state.
+    snapshotEvents.current = [];
     const deliver = (update: () => void) => {
       if (disposed) return;
-      if (pending) pending.push(update);
+      if (snapshotEvents.current) snapshotEvents.current.push(update);
       else update();
     };
     Promise.allSettled(phone ? [] : [
@@ -600,36 +663,18 @@ export default function App({phone}:{phone?:Phone}) {
         for (const result of results) {
           if (result.status === "rejected") console.error("事件监听失败", result.reason);
         }
-        pending = [];
-        const snap = await invoke<AppSnapshot>("get_snapshot");
-        if (disposed) return;
-        setSnapshot(snap);
-        setLiveRuns(snap.live_runs);
-        syncSettings(snap);
-        if (!phone && !initializedSelectionRef.current) {
-          initializedSelectionRef.current = true;
-          if (snap.sessions.length > 0) {
-            setActiveSessionId(snap.sessions[0].id);
-            setIsDraftNew(false);
-          } else {
-            setActiveSessionId(null);
-            setIsDraftNew(true);
-          }
-        }
+        await readSnapshot();
       })
       .catch(err => {
         if (disposed) return;
         if (phone && (err instanceof WorkspacePaused || document.hidden)) return;
-        if (phone) setSyncError(err instanceof Error ? err.message : String(err));
+        if (phone) phone.onSyncLoss?.();
         else console.error("get_snapshot failed:", err);
-      })
-      .finally(() => {
-        if (!disposed) pending?.forEach(update => update());
-        pending = null;
       });
 
     return () => {
       disposed = true;
+      snapshotEvents.current = null;
       stops.forEach(stop => stop());
     };
   }, [phone?.ready, invoke]);
@@ -650,45 +695,51 @@ export default function App({phone}:{phone?:Phone}) {
     if(!edited.current.has("permission_mode")) setPermissionMode(snap.config.permission_mode ?? "FullControl");
   }
 
-  // A tool page may have already restored the link while chat was hidden.
-  // Do not paint the old snapshot failure on the first frame back.
-  React.useLayoutEffect(()=>{
-    if (phone?.ready && !phone.paused) setSyncError("");
-  },[phone?.ready,phone?.paused]);
+  const fastPoll = !showSettings && liveRuns.some(run => run.session_id === activeSessionId);
   useEffect(()=>{
     if(!phone?.ready || phone.paused) return;
-    let ended=false, timer=0, generation=0;
+    let ended=false, timer=0, resumeTimer=0, generation=0;
     if(showSettings && phone.accounts) void loadModelSettings(true);
     async function sync(){
       const ticket=++generation;
       if(!document.hidden) {
         try {
           const next=await invoke<AppSnapshot>("get_snapshot");
-          if(!ended && ticket===generation){syncSettings(next);setSnapshot(next);setLiveRuns(next.live_runs);setSyncError("")}
-        }catch(e){if(!ended && ticket===generation && !document.hidden && !(e instanceof WorkspacePaused))setSyncError(e instanceof Error ? e.message : String(e))}
+          if(!ended && ticket===generation){
+            syncSettings(next);
+            setSnapshot(next);
+            setLiveRuns(next.live_runs);
+            phone?.onHealthy?.();
+            if (shouldReloadHistory(historyRef.current, activeHistoryIdRef.current)) {
+              setHistoryRetry((n) => n + 1);
+            }
+          }
+        }catch(e){if(!ended && ticket===generation && !document.hidden && !(e instanceof WorkspacePaused))phone?.onSyncLoss?.()}
       }
-      if(!ended && ticket===generation)timer=window.setTimeout(sync,4000);
+      if(!ended && ticket===generation)timer=window.setTimeout(sync,fastPoll?1000:4500);
     }
     const resume=()=>{
       generation++;
       clearTimeout(timer);
-      if(!document.hidden){setSyncError("");void sync()}
+      clearTimeout(resumeTimer);
+      if(!document.hidden) resumeTimer=window.setTimeout(()=>void sync(),150);
     };
     document.addEventListener("visibilitychange",resume);
-    timer=window.setTimeout(sync,showSettings?0:4000);
-    return ()=>{ended=true;clearTimeout(timer);document.removeEventListener("visibilitychange",resume)};
-  },[showSettings,phone?.ready,phone?.paused,phone?.accounts]);
+    timer=window.setTimeout(sync,showSettings?0:fastPoll?1000:4500);
+    return ()=>{ended=true;clearTimeout(timer);clearTimeout(resumeTimer);document.removeEventListener("visibilitychange",resume)};
+  },[showSettings,phone?.ready,phone?.paused,phone?.accounts,fastPoll]);
 
   const canInterrupt=!phone || phone.tasks && phone.canAct("interrupt");
   const canTakeover=!phone || phone.tasks && phone.canAct("takeover");
-  const chatOptions=!!phone?.chatOptions && (!phone.legacy || !!snapshot?.chat_options);
+  const chatOptions=!phone || phone.chatOptions && (!phone.legacy || !!snapshot?.chat_options);
+  const submitTurn=!phone || phone.submitTurn;
   useEffect(()=>{
-    if (phone?.tasks && chatOptions && !phone.paused && !capabilities.length) void loadModelSettings(false);
-  },[phone?.tasks,phone?.paused,chatOptions]);
+    if ((phone ? phone.tasks && !phone.paused : options || !!chatMode) && chatOptions && !capabilities.length) void loadModelSettings(false);
+  },[phone?.tasks,phone?.paused,chatOptions,options,chatMode]);
   useEffect(()=>{
     if (!phone) return;
     setOptions(false);
-    if (!canInterrupt) setConfirmInterruptModal(false);
+    if (!canInterrupt) setStopRequest(undefined);
     if (!canTakeover) closeTakeoverModal();
     if (!phone.tasks) {
       setAddProjectModal(null);
@@ -697,11 +748,13 @@ export default function App({phone}:{phone?:Phone}) {
       setConfirmDeleteSession(null);
       setMoveSessionModal(null);
     }
+    if (!phone.canDispatch || phone.workspace) setEditingSteps(false);
     if (!phone.ready || !phone.files) setLightboxAtt(null);
     if (!phone.accounts) setShowSettings(false);
-  },[phone?.ready,phone?.tasks,phone?.accounts,phone?.files,phone?.canControl,canInterrupt,canTakeover]);
+  },[phone?.ready,phone?.tasks,phone?.accounts,phone?.files,phone?.canControl,phone?.canDispatch,canInterrupt,canTakeover]);
 
-  const sessions = snapshot?.sessions ?? [];
+  const sessions = useMemo(() => (snapshot?.sessions ?? []).map(s => s.search_aliases ? s :
+    {...s, title:displayTitle(s.title), search_aliases:[s.title]}), [snapshot?.sessions]);
   const projects = snapshot?.projects ?? [];
 
   const projectById = useMemo(() => {
@@ -717,9 +770,9 @@ export default function App({phone}:{phone?:Phone}) {
     [sessions, projectById]
   );
 
-  const query = phone?.ready && sidebar ? search.trim().toLowerCase() : "";
+  const query = !phone || phone.ready && sidebar ? search.trim().toLowerCase() : "";
   const matches = query ? sessions.filter(s =>
-    s.title.toLowerCase().includes(query) ||
+    matchesSession(s, query) ||
     (s.project_id && projectById[s.project_id]?.name.toLowerCase().includes(query))
   ) : null;
 
@@ -737,9 +790,9 @@ export default function App({phone}:{phone?:Phone}) {
   }, [sessions, projects]);
 
   const activeSession = useMemo(() => {
-    if (isDraftNew || !activeSessionId) return null;
+    if (!activeSessionId) return null;
     return sessions.find((s) => s.id === activeSessionId) ?? null;
-  }, [sessions, activeSessionId, isDraftNew]);
+  }, [sessions, activeSessionId]);
 
   const activeSessionProject = useMemo(() => {
     if (!activeSession?.project_id) return null;
@@ -748,15 +801,10 @@ export default function App({phone}:{phone?:Phone}) {
 
   // If the currently selected session was deleted externally, fall back cleanly
   useEffect(() => {
-    if (phone && !isDraftNew && activeSessionId && !activeSession) {
-      handleStartNewDraft(null, true);
-    } else if (!isDraftNew && activeSessionId && sessions.length > 0 && !activeSession) {
-      setActiveSessionId(sessions[0].id);
-    } else if (!isDraftNew && activeSessionId && sessions.length === 0) {
-      setActiveSessionId(null);
-      setIsDraftNew(true);
+    if (snapshot && activeSessionId && !activeSession) {
+      if (jump) showAlertList(); else handleStartNewDraft(null, true);
     }
-  }, [isDraftNew, activeSessionId, sessions, activeSession]);
+  }, [snapshot, activeSessionId, activeSession]);
 
   const effectiveAllowedAgents: AgentKind[] = useMemo(() => {
     if (isDraftNew) {
@@ -764,11 +812,21 @@ export default function App({phone}:{phone?:Phone}) {
     }
     return activeSession ? sessionAgents(activeSession) : ALL_AGENTS;
   }, [isDraftNew, draftAllowed, activeSession]);
-  const multiMode = chatOptions && phoneAgents.every(a=>effectiveAllowedAgents.includes(a))
-    ? (chatMode==="ReverseSerial" && !phone?.reverseSerial ? null : chatMode) : null;
-  const dispatchLabel = multiMode ? (multiMode==="Serial" ? "GPT → Gemini" : multiMode==="ReverseSerial" ? "Gemini → GPT" : "并发") :
-    selectedAgent==="Auto" ? "自动派发" : selectedAgent ? (chatOptions && overrides[selectedAgent]?.model) || agentDisplayName(selectedAgent) : "仅记录";
-  const composerProject=(isDraftNew ? projectById[draftProjectId||""] : activeSessionProject)?.name;
+  const participants = phoneAgents.filter(a=>effectiveAllowedAgents.includes(a));
+  const loopMode = chatOptions && submitTurn && (!phone || phone.loopMode);
+  const activeLoop = activeSession?.active_loop;
+  const collab = chatOptions && (!phone || phone.collab);
+  const reverseSerial = !phone || phone.reverseSerial;
+  const multiMode = activeLoop ? null : chatMode === "Loop" ? (loopMode && participants.length ? chatMode : null) :
+    chatMode === "Collab" ? (collab && participants.length ? chatMode : null) :
+    chatOptions && participants.length===2 &&
+      (chatMode!=="ReverseSerial" || reverseSerial) ? chatMode : null;
+  const paired = multiMode==="Loop" || multiMode==="Collab";
+  const choices: RoleChoices = {
+    execute: roles.execute && participants.includes(roles.execute.agent) ? roles.execute : {agent:participants[0]},
+    review: roles.review && participants.includes(roles.review.agent) ? roles.review : {agent:participants[1] ?? participants[0]},
+  };
+  const composerProject = isDraftNew ? projectById[draftProjectId ?? ""] : activeSessionProject;
 
   // Ensure selected dispatch target is always permitted in the active session
   useEffect(() => {
@@ -783,13 +841,37 @@ export default function App({phone}:{phone?:Phone}) {
     }
   }, [selectedAgent, effectiveAllowedAgents]);
 
+  const phoneInChat = Boolean(phone?.ready && !showSettings);
+
   const [history, setHistory] = useState<{
     id: string;
     messages: ChatMessage[];
     error?: string;
   } | null>(null);
+  const historyRef = useRef(history);
+  historyRef.current = history;
   const historyId = phone && !phone.ready ? undefined : activeSession?.id;
+  activeHistoryIdRef.current =
+    phone && (!phoneInChat || phone.paused) ? undefined : showSettings ? undefined : historyId;
   const messages = history && history.id === historyId ? history.messages : NO_MESSAGES;
+  const wasOfflineRef = useRef(Boolean(phone?.offline));
+  const wasPausedRef = useRef(Boolean(phone?.paused));
+  const wasPhoneInChatRef = useRef(phoneInChat);
+
+  useEffect(() => {
+    if (!phone) return;
+    const cameOnline = wasOfflineRef.current && !phone.offline;
+    const resumedPage = wasPausedRef.current && !phone.paused;
+    const enteredChat = !wasPhoneInChatRef.current && phoneInChat;
+    wasOfflineRef.current = phone.offline;
+    wasPausedRef.current = phone.paused;
+    wasPhoneInChatRef.current = phoneInChat;
+    if ((cameOnline || resumedPage || enteredChat) && phoneInChat && !phone.paused) {
+      if (shouldReloadHistory(historyRef.current, historyId)) {
+        setHistoryRetry((n) => n + 1);
+      }
+    }
+  }, [phone?.offline, phone?.paused, phoneInChat, historyId]);
 
   useEffect(() => {
     if (!historyId || (phone && showSettings)) {
@@ -799,7 +881,7 @@ export default function App({phone}:{phone?:Phone}) {
     let generation = 0;
     const readHistory = () => {
       const ticket=++generation;
-      if (phone && document.hidden) return;
+      if (phone && (document.hidden || phone.paused)) return;
       invoke<ChatMessage[]>("get_session_messages", { sessionId: historyId })
         .then(items => {
           if (ticket!==generation) return;
@@ -818,10 +900,20 @@ export default function App({phone}:{phone?:Phone}) {
           }));
         });
     };
+    const onOnline = () => {
+      if (shouldReloadHistory(historyRef.current, historyId)) readHistory();
+    };
     readHistory();
-    if (phone) document.addEventListener("visibilitychange", readHistory);
-    return () => { generation++; document.removeEventListener("visibilitychange",readHistory); };
-  }, [historyId, activeSession?.message_count, activeSession?.message_edits, phone && showSettings]);
+    if (phone) {
+      document.addEventListener("visibilitychange", readHistory);
+      window.addEventListener("online", onOnline);
+    }
+    return () => {
+      generation++;
+      document.removeEventListener("visibilitychange", readHistory);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [historyId, activeSession?.message_count, activeSession?.message_edits, activeLoop?.target.revision, phone && showSettings, historyRetry]);
 
   const activeLiveRuns = useMemo(() => {
     if (isDraftNew || !activeSessionId) return [];
@@ -837,6 +929,71 @@ export default function App({phone}:{phone?:Phone}) {
         Boolean(t.paused_state)
     );
   }, [snapshot, activeSessionId, isDraftNew]);
+
+  useEffect(() => {
+    if ((phone && (!phone.ready || phone.paused || !phoneInChat)) || !activeSession?.id || isDraftNew || showSettings) {
+      return;
+    }
+    const sid = activeSession.id;
+    let cancelled = false;
+    setSessionBatches((prev) =>
+      prev.sessionId === sid
+        ? { ...prev, loading: true }
+        : { sessionId: sid, items: [], loading: true }
+    );
+    invoke<SessionBatchItem[]>("get_session_batches", { sessionId: sid })
+      .then((items) => {
+        if (cancelled) return;
+        setSessionBatches({
+          sessionId: sid,
+          items: Array.isArray(items) ? items : [],
+          loading: false,
+        });
+      })
+      .catch((err) => {
+        if (cancelled || err instanceof WorkspacePaused) return;
+        setSessionBatches((prev) => ({
+          sessionId: sid,
+          items: prev.sessionId === sid ? prev.items : [],
+          loading: false,
+          error: "读取任务批次失败：" + String(err),
+        }));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    phone?.ready,
+    phone?.paused,
+    phone?.offline,
+    phoneInChat,
+    showSettings,
+    isDraftNew,
+    activeSession?.id,
+    activeSession?.running_count,
+    activeSession?.queued_count,
+    activeSession?.message_count,
+    activeSession?.message_edits,
+    activeSession?.updated_at,
+    activePausedTasks.length,
+    activeLiveRuns.length,
+    batchRefresh,
+  ]);
+
+  const activeSessionBatchView = useMemo(() => {
+    if (!activeSession || sessionBatches.sessionId !== activeSession.id) {
+      return {
+        batches: [] as SessionBatchItem[],
+        selected: undefined as SessionBatchItem | undefined,
+      };
+    }
+    return selectSessionBatch(sessionBatches.items, activeSession.id, null, phone?.canAct ?? (() => true));
+  }, [phone, activeSession, sessionBatches]);
+  const currentBatches = activeSessionBatchView.batches;
+  const activeQueuedBatches = useMemo(
+    () => currentBatches.filter((b) => b.status === "queued"),
+    [currentBatches]
+  );
 
   const pausedSessionIds = useMemo(() => {
     const ids = new Map<string, string>();
@@ -859,19 +1016,66 @@ export default function App({phone}:{phone?:Phone}) {
     [activeLiveRuns]
   );
 
+  const streamVisible = !showSettings && !isDraftNew && (!phone || phoneInChat);
   useEffect(() => {
-    setReadingHistory(false);
-  }, [activeSessionId, showSettings, isDraftNew]);
+    if (isDraftNew || !activeSessionId) {
+      setReadingHistory(false);
+      return;
+    }
+    const saved = scrollPositionsRef.current.get(activeSessionId);
+    setReadingHistory(Boolean(saved?.readingHistory));
+  }, [activeSessionId, isDraftNew]);
 
   useEffect(() => {
-    if (readingHistory) return;
+    if (!streamVisible) {
+      wasStreamVisibleRef.current = false;
+      return;
+    }
+    if (!wasStreamVisibleRef.current) {
+      wasStreamVisibleRef.current = true;
+      streamMountGenRef.current += 1;
+    }
+    const el = streamRef.current;
+    if (!el || !activeSessionId) return;
+    if (jump && jump.session === historyId) return;
+    const loaded = Boolean(history && history.id === historyId && !history.error);
+    const restoreKey = `${streamMountGenRef.current}:${activeSessionId}:${loaded ? 1 : 0}:${messages.length > 0 ? 1 : 0}`;
+    if (lastRestoredKeyRef.current === restoreKey) return;
+    lastRestoredKeyRef.current = restoreKey;
+    const saved = scrollPositionsRef.current.get(activeSessionId);
+    const plan = resolveRemountScroll(saved, {
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    });
+    if (!plan.toBottom) {
+      el.scrollTop = plan.top;
+      setReadingHistory(plan.readingHistory);
+    } else {
+      el.scrollTop = el.scrollHeight;
+      setReadingHistory(false);
+      messagesEndRef.current?.scrollIntoView({ behavior: phone ? "instant" : "smooth", block: "end" });
+    }
+  }, [
+    streamVisible,
+    activeSessionId,
+    historyId,
+    history?.id,
+    history?.error,
+    messages.length,
+    phone,
+  ]);
+
+  useEffect(() => {
+    if (!streamVisible || readingHistory || jump) return;
     messagesEndRef.current?.scrollIntoView({ behavior: phone ? "instant" : "smooth", block: "end" });
   }, [
+    streamVisible,
     readingHistory,
     activeSessionId,
     messages.length,
     activeLiveRuns.length,
     activePausedTasks.length,
+    activeQueuedBatches.length,
     liveEventCount,
   ]);
 
@@ -893,44 +1097,63 @@ export default function App({phone}:{phone?:Phone}) {
     }
   }, [messages, imageUrls, canOpenFiles]);
 
-  const modalOpen=!!(lightboxAtt || confirmInterruptModal || takeoverModal || confirmDeleteSession ||
+  const modalOpen=!!(logBatch !== null || lightboxAtt || confirmInterruptModal || takeoverModal || sessionMenu || confirmDeleteSession ||
     confirmDeleteProject || addProjectModal || renameProjectModal || moveSessionModal);
   function closeLayer() {
     const dialog=document.querySelector<HTMLDialogElement>(".phone-workspace dialog[open]");
     if (dialog) dialog.close();
     else if (lightboxAtt) setLightboxAtt(null);
-    else if (confirmInterruptModal) { if(!interrupting) setConfirmInterruptModal(false); }
+    else if (logBatch !== null) setLogBatch(null);
+    else if (confirmInterruptModal) { if(!interrupting) setStopRequest(undefined); }
     else if (takeoverModal) { if(!submittingTakeover) closeTakeoverModal(); }
+    else if (sessionMenu) setSessionMenu(null);
     else if (confirmDeleteSession) setConfirmDeleteSession(null);
     else if (confirmDeleteProject) setConfirmDeleteProject(null);
     else if (addProjectModal) setAddProjectModal(null);
     else if (renameProjectModal) setRenameProjectModal(null);
     else if (moveSessionModal) setMoveSessionModal(null);
+    else if (editingSteps) closeSteps();
     else if (sidebar && search) setSearch("");
     else if (sidebar) setSidebar(false);
     else if (options) setOptions(false);
     else if (phone && showSettings) setShowSettings(false);
+    else if (phone && !isDraftNew) handleStartNewDraft();
     else return false;
     return true;
   }
-  usePhoneBack(closeLayer, !!phone && !phone.paused && (modalOpen || sidebar || options || showSettings));
+  usePhoneBack(closeLayer, !!phone && !phone.paused && (modalOpen || sidebar || options || editingSteps || showSettings || !isDraftNew));
   function openDrawer() {
-    setSearch("");
     setOptions(false);
+    setSearch("");
     setSidebar(true);
   }
-  const swipe=useDrawerSwipe(!!phone && !phone.paused && !modalOpen && !options && (!showSettings || sidebar),
+  const swipe=useDrawerSwipe(!!phone && !phone.paused && !modalOpen && !options && !editingSteps && (!showSettings || sidebar),
     sidebar, ()=>sidebar ? setSidebar(false) : openDrawer());
 
+  function openSteps() {
+    if (chatMode === "Loop" || chatMode === "Collab") {
+      setSendError("当前桌面不支持此方式，草稿已保留，请重新选择执行方式。");
+      return;
+    }
+    phone?.clearDispatchTarget?.();
+    setOptions(false);
+    setEditingSteps(true);
+  }
+  function closeSteps() {
+    if (stepControlCanLeave.current?.(true) !== false) setEditingSteps(false);
+  }
+
   useEffect(() => {
-    if (phone || !modalOpen) return;
+    if (phone || (!modalOpen && !options)) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") closeLayer();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [
+    options,
     lightboxAtt,
+    logBatch,
     confirmInterruptModal,
     takeoverModal,
     confirmDeleteSession,
@@ -1008,43 +1231,54 @@ export default function App({phone}:{phone?:Phone}) {
   function canLeaveChat() {
     if (!phone) return true;
     if (listening || takeoverModal?.extra)
-      return window.confirm("切换对话会放弃语音输入或未提交的接手说明，确定继续？");
-    return !(inputText || pendingFiles.length) ||
-      window.confirm("当前有未提交的草稿或附件，将保留在原对话中。确定切换？");
+      return window.confirm("离开当前对话会放弃语音输入或未提交的接手说明，确定继续？");
+    return true;
   }
 
   const handleStartNewDraft = (projectId: string | null = null, sessionDeleted = false) => {
     if (!sessionDeleted && (!isDraftNew || projectId!==draftOrigin) && !canLeaveChat()) return;
     if (phone?.target) phone.consumed();
+    if (phone?.dispatchTarget) phone.clearDispatchTarget?.();
     setSidebar(false);
+    setMissingAlert("");
+    setLogBatch(null);
+    setJump(null);
     setOptions(false);
+    setSelectedAgent("Auto");
+    composerRevision.current++;
+    setOverrides({});
+    setRoles({});
+    setChatMode(null);
     if (phone) {
-      phoneComposer.current++;
-      setSelectedAgent("Auto");
-      setChatMode(null);
-      setOverrides({});
-      setConfirmInterruptModal(false);
+      setStopRequest(undefined);
       closeTakeoverModal();
+      setEditingSteps(false);
+      setReadingHistory(false);
     }
     setShowSettings(false);
-    setIsDraftNew(true);
     setActiveSessionId(null);
-    setDraftTitle("");
     setDraftAllowed(phone ? phoneAgents : ALL_AGENTS);
     setDraftOrigin(projectId);
+    setDraftProjectId(projectId);
     setSendError(null);
-    if (!phone) {
-      setPendingFiles([]);
-      setInputText("");
-    }
+    if (!phone && isDraftNew) editDraft(() => ({ text: "", files: [] }));
   };
 
-  const [jump, setJump] = useState<TaskAlert | null>(null);
-  const desktopAlerts = useTaskAlerts(phone ? undefined : snapshot?.sessions, liveRuns.map(r => r.pending_approval?.request_id).join(","), target => {
+  function showAlertList() {
+    setJump(null);
     setShowSettings(false);
-    setIsDraftNew(false);
-    setActiveSessionId(target.session);
-    setJump(target);
+    setOptions(false);
+    setLogBatch(null);
+    setSearch("");
+    setSidebar(true);
+    setActiveSessionId(null);
+    setMissingAlert("通知对应的内容已删除，或旧通知缺少定位信息。已返回对话列表。");
+    phone?.consumed();
+  }
+
+  const desktopAlerts = useTaskAlerts(phone ? undefined : snapshot?.sessions, liveRuns.map(r => r.pending_approval?.request_id).join(","), target => {
+    if (!target?.session) showAlertList();
+    else handleSelectSession(target.session, target);
   }, !!phone);
   const alerts = phone ? {
     ...desktopAlerts,
@@ -1053,44 +1287,185 @@ export default function App({phone}:{phone?:Phone}) {
     readSession:(id:string)=>mobileAlerts.filter(a=>a.session===id&&phone.unread.includes(a.id)).forEach(a=>phone.read(a.id))
   } : desktopAlerts;
   useEffect(()=>{
-    if(!phone?.target || !mobileAlerts.length) return;
-    const item=mobileAlerts.find(a=>a.id===phone.target);
-    if(!item) return;
-    handleSelectSession(item.session, item);
-  },[phone?.target,mobileAlerts]);
+    const id = phone?.target;
+    if (!id || !phone?.ready || phone.paused || phone.offline || editingSteps) return;
+    let cancelled = false;
+    let retry = 0;
+    async function openTarget() {
+      try {
+        const fresh = await invoke<AppSnapshot & {alerts?:TaskAlert[]; alert_lookup?:boolean}>("get_snapshot");
+        if (cancelled) return;
+        const target = fresh.alerts?.find(a=>a.id===id) ??
+          (fresh.alert_lookup && id !== "legacy" ? await invoke<TaskAlert | null>("get_task_alert", {id}) : null);
+        if (cancelled) return;
+        syncSettings(fresh);
+        setSnapshot(fresh);
+        setLiveRuns(fresh.live_runs);
+        if (!target?.session || !fresh.sessions.some(s=>s.id===target.session)) showAlertList();
+        else handleSelectSession(target.session, target);
+      } catch {
+        if (!cancelled) retry = window.setTimeout(openTarget, 1500);
+      }
+    }
+    void openTarget();
+    return ()=>{cancelled = true; clearTimeout(retry);};
+  },[phone?.target,phone?.paused,phone?.ready,phone?.offline,editingSteps,invoke]);
+  useEffect(() => {
+    const dt = phone?.dispatchTarget;
+    if (!phone?.ready || phone.paused || !dt || !snapshot) return;
+    const targetId = resolveDispatchSession(dt, snapshot);
+    if (targetId) {
+      phone.clearDispatchTarget?.();
+      handleSelectSession(targetId, undefined, true);
+    }
+  }, [phone?.dispatchTarget, phone?.ready, phone?.paused, snapshot]);
+  useEffect(() => {
+    const dt = phone?.dispatchTarget;
+    if (!phone?.ready || phone.paused || !dt) return;
+    let cancelled = false;
+    let retryTimer: number | undefined;
+    const lookupBatchSession = async (batchId: string): Promise<string | undefined> => {
+      if (!/^[0-9a-f]{64}$/.test(batchId)) return undefined;
+      const reply = await runSerialized(() =>
+        native<{ state: string; page?: { data?: { id: string; session_id?: string } } }>("connection", {
+          action: "tasks",
+          query: { id: batchId, batch: "", cursor: "", status: "", project: "", task: "", etag: "" },
+        })
+      );
+      if (reply.page?.data?.id === batchId) return reply.page.data.session_id || undefined;
+      if (reply.state === "missing") return undefined;
+      throw new Error(reply.state || "lookup_failed");
+    };
+    async function openDispatched() {
+      const res = await resolveDispatchedTarget({
+        target: dt!,
+        cachedSnapshot: snapshotRef.current,
+        refreshSnapshot: () => invoke<AppSnapshot>("get_snapshot"),
+        lookupBatchSession,
+      });
+      if (cancelled) return;
+      if (res.refreshed && res.snapshot) {
+        syncSettings(res.snapshot);
+        setSnapshot(res.snapshot);
+        setLiveRuns(res.snapshot.live_runs);
+        phone?.onHealthy?.();
+      }
+      if (res.outcome.kind === "open") {
+        phone?.clearDispatchTarget?.();
+        handleSelectSession(res.outcome.sessionId, undefined, true);
+      } else if (res.outcome.kind === "fallback") {
+        phone?.clearDispatchTarget?.();
+        setShowSettings(false);
+        openDrawer();
+      } else {
+        retryTimer = window.setTimeout(() => setDispatchRetry((n) => n + 1), 1500);
+      }
+    }
+    void openDispatched();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+    };
+  }, [phone?.dispatchTarget?.seq, phone?.ready, phone?.paused, dispatchRetry]);
   useEffect(() => {
     // A history response may arrive while a tool covers the mounted chat.
     if (phone?.paused || !jump || jump.session !== historyId || history?.id !== historyId || history.error) return;
     const nodes = document.querySelectorAll<HTMLElement>("[data-alert-message],[data-alert-request],[data-alert-paused]");
     if (revealAlert(jump, Array.from(nodes))) {
+      lastRestoredKeyRef.current = [streamMountGenRef.current, activeSessionId, 1, messages.length > 0 ? 1 : 0].join(":");
+      setReadingHistory(true);
       alerts.readAlert(jump);
       setJump(null);
+    } else {
+      showAlertList();
     }
   }, [jump, history, historyId, activeLiveRuns, activePausedTasks, phone?.paused]);
 
-  function handleSelectSession(sessionId: string, notification?: TaskAlert) {
+  function handleSelectSession(sessionId: string, notification?: TaskAlert, fromDispatch = false) {
     if (phone?.target) phone.consumed();
+    if (!fromDispatch && phone?.dispatchTarget) phone.clearDispatchTarget?.();
     if (activeSessionId !== sessionId && !canLeaveChat()) return;
     setSidebar(false);
     setOptions(false);
-    if (phone && activeSessionId !== sessionId) {
-      phoneComposer.current++;
+    setSessionMenu(null);
+    if (activeSessionId !== sessionId) {
+      composerRevision.current++;
       setSelectedAgent("Auto");
-      setChatMode(null);
-      setOverrides({});
-      setConfirmInterruptModal(false);
+    }
+    if (activeSessionId !== sessionId) { setOverrides({}); setChatMode(null); setRoles({}); }
+    if (phone && activeSessionId !== sessionId) {
+      setStopRequest(undefined);
       closeTakeoverModal();
     }
+    if (phone) {
+      setEditingSteps(false);
+      if (shouldReloadHistory(historyRef.current, sessionId)) {
+        setHistoryRetry((n) => n + 1);
+      }
+    }
+    setMissingAlert("");
     if (!notification) alerts.readSession(sessionId);
+    else {
+      setHistory(null);
+      setHistoryRetry(n=>n+1);
+      setStopRequest(undefined);
+      closeTakeoverModal();
+    }
+    setLogBatch(null);
     setJump(notification ?? null);
     setShowSettings(false);
-    setIsDraftNew(false);
     setActiveSessionId(sessionId);
     setSendError(null);
   }
 
+  const handleLoadBatchLogs = async (batchId: string) => {
+    if (!batchId) return;
+    setBatchLogs((prev) => ({
+      ...prev,
+      [batchId]: { lines: prev[batchId]?.lines ?? [], loading: true },
+    }));
+    try {
+      const lines = await invoke<string[]>(phone ? "task_logs" : "get_task_logs", { batch: batchId });
+      setBatchLogs((prev) => ({
+        ...prev,
+        [batchId]: { lines: lines.length ? lines.map(line=>systemText(line,currentBatches.find(b=>b.batch===batchId)?.task)) : ["暂无日志"], loading: false },
+      }));
+    } catch (err) {
+      setBatchLogs((prev) => ({
+        ...prev,
+        [batchId]: { lines: [String(err)], loading: false },
+      }));
+    }
+  };
+
+  const refreshActiveConversation = () => {
+    setBatchRefresh((n) => n + 1);
+    if (phone && (!phone.ready || phone.paused)) return;
+    return readSnapshot().catch(() => undefined);
+  };
+
+  const logItems = currentBatches.filter(item => item.batch);
+  const batchName = (item: SessionBatchItem) => [displayTitle(item.title || activeSession?.title || item.session, item.task),
+    item.steps?.map(step=>step.agent).join(" → ")].filter(Boolean).join(" · ");
+  const report = phone && batchReport(logItems.find(item=>item.batch===logBatch),phone);
+  const openLogs = (id = logItems[0]?.batch) => {
+    setOptions(false);
+    setLogBatch(id || "");
+    if (id) void handleLoadBatchLogs(id);
+  };
+  const pauseQueue = async (item: SessionBatchItem) => {
+    try {
+      if (phone) await runBatchAction(item, "pause");
+      else {
+        batchAction(item, "pause");
+        await invoke("pause_queued_batch", {batch:item.id, revision:item.revision, expected:item.expected});
+      }
+    } catch (error) { setSendError(String(error)); }
+    refreshActiveConversation();
+  };
+
   const handleToggleDraftAgent = (agent: AgentKind) => {
-    if (phone) setChatMode(null);
+    if (chatMode !== "Collab" && chatMode !== "Loop") setChatMode(null);
     setDraftAllowed((prev) => {
       if (prev.includes(agent)) {
         if (prev.length <= 1) return prev;
@@ -1222,16 +1597,8 @@ export default function App({phone}:{phone?:Phone}) {
       const updated = await invoke<AppSnapshot>("delete_session", {
         sessionId: targetId,
       });
+      scrollPositionsRef.current.delete(targetId);
       setSnapshot(updated);
-      if (!phone && activeSessionId === targetId) {
-        if (updated.sessions.length > 0) {
-          setActiveSessionId(updated.sessions[0].id);
-          setIsDraftNew(false);
-        } else {
-          setActiveSessionId(null);
-          setIsDraftNew(true);
-        }
-      }
     } catch (err) {
       setSendError(`删除会话失败: ${String(err)}`);
     } finally {
@@ -1336,6 +1703,7 @@ export default function App({phone}:{phone?:Phone}) {
       return {
         ...prev,
         [cap.name]: {
+          ...current,
           model: newModel,
           effort: nextEffort,
           available_efforts: available,
@@ -1360,6 +1728,7 @@ export default function App({phone}:{phone?:Phone}) {
       return {
         ...prev,
         [cap.name]: {
+          ...current,
           model,
           effort: newEffort,
           available_efforts: available,
@@ -1437,7 +1806,7 @@ export default function App({phone}:{phone?:Phone}) {
 
   const addFilesToPending = async (files: FileList | File[]) => {
     if (phone && !phone.chatAttachments) return;
-    const composer = phoneComposer.current;
+    const composer = composerRevision.current;
     const arr = Array.from(files);
     if (arr.length === 0) return;
     setSendError(null);
@@ -1463,7 +1832,7 @@ export default function App({phone}:{phone?:Phone}) {
           preview_url: isImg ? dataUrl : undefined,
         });
       } catch (err) {
-        if (composer === phoneComposer.current) setSendError(String(err));
+        if (composer === composerRevision.current) setSendError(String(err));
       }
     }
     if (added.length > 0) {
@@ -1543,16 +1912,54 @@ export default function App({phone}:{phone?:Phone}) {
 
   async function dictate() {
     if (listening) return;
-    const composer = phoneComposer.current;
+    const composer = composerRevision.current;
     setListening(true);
     setSendError(null);
     try {
       const words = await native<string>("voice_input");
-      if (words && composer === phoneComposer.current) setInputText(text=>text+words);
+      if (words && composer === composerRevision.current) setInputText(text=>text+words);
     } catch (e) {
-      if (composer === phoneComposer.current) setSendError(String(e));
+      if (composer === composerRevision.current) setSendError(String(e));
     } finally { setListening(false); }
   }
+
+  // Keep only the opaque request key across reconnects. A lost response is
+  // resolved by a read, including after the app is remounted on the same device.
+  const receiptScope = "turn:" + JSON.stringify([phone ? phone.instanceId : "desktop",phone?.receiptScope,draftKey]);
+  const pendingTurn = useRef(new Map<string, (r: SendMessageResult) => void>());
+  const [checkingTurn, setCheckingTurn] = useState(0);
+  const lookupTurn = async () => {
+    const key = localStorage.getItem(receiptScope);
+    if (!key) return;
+    const request = receiptRequest(submitTurn && key !== "legacy", key);
+    try {
+      if (request.command === "get_snapshot") {
+        setSnapshot(await invoke<AppSnapshot>(request.command));
+        setSendError("上次发送未收到回执，请核对对话。未自动重发。");
+        localStorage.removeItem(receiptScope);
+        editDraft(d=>({...d,sent:undefined}));
+        return;
+      }
+      const result = await invoke<SendMessageResult | null>(request.command, request.args);
+      if (localStorage.getItem(receiptScope) !== key) return;
+      if (result) {
+        const finish = pendingTurn.current.get(receiptScope);
+        if (finish) finish(result);
+        else setSnapshot(result.snapshot);
+        setSendError(null);
+      } else {
+        setSendError("未查到上次发送的回执，请核对对话。未自动重发。");
+        editDraft(d=>({...d,sent:undefined}));
+      }
+      localStorage.removeItem(receiptScope);
+      pendingTurn.current.delete(receiptScope);
+    } catch {
+      setSendError("回执暂时无法查询，重连后将继续核对，未重发。");
+    }
+  };
+  useEffect(()=>{
+    if (!sending && (!phone || phone.tasks && !phone.paused && !phone.offline)) void lookupTurn();
+  },[receiptScope,phone?.offline,phone?.paused,phone?.tasks,checkingTurn,invoke]);
 
   const handleSendMessage = async () => {
     if (chatUnavailable || phone?.offline) return;
@@ -1562,17 +1969,28 @@ export default function App({phone}:{phone?:Phone}) {
     }
     if (phone && !phone.tasks) {
       if (phone.ready && phone.canControl) setOptions(true);
-      else phone.open(phone.canDispatch ? "dispatch" : "connection");
+      else if (phone.canDispatch) openSteps();
+      else phone.open("connection");
       return;
     }
-    const composer = phoneComposer.current;
+    if (localStorage.getItem(receiptScope)) {
+      await lookupTurn();
+      return;
+    }
+    const composer = composerRevision.current;
     const trimmed = inputText.trim();
     if ((!trimmed && pendingFiles.length === 0) || sending) {
       return;
     }
     setSending(true);
+    editDraft(d=>({...d,sent:Array.from(d.text,()=>true)}));
     if (phone) {
-      editDraft(d=>({...d,sent:Array.from(d.text,()=>true)}));
+      if (activeSessionId) {
+        scrollPositionsRef.current.set(activeSessionId, {
+          top: streamRef.current?.scrollHeight ?? 0,
+          readingHistory: false,
+        });
+      }
       setReadingHistory(false);
     }
     setSendError(null);
@@ -1583,44 +2001,58 @@ export default function App({phone}:{phone?:Phone}) {
       data_base64: f.data_base64,
     }));
 
+    const finish = (result: SendMessageResult) => {
+      setSnapshot(result.snapshot);
+      if (multiMode==="Loop" && composer===composerRevision.current) setChatMode(null);
+      const createdHere = isDraftNew && composer === composerRevision.current;
+      editDraft(d => ({
+        text: Array.from(d.text).filter((_,i)=>!d.sent?.[i]).join(""),
+        files: d.files.filter(file => !pendingFiles.includes(file)),
+      }), createdHere ? "session:" + result.session_id : undefined);
+      // Write receipts omit live_runs. Keep other cards until get_snapshot refreshes them.
+      if (createdHere) {
+        setActiveSessionId(result.session_id);
+        setOptions(false);
+        if (draftProjectId) {
+          setCollapsedProjects((prev) => ({ ...prev, [draftProjectId]: false }));
+        }
+      }
+    };
+    const key = submitTurn ? Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,"0")).join("") : "legacy";
     try {
-      const result = await invoke<SendMessageResult>("send_chat_message", {
-        sessionId: isDraftNew ? null : activeSessionId,
-        newSessionTitle: isDraftNew ? draftTitle.trim() || null : null,
+      const request = chatRequest({submitTurn,chatOptions,reverseSerial,collab,loopMode}, activeLoop ? null : chatMode, {
+        sessionId: activeSessionId,
+        newSessionTitle: null,
         newSessionAllowedAgents: isDraftNew ? effectiveAllowedAgents : null,
         newSessionProjectId: isDraftNew ? draftProjectId : null,
         content: trimmed,
-        selectedAgent: multiMode ? "All" : selectedAgent,
+        selectedAgent: selectedAgent === null ? null : multiMode ? "All" : selectedAgent,
         ...(chatOptions && selectedAgent && {
           chatOptions: {
             mode: multiMode==="ReverseSerial" ? "Serial" : multiMode ?? undefined,
             reverse: multiMode==="ReverseSerial" || undefined,
-            selections: Object.fromEntries(effectiveAllowedAgents.filter(a=>overrides[a] &&
+            ...(paired && {roles:choices}),
+            ...(multiMode==="Loop" && {max_rounds:maxRounds}),
+            selections: paired || activeLoop ? {} : Object.fromEntries(effectiveAllowedAgents.filter(a=>overrides[a] &&
               (multiMode ? phoneAgents.includes(a) : selectedAgent==="Auto" || selectedAgent===a))
               .map(a=>[a,overrides[a]])),
           },
         }),
         attachments: uploads,
-      });
-      setSnapshot(result.snapshot);
-      const createdHere = phone && isDraftNew && composer === phoneComposer.current;
-      editDraft(d => ({
-        text: phone ? Array.from(d.text).filter((_,i)=>!d.sent?.[i]).join("") : "",
-        files: phone ? d.files.filter(file => !pendingFiles.includes(file)) : [],
-      }), createdHere ? "session:" + result.session_id : undefined);
-      // Write receipts omit live_runs. Keep other cards until get_snapshot refreshes them.
-      if (composer !== phoneComposer.current) return;
-      if (isDraftNew) {
-        setIsDraftNew(false);
-        setActiveSessionId(result.session_id);
-        setDraftTitle("");
-        if (draftProjectId) {
-          setCollapsedProjects((prev) => ({ ...prev, [draftProjectId]: false }));
-        }
-      }
+      }, key);
+      localStorage.setItem(receiptScope, key);
+      const result = await invoke<SendMessageResult>(request.command, request.args);
+      localStorage.removeItem(receiptScope);
+      finish(result);
     } catch (err) {
-      if (phone) editDraft(d=>({...d,sent:undefined}));
-      if (composer !== phoneComposer.current) return;
+      if (err instanceof Error && "unconfirmed" in err) {
+        if (submitTurn) pendingTurn.current.set(receiptScope, finish);
+        setCheckingTurn(n=>n+1);
+        return;
+      }
+      localStorage.removeItem(receiptScope);
+      editDraft(d=>({...d,sent:undefined}));
+      if (composer !== composerRevision.current) return;
       const msg = String(err);
       setSendError(`发送失败: ${msg}`);
     } finally {
@@ -1628,27 +2060,80 @@ export default function App({phone}:{phone?:Phone}) {
     }
   };
 
+  const sendLoopAction = async (kind:LoopAction) => {
+    if (!loopMode || !activeLoop || !activeSessionId || sending || phone?.offline) return;
+    if (localStorage.getItem(receiptScope)) { await lookupTurn(); return; }
+    const key=Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,"0")).join("");
+    setSending(true);
+    setSendError(null);
+    try {
+      localStorage.setItem(receiptScope,key);
+      const result=await invoke<SendMessageResult>("submit_turn",{clientRequestKey:key,turn:{
+        sessionId:activeSessionId,content:"",selectedAgent:null,
+        chatOptions:{loop_action:{kind,target:activeLoop.target}}
+      }});
+      setSnapshot(result.snapshot);
+      localStorage.removeItem(receiptScope);
+    } catch (err) {
+      if (err instanceof Error && "unconfirmed" in err) setCheckingTurn(n=>n+1);
+      else { localStorage.removeItem(receiptScope); setSendError(String(err)); }
+    } finally {
+      setSending(false);
+      void refreshActiveConversation();
+    }
+  };
+
+  const selectStop = async (run = activeLiveRuns[0]) => {
+    if (!activeSession) return;
+    let session = activeSession;
+    // The send receipt can precede registration of the routing token.
+    if (!run && !session.route_key) {
+      const fresh = await refreshActiveConversation();
+      if (activeHistoryIdRef.current !== session.id) return;
+      session = fresh?.sessions.find(s => s.id === session.id) ?? session;
+    }
+    try {
+      setStopRequest(interruptRequest(session, run, currentBatches));
+    } catch (error) {
+      setSendError(String(error));
+      if (run) void refreshActiveConversation();
+    }
+  };
+
+  const pauseLive = async (run: LiveStepRun) => {
+    setSendError(null);
+    try {
+      if (phone) await runBatchAction(run.target, "pauseLive");
+      else {
+        batchAction(run.target, "pauseLive");
+        await invoke("interrupt_session", {sessionId:run.session_id, target:run.target, pause:true});
+      }
+    } catch (error) { setSendError(String(error)); }
+    refreshActiveConversation();
+  };
+
   const handleConfirmInterrupt = async () => {
-    if (!canInterrupt || !activeSessionId || interrupting) return;
+    if (!canInterrupt || !stopRequest || stopRequest.sessionId !== activeSessionId || interrupting) return;
     setInterrupting(true);
     setSendError(null);
     try {
-      const updated = await invoke<AppSnapshot>("interrupt_session", {
-        sessionId: activeSessionId,
-      });
-      setSnapshot(updated);
-      setConfirmInterruptModal(false);
+      if (phone && "target" in stopRequest) {
+        await runBatchAction(stopRequest.target, "interrupt");
+      } else {
+        await invoke("interrupt_session", stopRequest);
+      }
     } catch (err) {
       setSendError(`打断失败: ${String(err)}`);
-      setConfirmInterruptModal(false);
     } finally {
+      setStopRequest(undefined);
       setInterrupting(false);
+      void refreshActiveConversation();
     }
   };
 
   const stopQuotaRecovery = async (task: TaskRecord, cancel: boolean) => {
-    if (!task.session_id) return;
-    if (cancel && !window.confirm("取消任务 " + task.task_id + "？取消后将无法继续该任务的暂停步骤。")) return;
+    if (!task.session_id) { setSendError("缺少会话信息，请刷新对话后再试。"); return; }
+    if (cancel && !window.confirm("取消这项任务？取消后将无法继续已暂停的步骤。")) return;
     setSendError(null);
     try {
       const updated = await invoke<AppSnapshot>("stop_quota_recovery", {
@@ -1689,9 +2174,9 @@ export default function App({phone}:{phone?:Phone}) {
         const origModel = step?.agent === prev.agent ? step?.model?.trim() || "" : "";
         const cap = payload.capabilities.find((c) => c.agent === prev.agent);
         const liveModels = takeoverLiveModels(cap);
-        const savedModel = built[agentDisplayName(prev.agent)]?.model?.trim() || "";
+        const savedModel = takeoverDefault(prev.paused, prev.agent, built);
         let nextModel = prev.model;
-        if (!nextModel && !phone && liveModels.length) {
+        if (!nextModel && !phone && !step?.role && liveModels.length) {
           nextModel =
             (origModel && liveModels.includes(origModel) ? origModel : "") ||
             (savedModel && liveModels.includes(savedModel) ? savedModel : "") ||
@@ -1704,7 +2189,7 @@ export default function App({phone}:{phone?:Phone}) {
         if (available.length) {
           if (nextEffort && !available.includes(nextEffort)) {
             nextEffort = pickTakeoverDefaultEffort(cap, effectiveModel);
-          } else if (!nextEffort && !phone) {
+          } else if (!nextEffort && !phone && !step?.role) {
             nextEffort = pickTakeoverDefaultEffort(cap, effectiveModel);
           }
         }
@@ -1724,7 +2209,10 @@ export default function App({phone}:{phone?:Phone}) {
 
   const handleOpenTakeoverModal = (task: TaskRecord) => {
     const paused = task.paused_state;
-    if (!paused) return;
+    if (!paused || !task.target?.batch || !task.target.revision || !task.target.step) {
+      setSendError("缺少接手步骤的信息，请刷新对话后再试。");
+      return;
+    }
     const step = paused.task.steps[paused.failed_step_pos];
     const originalAgent = step?.agent ?? paused.failed_agent;
     const preferredAgent = effectiveAllowedAgents.includes(originalAgent) ? originalAgent : effectiveAllowedAgents[0];
@@ -1736,7 +2224,8 @@ export default function App({phone}:{phone?:Phone}) {
       (preferredAgent===originalAgent && step?.model?.trim()) ||
       (liveModels.length ? loadedSelections[agentDisplayName(preferredAgent)]?.model || liveModels[0] : "") ||
       "";
-    const effort =
+    // Leaving a role's effort unset preserves the requested level as well as the mapping.
+    const effort = step?.role ? "" :
       (preferredAgent===originalAgent && (step?.effective_effort || step?.effort.toLowerCase())) ||
       pickTakeoverDefaultEffort(cap, model);
     setTakeoverModal({
@@ -1757,7 +2246,8 @@ export default function App({phone}:{phone?:Phone}) {
       const cap = capabilities.find((c) => c.agent === agent);
       const liveModels = takeoverLiveModels(cap);
       const origModel = agent === step?.agent ? step?.model?.trim() || "" : "";
-      const savedModel = loadedSelections[agentDisplayName(agent)]?.model?.trim() || "";
+      if (step?.role && prev.agent !== agent) return {...prev, agent, model:"", effort:""};
+      const savedModel = takeoverDefault(prev.paused, agent, loadedSelections);
       const defaultForAgent =
         origModel ||
         (liveModels.length
@@ -1767,7 +2257,7 @@ export default function App({phone}:{phone?:Phone}) {
       const effectiveModel = nextModel.trim() || origModel || savedModel;
       const available = takeoverLiveEfforts(cap, effectiveModel);
       const effort =
-        !nextModel && phone && !prev.effort
+        !prev.effort && (step?.role || !nextModel && phone)
           ? ""
           : available.includes(prev.effort)
           ? prev.effort
@@ -1776,6 +2266,28 @@ export default function App({phone}:{phone?:Phone}) {
           : "";
       return { ...prev, agent, model: nextModel, effort };
     });
+  };
+
+  const resumePending = async (task: TaskRecord, item: SessionBatchItem) => {
+    setSubmittingTakeover(true);
+    setSendError(null);
+    try {
+      if (phone) {
+        const scope = "resume:" + JSON.stringify([phone.instanceId,phone.receiptScope,item.id,item.revision]);
+        await runBatchAction(item, "resume", undefined, scope);
+      } else {
+        batchAction(item, "resume");
+        setSnapshot(await invoke<AppSnapshot>("takeover_paused_task", {
+          sessionId:task.session_id, taskId:task.task_id, target:task.target,
+          agent:item.original?.agent, resumePending:true,
+        }));
+      }
+      refreshActiveConversation();
+    } catch (error) {
+      setSendError(String(error));
+    } finally {
+      setSubmittingTakeover(false);
+    }
   };
 
   const handleConfirmTakeover = async (e: React.FormEvent) => {
@@ -1788,18 +2300,28 @@ export default function App({phone}:{phone?:Phone}) {
     setSubmittingTakeover(true);
     setSendError(null);
     try {
-      const updated = await invoke<AppSnapshot>("takeover_paused_task", {
-        sessionId: takeoverModal.task.session_id,
-        taskId: takeoverModal.task.task_id,
-        target: takeoverModal.task.target,
-        agent: takeoverModal.agent,
-        modelOverride: takeoverModal.model.trim() || null,
-        effortOverride: takeoverModal.effort.trim() || null,
-        extraInstruction: phone ? takeoverModal.extra.trim() || null : null,
-      });
-      setSnapshot(updated);
+      if (phone?.submitTurn) {
+        const {batch,revision,step} = takeoverModal.task.target;
+        const scope = "takeover:" + JSON.stringify([phone.instanceId,phone.receiptScope,batch,revision]);
+        await runBatchAction({id:batch,revision,expected:step}, "takeover", {
+          agent:takeoverModal.agent, model:takeoverModal.model.trim() || undefined,
+          effort:takeoverModal.effort.trim() || undefined, extra:takeoverModal.extra.trim() || undefined,
+        }, scope);
+        refreshActiveConversation();
+      } else {
+        const updated = await invoke<AppSnapshot>("takeover_paused_task", {
+          sessionId: takeoverModal.task.session_id,
+          taskId: takeoverModal.task.task_id,
+          target: takeoverModal.task.target,
+          agent: takeoverModal.agent,
+          modelOverride: takeoverModal.model.trim() || null,
+          effortOverride: takeoverModal.effort.trim() || null,
+          extraInstruction: takeoverModal.extra.trim() || null,
+        });
+        setSnapshot(updated);
+      }
       closeTakeoverModal();
-      window.alert("已提交 " + takeoverModal.task.task_id + " 的接手请求，请在原会话查看排队或执行进度。");
+      window.alert("已提交接手请求，请在本对话查看执行进度。");
     } catch (err) {
       window.alert("接手失败，请核对任务状态和接手配置。\n" + String(err));
       setSendError(`接手失败: ${String(err)}`);
@@ -1919,13 +2441,16 @@ export default function App({phone}:{phone?:Phone}) {
 
   const renderProcessEventRow = (ev: ProcessEvent, keyPrefix: string, alwaysShowDetail: boolean) => {
     const detailKey = `${keyPrefix}-${ev.id}`;
-    const hasDetail = Boolean(ev.detail && ev.detail.trim() && ev.detail.trim() !== ev.title.trim());
+    if (ev.thought_source === "Commentary" && ev.detail) {
+      return <div key={detailKey} className="ag-commentary"><MarkdownView content={ev.detail} compact /></div>;
+    }
+    const hasDetail = Boolean(ev.detail);
     const expanded = alwaysShowDetail || Boolean(expandedLiveDetails[detailKey]);
     const durText = formatDurationMs(ev.duration_ms);
 
     return (
       <div key={detailKey} className="ag-step-item">
-        <div
+        <button type="button" disabled={!hasDetail} aria-expanded={hasDetail ? expanded : undefined}
           className={`ag-step-row ${hasDetail && !alwaysShowDetail ? "ag-step-row-clickable" : ""}`}
           onClick={() => {
             if (hasDetail && !alwaysShowDetail) {
@@ -1939,8 +2464,8 @@ export default function App({phone}:{phone?:Phone}) {
           <span className={`ag-step-icon ag-step-icon-${ev.kind.toLowerCase()}`}>
             {processKindIcon(ev.kind)}
           </span>
-          <span className="ag-step-title" title={ev.title}>
-            {ev.title}
+          <span className="ag-step-title" title={eventLabel(ev)}>
+            {hasDetail && (expanded ? "▾ " : "▸ ")}{eventLabel(ev)}
           </span>
           <span className="ag-step-meta">
             {durText && <span className="ag-step-dur">{durText}</span>}
@@ -1954,7 +2479,7 @@ export default function App({phone}:{phone?:Phone}) {
               <span className="ag-step-err" title="出错">!</span>
             )}
           </span>
-        </div>
+        </button>
         {hasDetail && expanded &&
           (ev.kind === "Thinking" ? (
             <div className="ag-step-detail ag-step-detail-thinking">
@@ -1969,7 +2494,7 @@ export default function App({phone}:{phone?:Phone}) {
 
   const historyRows = useMemo(() => showSettings ? null : messages.map((msg) => {
       const meta = MEMBER_META[msg.sender] ?? MEMBER_META.Muse;
-      if (msg.is_status) {
+      if (msg.is_status && !msg.turn_meta && !msg.process_events?.length) {
         return (
           <div key={msg.id} data-alert-message={msg.id} className="ag-status-line">
             <span
@@ -1981,7 +2506,7 @@ export default function App({phone}:{phone?:Phone}) {
             >
               {meta.name}
             </span>
-            <span className="ag-status-content">{msg.content}</span>
+            <span className="ag-status-content">{messageText(msg)}</span>
             <span className="ag-status-time">
               {formatShortTime(msg.timestamp)}
             </span>
@@ -1994,9 +2519,8 @@ export default function App({phone}:{phone?:Phone}) {
       const imgAtts = atts.filter((a) => a.is_image);
       const fileAtts = atts.filter((a) => !a.is_image);
       const hiddenImageKeys = collectHiddenImageKeys(atts);
-      const displayContent = formatDisplayMessageContent(msg.content, hiddenImageKeys);
+      const displayContent = formatDisplayMessageContent(messageText(msg), hiddenImageKeys);
       const procEvents = msg.process_events?.filter(knownProcessEvent) ?? [];
-      const isProcExpanded = Boolean(expandedProcessMsgs[msg.id]);
 
       return (
         <div
@@ -2021,12 +2545,23 @@ export default function App({phone}:{phone?:Phone}) {
             <div
               className={`ag-msg-head ${isMe ? "ag-msg-head-me" : ""}`}
             >
+              {phone && !isMe && (
+                <span
+                  className="phone-sender-dot"
+                  style={{ backgroundColor: meta.color }}
+                  aria-hidden="true"
+                />
+              )}
               <span className="ag-msg-sender">{meta.name}</span>
               {msg.is_queued && (
                 <span className="ag-queued-pill">[排队中]</span>
               )}
               <span className="ag-msg-time" title={msg.timestamp}>{phone ? formatShortTime(msg.timestamp) : msg.timestamp}</span>
             </div>
+            {msg.turn_meta?.mode && <TurnDetails meta={msg.turn_meta}/>}
+            {procEvents.length > 0 && <div className="ag-step-list ag-history-timeline">
+              {procEvents.map((ev, i) => renderProcessEventRow(ev, msg.id + "-" + (ev.seq ?? i), false))}
+            </div>}
             {displayContent && (
               <div
                 className={`ag-bubble ${
@@ -2101,97 +2636,17 @@ export default function App({phone}:{phone?:Phone}) {
               </div>
             )}
 
-            {/* Completed Expandable Thinking / Process Chain (collapsed by default) */}
-            {procEvents.length > 0 && (
-              <div className="ag-process-accordion">
-                <button
-                  type="button"
-                  className="ag-process-toggle"
-                  onClick={() =>
-                    setExpandedProcessMsgs((prev) => ({
-                      ...prev,
-                      [msg.id]: !prev[msg.id],
-                    }))
-                  }
-                >
-                  <span>
-                    思考过程（
-                    {msg.process_duration_secs !== undefined &&
-                    msg.process_duration_secs !== null
-                      ? `用时 ${msg.process_duration_secs} 秒 · `
-                      : ""}
-                    {procEvents.length} 步）
-                  </span>
-                  <span className="ag-process-arrow">
-                    {isProcExpanded ? "▾" : "▸"}
-                  </span>
-                </button>
-                {isProcExpanded && (
-                  <div className="ag-process-body">
-                    {procEvents.map((ev) => (
-                      <div
-                        key={`${msg.id}-${ev.id}`}
-                        className="ag-proc-detail-item"
-                      >
-                        <div className="ag-proc-detail-head">
-                          <span className="ag-proc-kind-tag">
-                            {processKindIcon(ev.kind)}{" "}
-                            {processKindLabel(ev.kind)}
-                          </span>
-                          <span className="ag-proc-title">
-                            {ev.title}
-                          </span>
-                          <span className="ag-proc-right">
-                            {formatDurationMs(ev.duration_ms) && (
-                              <span className="ag-step-dur">
-                                {formatDurationMs(ev.duration_ms)}
-                              </span>
-                            )}
-                            <span
-                              className={`ag-proc-status ag-proc-status-${ev.status.toLowerCase()}`}
-                            >
-                              {processStatusLabel(ev.status)}
-                            </span>
-                          </span>
-                        </div>
-                        {ev.detail &&
-                          ev.detail.trim() &&
-                          ev.detail.trim() !== ev.title.trim() &&
-                          (ev.kind === "Thinking" || ev.kind === "ToolCall" ? (
-                            <div
-                              className={`ag-step-detail ${
-                                ev.kind === "Thinking"
-                                  ? "ag-step-detail-thinking"
-                                  : ""
-                              }`}
-                            >
-                              <MarkdownView
-                                content={ev.detail}
-                                compact
-                              />
-                            </div>
-                          ) : (
-                            <pre className="ag-step-detail">
-                              {ev.detail}
-                            </pre>
-                          ))}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
           </div>
         </div>
       );
-    }), [showSettings, messages, expandedProcessMsgs, imageUrls, handleOpenFile, canOpenFiles]);
+    }), [showSettings, messages, expandedLiveDetails, imageUrls, handleOpenFile, canOpenFiles, phone]);
 
   const takeoverCap = capabilities.find((c) => c.agent === takeoverModal?.agent);
   const takeoverModels = takeoverLiveModels(takeoverCap);
   const pausedStep = takeoverModal?.paused.task.steps[takeoverModal.paused.failed_step_pos];
   const originalModel = pausedStep?.agent === takeoverModal?.agent ? pausedStep?.model?.trim() ?? "" : "";
   const takeoverDefaultModel = takeoverModal
-    ? loadedSelections[agentDisplayName(takeoverModal.agent)]?.model?.trim() || ""
+    ? takeoverDefault(takeoverModal.paused, takeoverModal.agent, loadedSelections)
     : "";
   const effectiveTakeoverModel =
     takeoverModal?.model.trim() || originalModel || takeoverDefaultModel;
@@ -2213,17 +2668,113 @@ export default function App({phone}:{phone?:Phone}) {
       )
     : null;
 
+  const draftAdmission = isDraftNew && (
+    <div className="ag-draft-agents">
+      <span className="ag-draft-agents-label">会话准入</span>
+      {(phone ? phoneAgents : ALL_AGENTS).map((agent) => {
+        const checked = draftAllowed.includes(agent);
+        return (
+          <button key={agent} type="button" aria-pressed={checked}
+            className={`ag-agent-toggle ${checked ? "ag-agent-toggle-on" : ""}`}
+            onClick={() => handleToggleDraftAgent(agent)}>
+            {checked ? "✓ " : ""}{agentDisplayName(agent)}
+          </button>
+        );
+      })}
+    </div>
+  );
+  const executionBadge = activeSession && (
+    <span className="ag-header-agent-pill" aria-live="polite" title="当前执行请求配置，实际模型以 CLI 审计结果为准">
+      {activeLiveRuns.length > 0
+        ? activeLiveRuns.map((r) => `${agentDisplayName(r.agent)} / ${r.model || "CLI 默认模型"} / ${r.effort || "默认强度"}`).join(" · ")
+        : activeSession.last_execution || "未执行"}
+    </span>
+  );
+
+  const drawerSessions = matches ?? sessions;
+  const renderPhoneSessionItem = (sess: Session, showProjectTag = false) => {
+    const unreadCount = alerts.unread.filter((t) => t.session === sess.id).length;
+    const hasPendingApproval = liveRuns.some(
+      (r) => r.session_id === sess.id && Boolean(r.pending_approval)
+    );
+    const projectName = sess.project_id ? projectById[sess.project_id]?.name : undefined;
+    return (
+      <div
+        key={sess.id}
+        className="phone-chat-row"
+        aria-current={sess.id===activeSessionId ? "true" : undefined}
+        onClick={() => handleSelectSession(sess.id)}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.target===e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            handleSelectSession(sess.id);
+          }
+        }}
+      >
+        <div className="phone-chat-row-main">
+          {showProjectTag && projectName && (
+            <div className="phone-chat-row-proj">{projectName}</div>
+          )}
+          <div className="phone-chat-row-top">
+            <span className="phone-chat-row-title">{sess.title}</span>
+            <span className="phone-chat-row-time">{formatShortTime(sess.updated_at)}</span>
+          </div>
+          <div className="phone-chat-row-meta">
+            {unreadCount > 0 && <span className="phone-pill phone-pill-unread">{unreadCount} 未读</span>}
+            {hasPendingApproval ? (
+              <span className="phone-pill phone-pill-warn">待批准</span>
+            ) : (
+              sess.running_count > 0 && (
+                <span className="phone-pill phone-pill-live">
+                  <span className="ag-running-dot" />
+                  运行中{sess.running_count > 1 ? ` · ${sess.running_count}` : ""}
+                </span>
+              )
+            )}
+            {(sess.queued_count ?? 0) > 0 && (
+              <span className="phone-pill">排队中 ({sess.queued_count})</span>
+            )}
+            {pausedSessionIds.has(sess.id) && (
+              <span className="phone-pill phone-pill-warn">{pausedSessionIds.get(sess.id)}</span>
+            )}
+          </div>
+        </div>
+        {phone?.tasks && (
+          <button
+            type="button"
+            className="phone-chat-more"
+            aria-label={"管理对话 " + sess.title}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSessionMenu(sess);
+            }}
+          >
+            <Icon name="more" />
+          </button>
+        )}
+      </div>
+    );
+  };
+
   return (
-    <div {...swipe} className={phone?"ag-shell phone-workspace"+(!phone.tasks?" view-only":"")+(sidebar?" show-projects":""):"ag-shell"}>
+    <div {...swipe} className={phone?"ag-shell phone-workspace"+(!phone.tasks?" view-only":"")+(sidebar?" show-projects":"")+(phoneInChat?" phone-in-chat":""):"ag-shell"}>
       {phone && <PhoneBar phone={phone} settings={showSettings} expanded={options}
-        title={phone.ready && activeSession?.title || "Harness"}
+        title={isDraftNew ? "新对话" : activeSession?.title || "Harness"}
         menu={openDrawer}
-        toggle={()=>showSettings ? handleToggleSettings() : phone.ready && phone.canControl ? setOptions(!options) : phone.open("connection")}
+        toggle={()=>showSettings ? handleToggleSettings() : phone.ready && (phone.canControl || activeSession) ? setOptions(!options) : phone.open("connection")}
         create={()=>handleStartNewDraft()} />}
-      {phone?.offline&&<div role="status">{phone.status}，草稿已保留</div>}
-      {phone&&!phone.offline&&syncError&&<div role="alert">{syncError} <button onClick={()=>{setShowSettings(false);setOptions(false);phone.open("connection")}}>查看连接</button></div>}
+      {phone?.offline && (
+        <div className="phone-conn-wrap">
+          <button type="button" className="phone-conn-pill" onClick={()=>{setShowSettings(false);setOptions(false);phone.open("connection")}}>
+            <span className="phone-conn-dot" aria-hidden="true" />
+            <span>{phone.status}</span>
+          </button>
+        </div>
+      )}
       {phone && sidebar && <button className="phone-shade" aria-label="收起菜单" onClick={()=>setSidebar(false)} />}
-      {/* Left Sidebar (Antigravity-inspired Projects + Conversations) */}
+      {/* Projects and conversations */}
       {(!phone || sidebar)&&<aside className="ag-sidebar" aria-label={phone?"侧边栏":undefined}>
         <div className="ag-sidebar-top">
           <div className="ag-brand">
@@ -2249,22 +2800,110 @@ export default function App({phone}:{phone?:Phone}) {
             <span className="ag-plus">＋</span>
             <span>新建对话</span>
           </button>}
-          {phone?.ready && <input type="search" className="phone-search" aria-label="搜索对话"
-            placeholder="搜索对话或项目" value={search} onChange={e=>setSearch(e.target.value)} />}
         </div>
 
-        <div className="ag-sidebar-scroll" key={matches ? "search" : "browse"}
-          onScroll={phone && !matches ? event=>{
-            const {scrollTop,clientHeight,scrollHeight}=event.currentTarget;
-            if(scrollTop>0 && scrollTop+clientHeight>=scrollHeight-40 && visibleUncategorizedCount<uncategorizedSessions.length)
-              setVisibleUncategorizedCount(Math.min(visibleUncategorizedCount+10,uncategorizedSessions.length));
-          } : undefined}>
-          {matches ? <>
-            <div className="phone-results" role="status">{matches.length ? `找到 ${matches.length} 条对话` : "没有匹配的对话"}</div>
-            {matches.map(s => renderSessionItem(s, false))}
-          </> : <>
-          {phone && <PhoneLinks phone={phone} close={()=>setSidebar(false)} settings={showSettings} toggleSettings={handleToggleSettings}/>}
-          {(!phone || phone.ready) && <>
+        <div className="ag-sidebar-scroll">
+          {missingAlert && <p role="status" className="ag-missing-alert">{missingAlert}</p>}
+          {phone ? (
+            phone.ready && <>
+              <label className="phone-search-wrap">
+                <Icon name="search"/>
+                <input type="search" className="phone-search" aria-label="搜索对话" placeholder="搜索对话或项目"
+                  value={search} onChange={e=>setSearch(e.target.value)}/>
+              </label>
+              {!matches && (projects.length>0 || phone.tasks) && <details className="phone-projects">
+                <summary>项目</summary>
+                {phone.tasks && <button type="button" className="phone-list-action" onClick={()=>void handlePickProjectFolder()}>＋ 添加项目</button>}
+                {projectError && <div className="ag-project-err">{projectError}</div>}
+                {projects.length === 0 ? (
+                  <div className="phone-list-hint">尚未添加项目文件夹</div>
+                ) : (
+                  projects.map((proj) => {
+                    const isCollapsed = collapsedProjects[proj.id] !== false;
+                    const projSessions = sessionsByProject[proj.id] ?? [];
+                    return (
+                      <div key={proj.id} className="phone-proj-group">
+                        <div
+                          className="phone-proj-head"
+                          onClick={() =>
+                            setCollapsedProjects((prev) => ({
+                              ...prev,
+                              [proj.id]: prev[proj.id] === false,
+                            }))
+                          }
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.target===e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                              e.preventDefault();
+                              setCollapsedProjects((prev) => ({
+                                ...prev,
+                                [proj.id]: prev[proj.id] === false,
+                              }));
+                            }
+                          }}
+                        >
+                          <span className="ag-project-chevron">{isCollapsed ? "▸" : "▾"}</span>
+                          <span className="ag-project-folder"><Icon name="folder" /></span>
+                          <span className="phone-proj-name">{proj.name}</span>
+                          <span className="phone-proj-count">{projSessions.length}</span>
+                          {phone?.tasks && (
+                            <div className="phone-proj-actions" onClick={(e) => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                aria-label={"在 " + proj.name + " 新建对话"}
+                                onClick={() => {
+                                  setCollapsedProjects((prev) => ({ ...prev, [proj.id]: false }));
+                                  handleStartNewDraft(proj.id);
+                                }}
+                              >
+                                ＋
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={"重命名 " + proj.name}
+                                onClick={() => setRenameProjectModal({ project: proj, name: proj.name })}
+                              >
+                                ✎
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={"移除 " + proj.name}
+                                onClick={() => setConfirmDeleteProject(proj)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        {!isCollapsed && (
+                          <div className="phone-proj-items">
+                            <ProjectSessions
+                              sessions={projSessions}
+                              renderItem={(s) => renderPhoneSessionItem(s, false)}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </details>}
+              <section className="phone-list-section">
+                <div className="phone-list-head">{matches ? "搜索结果" : "最近对话"}</div>
+                {!snapshot ? <div className="phone-list-empty">正在同步对话…</div>
+                  : !drawerSessions.length ? <div className="phone-list-empty">{matches ? "没有匹配的对话" : "暂无历史对话"}</div>
+                  : drawerSessions.slice(0, visibleUncategorizedCount).map(sess=>renderPhoneSessionItem(sess,true))}
+                {visibleUncategorizedCount < drawerSessions.length && <button type="button" className="phone-load-more"
+                  onClick={()=>setVisibleUncategorizedCount(n=>n+10)}>展开更多对话</button>}
+              </section>
+            </>
+          ) : <>
+          <input className="ag-conversation-search" type="search" aria-label="搜索对话" placeholder="搜索对话或项目"
+            value={search} onChange={e=>setSearch(e.target.value)}/>
+          {matches ? <div className="ag-sidebar-section">
+            {matches.length ? matches.map(sess => renderSessionItem(sess, false)) : "没有匹配的对话"}
+          </div> : <>
           {/* Projects Section */}
           <div className="ag-sidebar-section">
             <div className="ag-section-head">
@@ -2399,16 +3038,14 @@ export default function App({phone}:{phone?:Phone}) {
               ) : (
                 uncategorizedSessions.slice(0, visibleUncategorizedCount).map((sess) => renderSessionItem(sess, false))
               )}
-              {phone && visibleUncategorizedCount<uncategorizedSessions.length &&
-                <button type="button" className="ag-section-add-btn"
-                  onClick={()=>setVisibleUncategorizedCount(visibleUncategorizedCount+10)}>更多对话</button>}
             </div>
           </div>
           </>}
           </>}
         </div>
 
-        {(!phone || phone.ready) && <div className="ag-sidebar-footer">
+        {phone ? <PhoneLinks phone={phone} close={()=>setSidebar(false)} settings={showSettings} toggleSettings={handleToggleSettings}/>
+        : <div className="ag-sidebar-footer">
           <div
             className="ag-poller-pill"
             title={
@@ -2448,99 +3085,60 @@ export default function App({phone}:{phone?:Phone}) {
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
       >
+        {phone?.canDispatch && !phone.workspace && editingSteps && <>
+          <button type="button" className="phone-shade options-shade" aria-label="收起发送到旧版电脑" onClick={closeSteps}/>
+          <section className="ag-topbar phone-steps" role="dialog" aria-label="发送到旧版电脑">
+            <div className="phone-sheet-title">
+              <strong>发送到旧版电脑</strong>
+              <button type="button" aria-label="关闭发送到旧版电脑" onClick={closeSteps}><Icon name="close"/></button>
+            </div>
+            {phone.offline && <p role="status">{phone.status}</p>}
+            <Control dispatch canLeave={stepControlCanLeave} support={phone} instance={phone.instanceId || ""}
+              scope={phone.receiptScope} enabled={!phone.offline && !phone.paused} detailId={activeSessionId || ""}
+              draft={{
+                project:(isDraftNew ? draftProjectId : activeSession?.project_id) || "",
+                session:activeSessionId || "", allowed:effectiveAllowedAgents.filter(a=>phoneAgents.includes(a)),
+                title:"",
+                requirements:inputText,
+                attachments:pendingFiles.map(({file_name,mime_type,data_base64})=>({file_name,mime_type,data_base64})),
+                submitted:()=>{
+                  editDraft(d=>({...d,text:d.text===inputText?"":d.text,files:phone.uploads ? d.files.filter(f=>!pendingFiles.includes(f)) : d.files}));
+                },
+              }}
+              open={(id,meta)=>{setEditingSteps(false);phone.dispatched({id,...meta})}}
+              refresh={()=>setBatchRefresh(n=>n+1)} disconnect={phone.onControlDisconnect || (()=>{})}/>
+          </section>
+        </>}
         {/* Top Bar */}
         {phone && options && <button className="phone-shade options-shade" aria-label="收起派发选项" onClick={()=>setOptions(false)}/>}
         <header className="ag-topbar" hidden={!!phone && !options}>
           <div className="ag-topbar-info">
-            {phone && options && <ChatOptions phone={phone} close={()=>setOptions(false)}
-              allowed={effectiveAllowedAgents} target={selectedAgent} mode={multiMode}
-              select={(agent,mode)=>{setSelectedAgent(agent);setChatMode(mode)}}
-              supported={chatOptions} capabilities={capabilities} defaults={loadedSelections}
-              overrides={overrides} change={setOverrides} loading={loadingCaps}
-              error={modelSaveError} reload={()=>void loadModelSettings(true)}/>}
+            {phone && options && <>
+              <div className="phone-sheet-title">
+                <strong>对话选项</strong>
+                <button aria-label="收起" onClick={()=>setOptions(false)}><Icon name="close"/></button>
+              </div>
+              {phone.canControl && !phone.tasks && <GrantHelp phone={phone} close={()=>setOptions(false)}/>}
+              {phone.tasks && <>
+                {phone.canAct("message") && <label><input type="checkbox" checked={selectedAgent===null}
+                  onChange={e=>{setChatMode(null);setSelectedAgent(e.target.checked?null:"Auto")}}/>仅记录，不派发</label>}
+                {chatOptions && selectedAgent && !multiMode && !activeLoop && <MessageModels
+                  agents={selectedAgent==="Auto" ? effectiveAllowedAgents : [selectedAgent]}
+                  capabilities={capabilities} defaults={loadedSelections} overrides={overrides} change={setOverrides}
+                  loading={loadingCaps} error={modelSaveError} reload={()=>void loadModelSettings(true)}/>}
+              </>}
+            </>}
             {showSettings ? (
               <div className="ag-topbar-title">设置</div>
             ) : isDraftNew ? (
-              <div className="ag-draft-header" hidden={!!phone && !phone.tasks}>
-                <input
-                  type="text"
-                  className="ag-draft-title-input"
-                  value={draftTitle}
-                  onChange={(e) => setDraftTitle(e.target.value)}
-                  placeholder={phone ? "对话标题（可选）" : "新对话标题（可空，默认取首条消息前 20 字）"}
-                />
-                <div className="ag-draft-project">
-                  <span className="ag-draft-agents-label">项目：</span>
-                  <select
-                    className="ag-draft-project-select"
-                    value={draftProjectId ?? ""}
-                    onChange={(e) =>
-                      setDraftProjectId(e.target.value ? e.target.value : null)
-                    }
-                  >
-                    <option value="">无（普通会话）</option>
-                    {projects.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        📁 {p.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="ag-draft-agents">
-                  <span className="ag-draft-agents-label">准入：</span>
-                  {(phone ? phoneAgents : ALL_AGENTS).map((a) => {
-                    const checked = draftAllowed.includes(a);
-                    const meta = MEMBER_META[a];
-                    return (
-                      <button
-                        key={a}
-                        type="button"
-                        className={`ag-agent-toggle ${checked ? "ag-agent-toggle-on" : ""}`}
-                        aria-pressed={checked}
-                        style={
-                          checked && !phone
-                            ? {
-                                borderColor: meta.color,
-                                color: meta.color,
-                                backgroundColor: meta.tint,
-                              }
-                            : undefined
-                        }
-                        onClick={() => handleToggleDraftAgent(a)}
-                      >
-                        {checked ? "✓ " : ""}
-                        {agentDisplayName(a)}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              phone ? (options && phone.tasks && draftAdmission) : <div className="ag-topbar-title">新对话</div>
             ) : activeSession ? (
               <div className="ag-active-header">
                 <h1 className="ag-topbar-title" title={activeSession.title}>
                   {activeSession.title}
                 </h1>
-                <button
-                  type="button"
-                  disabled={phone && !phone.tasks}
-                  className={`ag-project-chip ${
-                    activeSessionProject ? "ag-project-chip-bound" : ""
-                  }`}
-                  title={
-                    activeSessionProject
-                      ? `工作目录：${activeSessionProject.path}（点击更改归属）`
-                      : "未归属项目（点击绑定到项目）"
-                  }
-                  onClick={() => setMoveSessionModal(activeSession)}
-                >
-                  📁 {activeSessionProject ? activeSessionProject.name : "未归属项目"}
-                </button>
                 <div className="ag-header-badges">
-                  <span className="ag-header-agent-pill" aria-live="polite" title="当前执行请求配置；实际模型标识以 CLI 审计结果为准">
-                    {activeLiveRuns.length > 0
-                      ? activeLiveRuns.map((r) => `${agentDisplayName(r.agent)} / ${r.model || "CLI 默认模型"} / ${r.effort || "默认强度"}`).join(" · ")
-                      : activeSession.last_execution || "未执行"}
-                  </span>
+                  {phone && executionBadge}
                   {effectiveAllowedAgents.map((a) => (
                     <span
                       key={a}
@@ -2568,6 +3166,22 @@ export default function App({phone}:{phone?:Phone}) {
                     </span>
                   )}
                 </div>
+                {phone ? <button type="button" className="phone-sheet-batches" onClick={()=>openLogs()}>查看原始日志</button>
+                  : <details className="ag-history-menu"><summary aria-label="对话操作">…</summary>
+                    <button type="button" onClick={e=>{e.currentTarget.closest("details")?.removeAttribute("open");openLogs()}}>查看原始日志</button>
+                  </details>}
+                {phone && phone.tasks && (
+                  <button
+                    type="button"
+                    className="phone-sheet-danger"
+                    onClick={() => {
+                      setOptions(false);
+                      setConfirmDeleteSession(activeSession);
+                    }}
+                  >
+                    删除此对话
+                  </button>
+                )}
               </div>
             ) : (
               <div className="ag-topbar-title">Harness</div>
@@ -2602,6 +3216,7 @@ export default function App({phone}:{phone?:Phone}) {
                 {phone&&<p>已保存的密码和密钥以圆点显示。保留圆点可沿用原值，输入新值可替换，清空可删除。</p>}
                 <label><input type="checkbox" checked={phone?phone.alerts:alerts.enabled}
                   onChange={e => phone?phone.notify(e.target.checked):alerts.toggle(e.target.checked)} /> 任务系统通知和未读角标</label>
+                <details className="ag-mail-settings"><summary>邮箱自动化（可选）</summary>
                 <div className="form-row">
                   <label htmlFor="gmail-account">Gmail 账号</label>
                   <input
@@ -2648,6 +3263,7 @@ export default function App({phone}:{phone?:Phone}) {
                     onChange={(e) => { if(phone) edited.current.add("poll_interval_secs"); setPollInterval(Number(e.target.value)); }}
                   />
                 </div>
+                </details>
                 <div className="form-row">
                   <label htmlFor="ctx-max-msgs">共享上下文消息条数上限（默认 100）</label>
                   <input
@@ -2845,6 +3461,15 @@ export default function App({phone}:{phone?:Phone}) {
                           </div>
                         </div>
 
+                        {(!phone || phone.collab) && <details className="ag-role-defaults">
+                          <summary>协作时的默认模型和推理强度</summary>
+                          {(["execute","review"] as const).map(role=><RolePicker key={role} role={role}
+                            setting agents={[cap.agent]} defaults={selectionsDraft} capabilities={capabilities}
+                            choice={{agent:cap.agent,...sel?.role_defaults?.[role]}}
+                            change={({model, effort})=>setSelectionsDraft(prev=>({...prev,
+                              [cap.name]:{...prev[cap.name],role_defaults:{...prev[cap.name]?.role_defaults,[role]:{model,effort}}}
+                            }))}/>)}
+                        </details>}
                         <div className="available-models-chips">
                           {cap.models.map((m) => {
                             const selected = !isCustom && modelVal === m;
@@ -3056,9 +3681,16 @@ export default function App({phone}:{phone?:Phone}) {
         ) : (
           <>
             {/* Conversation Stream */}
-            <main className="ag-stream" onScroll={phone ? e => {
+            <main ref={streamRef} className="ag-stream" onScroll={phone ? e => {
               const {scrollHeight, scrollTop, clientHeight} = e.currentTarget;
-              setReadingHistory(scrollHeight - scrollTop - clientHeight > 64);
+              const isReading = scrollHeight - scrollTop - clientHeight > 64;
+              setReadingHistory(isReading);
+              if (!isDraftNew && activeSessionId) {
+                scrollPositionsRef.current.set(activeSessionId, {
+                  top: scrollTop,
+                  readingHistory: isReading,
+                });
+              }
             } : undefined} onClick={() => {
               if (historyId && alerts.unread.length) alerts.readSession(historyId);
             }}>
@@ -3066,26 +3698,15 @@ export default function App({phone}:{phone?:Phone}) {
                 {phone && (isDraftNew || !phone.ready) ? (
                   <div className="phone-welcome">
                     <h1>今天想做点什么？</h1>
-                    {phone.notice && <p role="status">{phone.notice}</p>}
-                    {!phone.ready && <button onClick={()=>phone.open(phone.canDispatch?"dispatch":"connection")}>
-                      {phone.canDispatch ? "新建派发" : "连接桌面端"}</button>}
+                    {!phone.ready && phone.notice && <p role="status">{phone.notice}</p>}
+                    {!phone.ready && <button disabled={phone.canDispatch && sending} onClick={()=>phone.canDispatch ? openSteps() : phone.open("connection")}>
+                      {phone.canDispatch ? "发送到旧版电脑" : "连接桌面端"}</button>}
                   </div>
                 ) : isDraftNew ? (
                   <div className="ag-welcome">
                     <div className="ag-welcome-mark">H</div>
                     <h2>开始一段新对话</h2>
-                    {draftProjectId && projectById[draftProjectId] && (
-                      <div className="ag-welcome-project">
-                        📁 归属项目：{projectById[draftProjectId].name}（
-                        {projectById[draftProjectId].path}）
-                      </div>
-                    )}
-                    <p>
-                      当前会话内所有准入 Agent 共享完整对话上下文，与其他会话完全隔离。
-                    </p>
-                    <p className="ag-welcome-sub">
-                      在上方可设置标题、所属项目与准入成员；发送第一条消息后会话才会被创建。支持拖拽或 Ctrl+V 粘贴图片与文件。
-                    </p>
+                    <p>发送第一条消息后自动创建对话。可拖入或粘贴图片和文件。</p>
                   </div>
                 ) : (
                   <>
@@ -3098,10 +3719,8 @@ export default function App({phone}:{phone?:Phone}) {
                         </p>
                       </div>
                     )}
-                    {historyRows}
-
-                    {/* Live Antigravity-style Step Logs for Active Runs (disappear automatically on completion) */}
-                    {activeLiveRuns.map((run) => {
+                    <TurnStream loop={activeLoop} messages={messages} history={historyRows ?? []} mobile={!!phone}
+                      runs={activeLiveRuns} jump={jump} live={activeLiveRuns.map((run) => {
                       if (!Object.prototype.hasOwnProperty.call(MEMBER_META,run.agent)) return null;
                       const meta = MEMBER_META[run.agent];
                       const events = run.events?.filter(knownProcessEvent) ?? [];
@@ -3128,7 +3747,7 @@ export default function App({phone}:{phone?:Phone}) {
                                     backgroundColor: meta.tint,
                                   }}
                                 >
-                                  {meta.name}
+                                  {meta.name}{(run.turn_meta?.mode==="Collab" || run.turn_meta?.mode==="Loop") && (run.turn_meta.role==="review" ? " · 审查" : " · 执行")}
                                 </span>
                                 <span className="ag-running-dot" />
                                 <span className="ag-live-status-text">
@@ -3136,21 +3755,26 @@ export default function App({phone}:{phone?:Phone}) {
                                     ? "等待你的批准"
                                     : events.length > 0
                                       ? "执行中"
-                                      : "思考中"}
+                                      : "等待执行端返回"}
                                 </span>
                                 <span className="ag-live-elapsed">
                                   已用 {run.elapsed_secs} 秒
                                 </span>
                               </div>
-                              <span className="ag-live-label" title={run.label}>
-                                {run.label}
+                              {run.turn_meta?.mode!=="Loop" && (!phone || phone.tasks && phone.canAct("pause") && (run.target || phone.livePause)) &&
+                                <button type="button" className="ag-btn-ghost" disabled={interrupting}
+                                  onClick={()=>void pauseLive(run)}>暂停</button>}
+                              {run.turn_meta?.mode!=="Loop" && canInterrupt && <button type="button" className="ag-btn-ghost" disabled={interrupting}
+                                onClick={()=>selectStop(run)}>停止</button>}
+                              <span className="ag-live-label" title={systemText(run.label,run.task_id)}>
+                                {run.turn_meta ? [run.model,run.effort].filter(Boolean).join(" · ") : systemText(run.label,run.task_id)}
                               </span>
                             </div>
 
                             <div className="ag-step-list">
                               {events.length === 0 ? (
                                 <div className="ag-step-placeholder">
-                                  正在分析任务并准备执行…
+                                  等待执行端返回进展…
                                 </div>
                               ) : (
                                 events.map((ev) =>
@@ -3212,31 +3836,92 @@ export default function App({phone}:{phone?:Phone}) {
                           </div>
                         </div>
                       );
-                    })}
+                    })}/>
+                    {activeLoop && !activeLoop.queued && !activeLoop.phase.startsWith("Paused") &&
+                      <div className="ag-loop-controls">
+                        <strong>循环 · 第 {activeLoop.current_round} / {activeLoop.max_rounds} 轮</strong>
+                        {loopMode && loopActions(activeLoop).map(([kind,text])=>
+                          <button key={kind} disabled={sending || phone?.offline} onClick={()=>void sendLoopAction(kind)}>{text}</button>)}
+                      </div>}
+                    {activeQueuedBatches.map((item) => (
+                      <div key={item.id} className="phone-queued-card">
+                        <div className="phone-queued-head">
+                          <div className="phone-queued-title">
+                            <span className="phone-pill">排队</span>
+                            <strong>{batchName(item)}</strong>
+                          </div>
+                          <div className="phone-queued-actions">
+                            {(!phone || phone.tasks) && item.actions?.includes("pause") && (
+                              <button
+                                type="button"
+                                className="phone-queued-btn"
+                                onClick={() => void pauseQueue(item)}
+                              >
+                                暂停排队
+                              </button>
+                            )}
+                            {item.batch && (
+                              <button
+                                type="button"
+                                className="phone-queued-btn"
+                                onClick={() => openLogs(item.batch)}
+                              >
+                                查看日志
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {item.note && <div className="phone-queued-note">{systemText(item.note,item.task)}</div>}
+                      </div>
+                    ))}
                     {/* Paused Tasks awaiting Takeover */}
                     {activePausedTasks.map((task) => {
                       const paused = task.paused_state;
                       if (!paused) return null;
                       const wait = paused.quota_wait;
                       const failedStep = paused.task.steps[paused.failed_step_pos];
+                      if (paused.task.mode==="Loop" && activeLoop?.target.batch===task.target.batch) {
+                        const decision = activeLoop.phase==="PausedUnclearVerdict" || activeLoop.phase==="PausedPendingNextRound";
+                        return <div key={task.task_id} className="ag-paused-card" data-alert-paused={task.task_id}
+                          data-alert-batch={task.target.batch} data-alert-revision={task.target.revision} data-alert-step={task.target.step}>
+                          <div className="ag-loop-controls">
+                            <strong>第 {activeLoop.current_round} / {activeLoop.max_rounds} 轮 · {failedStep?.role==="review"?"审查":"执行"}</strong>
+                            {agentDisplayName(paused.failed_agent)} · {failedStep?.model || "默认模型"}
+                          </div>
+                          <p className="ag-paused-reason">{wait ? quotaWaitDetail(wait) : systemText(paused.failure_reason,task.task_id)}</p>
+                          {loopMode && <div className="ag-loop-controls">
+                            {wait && <button disabled={sending || phone?.offline} onClick={()=>void stopQuotaRecovery(task,false)}>停止等待</button>}
+                            {loopActions(activeLoop).map(([kind,text])=>
+                              <button key={kind} disabled={sending || phone?.offline} onClick={()=>void sendLoopAction(kind)}>{text}</button>)}
+                            {!decision && canTakeover && <button disabled={sending || phone?.offline} onClick={()=>handleOpenTakeoverModal(task)}>换模型接手</button>}
+                          </div>}
+                        </div>;
+                      }
                       const remainingSteps = remainingPausedSteps(paused);
+                      const pending = currentBatches.find(b => b.id === task.target?.batch &&
+                        b.revision === task.target?.revision && b.original?.pending && b.actions?.includes("resume"));
                       return (
-                        <div key={task.task_id} data-alert-paused={task.task_id} className="ag-paused-card">
+                        <div key={task.task_id} data-alert-paused={task.task_id} data-alert-batch={task.target?.batch} data-alert-revision={task.target?.revision} data-alert-step={task.target?.step} className="ag-paused-card">
                           <div className="ag-paused-head">
                             <div className="ag-paused-head-left">
                               <span className="ag-paused-pill">{quotaWaitLabel(wait)}</span>
                               <span className="ag-paused-title">
-                                任务 {task.task_id} · 步骤{" "}
-                                {failedStep?.index ?? paused.failed_step_pos + 1}（
-                                {agentDisplayName(paused.failed_agent)}）{wait ? "额度耗尽" : "执行失败"}
+                                {displayTitle(paused.task.description || activeSession?.title, task.task_id)} · {" "}
+                                {paused.task.mode === "Collab" ? failedStep?.role === "review" ? "审查" : "执行" :
+                                  paused.task.mode === "Parallel" && failedStep?.role ? "并行" :
+                                  "步骤 " + (failedStep?.index ?? paused.failed_step_pos + 1)}（
+                                {agentDisplayName(paused.failed_agent)}）{wait ? "额度耗尽" : "已暂停"}
                               </span>
                             </div>
                             {wait && (!phone || phone.tasks && phone.canAct("pause")) && (
                               <div className="ag-quota-actions">
-                                <button type="button" onClick={() => stopQuotaRecovery(task, false)}>暂停自动恢复</button>
+                                <button type="button" onClick={() => stopQuotaRecovery(task, false)}>停止等待</button>
                                 <button type="button" onClick={() => stopQuotaRecovery(task, true)}>取消任务</button>
                               </div>
                             )}
+                            {pending && (!phone || phone.canAct("resume")) &&
+                              <button type="button" className="ag-takeover-btn" disabled={submittingTakeover}
+                                onClick={() => void resumePending(task, pending)}>继续上次接手</button>}
                             {canTakeover && effectiveAllowedAgents.length>0 && <button
                               type="button"
                               className="ag-takeover-btn"
@@ -3246,7 +3931,7 @@ export default function App({phone}:{phone?:Phone}) {
                             </button>}
                           </div>
                           <div className="ag-paused-reason">
-                            {wait ? quotaWaitDetail(wait) : "失败原因：" + paused.failure_reason}
+                            {wait ? quotaWaitDetail(wait) : "暂停原因：" + systemText(paused.failure_reason, task.task_id)}
                           </div>
                           <div className="ag-paused-steps">
                             <div className="ag-paused-steps-label">剩余步骤：</div>
@@ -3265,22 +3950,22 @@ export default function App({phone}:{phone?:Phone}) {
                                   className="ag-paused-step-row"
                                 >
                                   <span className="ag-paused-step-tag">
-                                    步骤 {st.index} ·{" "}
+                                    {paused.task.mode === "Collab" ? isRev ? "审查" : "执行" : "步骤 " + st.index} ·{" "}
                                     {wait && (isFirst || paused.task.mode === "Parallel")
                                       ? "待自动恢复"
                                       : isFirst
                                       ? "待接手"
                                       : isRev
-                                        ? "独立审查"
+                                        ? "待审查"
                                         : "后续步骤"}
                                   </span>
                                   <span className="ag-paused-step-meta">
                                     {agentDisplayName(st.agent)} / {modelText} /{" "}
                                     {effText}
                                   </span>
-                                  <span className="ag-paused-step-inst">
-                                    {st.instruction}
-                                  </span>
+                                  {paused.task.mode !== "Collab" && <span className="ag-paused-step-inst">
+                                    {st.instruction.startsWith("请接手任务 " + task.task_id + " 的第") ? systemText(st.instruction, task.task_id) : st.instruction}
+                                  </span>}
                                 </div>
                               );
                             })}
@@ -3296,7 +3981,16 @@ export default function App({phone}:{phone?:Phone}) {
 
             {phone && readingHistory && <div className="phone-jump-anchor">
               <button className="phone-jump" aria-label="回到最新消息"
-                onClick={()=>setReadingHistory(false)}><Icon name="down"/></button>
+                onClick={() => {
+                  if (activeSessionId) {
+                    scrollPositionsRef.current.set(activeSessionId, {
+                      top: streamRef.current?.scrollHeight ?? 0,
+                      readingHistory: false,
+                    });
+                  }
+                  setReadingHistory(false);
+                  messagesEndRef.current?.scrollIntoView({ behavior: "instant", block: "end" });
+                }}><Icon name="down"/></button>
             </div>}
 
             {/* Floating Antigravity-style Composer */}
@@ -3311,15 +4005,19 @@ export default function App({phone}:{phone?:Phone}) {
               {phone && <>
                 {phone.ready && phone.canControl && !phone.tasks && <button className="phone-enable" onClick={()=>setOptions(true)}>
                   <Icon name="desktop"/>首次派发需电脑授权，查看步骤 ›</button>}
-                {phone.tasks && isActiveSessionRunning && <div className="phone-running">
+                {phone.tasks && !activeLoop && isActiveSessionRunning && <div className="phone-running">
                   <span>{selectedAgent===null ? "正在执行" : chatUnavailable ? "执行中 · 当前连接不支持追加要求" : "执行中 · 发送新要求将打断当前步骤"}</span>
-                  {canInterrupt && <button disabled={interrupting} onClick={()=>setConfirmInterruptModal(true)}>
+                  {canInterrupt && activeLiveRuns.length<2 && <button disabled={interrupting} onClick={()=>selectStop()}>
                     <Icon name="stop"/>{interrupting?"打断中…":"打断"}</button>}
                 </div>}
                 {recordUnavailable ? <div role="status">当前连接不支持仅记录，请重新选择派发方式。</div> :
                   chatUnavailable && !isActiveSessionRunning && <div role="status">当前连接不支持继续此对话，请新建对话。</div>}
                 {sendError && <div className="send-error" role="alert">{sendError}</div>}
               </>}
+              {activeLoop && (activeLoop.pending>0 || activeLoop.current_round===activeLoop.max_rounds) && <div className="ag-loop-controls">
+                {activeLoop.pending>0 && <span>{activeLoop.pending} 条要求待执行</span>}
+                {activeLoop.current_round===activeLoop.max_rounds && <span>已是末轮，追加要求将列为未执行</span>}
+              </div>}
               <div className="ag-composer-box">
                 {pendingFiles.length > 0 && (
                   <div className="ag-pending-strip">
@@ -3362,23 +4060,47 @@ export default function App({phone}:{phone?:Phone}) {
                 <textarea
                   className="ag-textarea"
                   rows={phone ? 1 : 2}
-                  aria-label={phone ? "派发内容" : undefined}
+                  autoFocus={!phone && isDraftNew}
+                  aria-label={phone ? "派发内容" : "消息"}
                   value={inputText}
                   onChange={(e) => setInputText(e.target.value)}
                   onKeyDown={phone ? undefined : handleInputKeyDown}
                   onPaste={handlePaste}
-                  placeholder={phone ? (listening ? "正在听…" : selectedAgent === null ? "仅记录消息" :
-                    isDraftNew ? "给 Harness 发消息" : isActiveSessionRunning ? "加入新要求" : "继续对话") :
-                    selectedAgent === "Auto"
-                      ? "输入消息，自动路由给本会话内最合适的准入 Agent（Enter 发送，Shift+Enter 换行，Ctrl+V 粘贴图片）"
-                      : selectedAgent
-                        ? `输入消息发给 ${agentDisplayName(
-                            selectedAgent
-                          )}（Enter 发送，Shift+Enter 换行，可拖拽或粘贴文件）`
-                        : "输入消息记录，或 @Gemini / @GPT 派发（Enter 发送，Shift+Enter 换行）"
-                  }
+                  placeholder={listening ? "正在听…" : selectedAgent === null ? "仅记录消息" :
+                    activeLoop ? "追加要求，本轮继续…" : multiMode==="Loop" ? "输入目标，执行和审查会逐轮进行…" :
+                    isActiveSessionRunning ? "输入新要求（将打断当前步骤）" :
+                    isDraftNew ? "询问任何问题" : "继续对话…"}
                 />
 
+                {multiMode && selectedAgent && <div className="ag-turn-models">
+                  {paired ? <>
+                    {multiMode==="Loop" && <label className="ag-loop-limit">最多
+                      <select aria-label="最大轮数" value={maxRounds} onChange={e=>setMaxRounds(Number(e.target.value))}>
+                        {[3,4,5].map(n=><option key={n} value={n}>{n} 轮</option>)}
+                      </select>
+                    </label>}
+                    {(["execute","review"] as const).map(role=><RolePicker key={role} role={role}
+                      agents={participants} capabilities={capabilities} defaults={loadedSelections}
+                      choice={choices[role]} change={choice=>setRoles({...choices,[role]:choice})}/>)}
+                    {modelSaveError && <small role="alert">{modelSaveError}</small>}
+                  </> : <MessageModels agents={multiMode==="ReverseSerial" ? [...participants].reverse() : participants}
+                    capabilities={capabilities} defaults={loadedSelections} overrides={overrides} change={setOverrides}
+                    loading={loadingCaps} error={modelSaveError} reload={()=>void loadModelSettings(true)}/>}
+                </div>}
+                {!phone && options && (
+                  <div className="ag-send-options">
+                    <label>
+                      <input type="checkbox" checked={selectedAgent === null} disabled={!effectiveAllowedAgents.length}
+                        onChange={e => {setChatMode(null);setSelectedAgent(e.target.checked ? null : "Auto")}} />
+                      仅记录，不派发
+                    </label>
+                    {draftAdmission}
+                    {selectedAgent && !multiMode && !activeLoop && <MessageModels agents={selectedAgent==="Auto" ? effectiveAllowedAgents : [selectedAgent]}
+                      capabilities={capabilities} defaults={loadedSelections} overrides={overrides} change={setOverrides}
+                      loading={loadingCaps} error={modelSaveError} reload={()=>void loadModelSettings(true)}/>}
+                    {executionBadge}
+                  </div>
+                )}
                 <div className="ag-composer-toolbar">
                   <div className="ag-toolbar-left">
                     {(!phone || phone.chatAttachments) && <><input
@@ -3397,47 +4119,43 @@ export default function App({phone}:{phone?:Phone}) {
                     >
                       {phone ? <Icon name="add"/> : "📎 附件"}
                     </button></>}
-                    {phone?.tasks && <div className="phone-tools">
-                      <button aria-label="派发设置" onClick={()=>setOptions(true)}>
-                        <span>{dispatchLabel}</span><Icon name="down"/></button>
-                      <button aria-label="选择项目" title={composerProject || "选择项目"}
-                        onClick={()=>activeSession?setMoveSessionModal(activeSession):setOptions(true)}>
-                        <Icon name="folder"/><span>{composerProject || "项目"}</span>
+                    {(!phone || phone.tasks) && <div className="ag-composer-tools">
+                      <span className="ag-project-chip" title={composerProject?.name || "无项目"}>
+                        <Icon name="folder"/>
+                        <span>{composerProject?.name || "无项目"}</span>
+                        {isDraftNew && <select aria-label="选择项目" value={draftProjectId ?? ""}
+                          onChange={e => setDraftProjectId(e.target.value || null)}>
+                          <option value="">无项目</option>
+                          {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                        </select>}
+                      </span>
+                      {!activeLoop && <select className="phone-member ag-mode-picker" aria-label="选择成员和执行方式"
+                        value={multiMode ?? (chatMode==="Loop" ? "unavailable" : selectedAgent ?? "")} disabled={!effectiveAllowedAgents.length}
+                        onChange={e=>{
+                          const mode = e.target.value;
+                          if (mode==="Loop" || mode==="Collab" || mode==="Serial" || mode==="ReverseSerial" || mode==="Parallel") {
+                            setSelectedAgent("Auto"); setChatMode(mode);
+                          } else {
+                            setChatMode(null); setSelectedAgent(mode as DispatchTarget);
+                          }
+                          setOptions(false);
+                        }}>
+                        {chatMode==="Loop" && !multiMode && <option value="unavailable" disabled>请重新选择方式</option>}
+                        {selectedAgent === null && <option value="" disabled>仅记录</option>}
+                        <option value="Auto">自动</option>
+                        {participants.map(a=><option key={a} value={a}>{agentDisplayName(a)}</option>)}
+                        {collab && <option value="Collab">协作 · 先做再审</option>}
+                        {loopMode && <option value="Loop">循环 · 执行与审查</option>}
+                        {chatOptions && participants.length===2 && <>
+                          <option value="Serial">串行 · GPT → Gemini</option>
+                          {reverseSerial && <option value="ReverseSerial">串行 · Gemini → GPT</option>}
+                          <option value="Parallel">并行 · 同时做</option>
+                        </>}
+                      </select>}
+                      <button type="button" className="ag-more-options" aria-label="对话选项"
+                        aria-expanded={options} title="对话选项" onClick={() => setOptions(!options)}>
+                        <Icon name="more"/>
                       </button>
-                    </div>}
-
-                    {!phone && <div className="ag-picker-group">
-                      <button
-                        type="button"
-                        className={`ag-pill-btn ${
-                          selectedAgent === null ? "ag-pill-btn-active" : ""
-                        }`}
-                        onClick={() => setSelectedAgent(null)}
-                      >
-                        无
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!effectiveAllowedAgents.length}
-                        className={`ag-pill-btn ${
-                          selectedAgent === "Auto" ? "ag-pill-btn-active" : ""
-                        }`}
-                        onClick={() => setSelectedAgent("Auto")}
-                      >
-                        自动
-                      </button>
-                      {effectiveAllowedAgents.map((a) => (
-                        <button
-                          key={a}
-                          type="button"
-                          className={`ag-pill-btn ${
-                            selectedAgent === a ? "ag-pill-btn-active" : ""
-                          }`}
-                          onClick={() => setSelectedAgent(a)}
-                        >
-                          {agentDisplayName(a)}
-                        </button>
-                      ))}
                     </div>}
                   </div>
 
@@ -3445,20 +4163,20 @@ export default function App({phone}:{phone?:Phone}) {
                     {!phone && (sendError ? (
                       <span className="send-error">{sendError}</span>
                     ) : (
-                      isActiveSessionRunning &&
+                      !activeLoop && isActiveSessionRunning &&
                       selectedAgent !== null && (
                         <span className="ag-busy-queue-hint">
                           发送将打断当前步骤并立即执行
                         </span>
                       )
                     ))}
-                    {!phone && isActiveSessionRunning && (
+                    {!phone && !activeLoop && isActiveSessionRunning && activeLiveRuns.length<2 && (
                       <button
                         type="button"
                         className="ag-interrupt-btn"
                         disabled={interrupting}
                         title="立即打断当前正在执行的步骤（不影响排队的邮件任务）"
-                        onClick={() => setConfirmInterruptModal(true)}
+                        onClick={() => selectStop()}
                       >
                         {interrupting ? "打断中..." : "打断"}
                       </button>
@@ -3475,15 +4193,13 @@ export default function App({phone}:{phone?:Phone}) {
                       }
                       onClick={() => void handleSendMessage()}
                     >
-                      {phone ? (sending ? "…" : <Icon name="send"/>) : sending ? "发送中..." : "发送"}
+                      {phone ? (sending ? "…" : <Icon name="send"/>) : sending ? "发送中..." : selectedAgent === null ? "仅记录" : "发送"}
                     </button>
                   </div>
                 </div>
               </div>
             </footer>}
-            {phone && (phone.canList || phone.canView) && <PhoneNav current="home" canList={phone.canList}
-              canDispatch={phone.canDispatch} canView={phone.canView} unread={phone.unread.length}
-              onOpen={page=>{ if(page!=="home") phone.open(page); else setReadingHistory(false); }}/>}
+            {phone && <PhoneNav canView={phone.canView} onQuota={()=>phone.open("accounts")}/>}
           </>
         )}
 
@@ -3721,10 +4437,13 @@ export default function App({phone}:{phone?:Phone}) {
       {confirmInterruptModal && (
         <div
           className="ag-modal-backdrop"
-          onClick={() => !interrupting && setConfirmInterruptModal(false)}
+          onClick={() => !interrupting && setStopRequest(undefined)}
         >
           <div className="ag-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="ag-modal-title">打断当前步骤</div>
+            <div className="ag-modal-title">打断当前步骤
+              {stopRequest && "target" in stopRequest && activeLiveRuns.filter(r=>r.target?.live_key===stopRequest.target.live_key)
+                .map(r=><span key={r.run_id}> · {agentDisplayName(r.agent)}</span>)}
+            </div>
             <p className="ag-modal-desc">
               确定打断当前步骤吗？未完成的工作会丢失，已写到磁盘的文件保留
             </p>
@@ -3733,7 +4452,7 @@ export default function App({phone}:{phone?:Phone}) {
                 type="button"
                 className="ag-btn-ghost"
                 disabled={interrupting}
-                onClick={() => setConfirmInterruptModal(false)}
+                onClick={() => setStopRequest(undefined)}
               >
                 取消
               </button>
@@ -3762,18 +4481,14 @@ export default function App({phone}:{phone?:Phone}) {
             onSubmit={handleConfirmTakeover}
           >
             <div className="ag-modal-title">
-              接手任务 {takeoverModal.task.task_id}
+              接手 · {activeSession?.title}
             </div>
             {sendError && <p className="ag-takeover-alert" role="alert">{sendError}</p>}
             <p className="ag-modal-desc" style={{ marginBottom: 12 }}>
-              选择接手步骤{" "}
-              {takeoverModal.paused.task.steps[
-                takeoverModal.paused.failed_step_pos
-              ]?.index ?? takeoverModal.paused.failed_step_pos + 1}{" "}
-              {phone ? "的执行者，接着当前会话继续。" : "的 Agent（将在当前会话上下文中继续完成，随后按原 DISPATCH 顺序独立执行剩余步骤并发送 DONE）。"}
+              选择谁来接手，已完成的内容会保留。
             </p>
             <div className="ag-modal-field">
-              <label>选择接手 Agent</label>
+              <label>选择接手成员</label>
               <div className="ag-takeover-agents">
                 {effectiveAllowedAgents.map((a) => {
                   const selected = takeoverModal.agent === a;
@@ -3896,7 +4611,7 @@ export default function App({phone}:{phone?:Phone}) {
                   </p>
                 )}
             </div>
-            {phone && <div className="ag-modal-field">
+            {(phone || takeoverModal.paused.task.mode === "Loop" || takeoverModal.paused.task.mode === "Collab" || takeoverModal.paused.task.mode === "Parallel") && <div className="ag-modal-field">
               <label htmlFor="takeover-extra">补充要求（可选）</label>
               <textarea id="takeover-extra" rows={3} value={takeoverModal.extra}
                 onChange={e=>setTakeoverModal({...takeoverModal, extra:e.target.value})}/>
@@ -3919,6 +4634,61 @@ export default function App({phone}:{phone?:Phone}) {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Conversation logs */}
+      {logBatch !== null && activeSession && <div className="ag-modal-backdrop" onClick={()=>setLogBatch(null)}>
+        <section role="dialog" aria-label="原始日志" className="ag-modal ag-logs" onClick={e=>e.stopPropagation()}>
+          <div className="ag-modal-title">{activeSession.title} · 原始日志</div>
+          {logItems.length > 0 && <select aria-label="选择日志" value={logBatch}
+            onChange={e=>openLogs(e.target.value)}>
+            {!logBatch && <option value="">选择日志</option>}
+            {logItems.map(item=><option key={item.id} value={item.batch}>
+              {batchName(item)} · {new Date(item.at).toLocaleString()}
+            </option>)}
+          </select>}
+          <pre>{sessionBatches.error || (batchLogs[logBatch]?.loading || sessionBatches.loading && !logBatch ? "正在读取…" :
+            batchLogs[logBatch]?.lines.join("\n") || (logItems.length ? "请选择一条记录" : "暂无日志"))}</pre>
+          <div className="ag-modal-actions">
+            {phone && report && <button className="ag-btn-ghost" onClick={()=>phone.open(report)}>{report.label}</button>}
+            {logBatch && <button className="ag-btn-ghost" onClick={()=>openLogs(logBatch)}>刷新</button>}
+            <button className="ag-btn-ghost" onClick={()=>setLogBatch(null)}>关闭</button>
+          </div>
+        </section>
+      </div>}
+      {/* Phone Session Quick Actions Sheet */}
+      {sessionMenu && (
+        <div className="ag-modal-backdrop" onClick={() => setSessionMenu(null)}>
+          <div className="ag-modal phone-action-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="ag-modal-title">{sessionMenu.title}</div>
+            <div className="phone-sheet-actions">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = sessionMenu;
+                  setSessionMenu(null);
+                  setMoveSessionModal(target);
+                }}
+              >
+                更改所属项目
+              </button>
+              <button
+                type="button"
+                className="danger"
+                onClick={() => {
+                  const target = sessionMenu;
+                  setSessionMenu(null);
+                  setConfirmDeleteSession(target);
+                }}
+              >
+                删除对话
+              </button>
+              <button type="button" className="cancel" onClick={() => setSessionMenu(null)}>
+                取消
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

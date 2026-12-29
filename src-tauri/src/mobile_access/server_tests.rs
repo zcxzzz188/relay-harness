@@ -1475,7 +1475,10 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
         .await
         .unwrap();
     assert_eq!(code, 200);
-    assert!(info["permissions"] == json!(["view"]) && info.as_object().unwrap().len() == 6);
+    assert_eq!(info["permissions"], json!(["view"]));
+    let legacy_fields = info.as_object().unwrap().keys()
+        .filter(|k| !matches!(k.as_str(), "alert_titles" | "alert_bodies")).count();
+    assert_eq!(legacy_fields, 6);
     assert_eq!(
         info["features"],
         json!(["tasks", "task_control", "accounts"])
@@ -1494,6 +1497,8 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
     assert_eq!(code, 200);
     let id = list["items"][0]["id"].as_str().unwrap();
     assert_eq!(info["alerts"], json!([[id, "completed", "0"]]));
+    assert!(info["alert_titles"][id].is_string());
+    assert!(info["alert_bodies"][id].as_str().unwrap().contains("已完成"));
     let conditional = format!("{token}\r\nIf-None-Match: \"{}\"", digest(list.to_string()));
     assert_eq!(
         https(
@@ -1591,21 +1596,26 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
     assert_eq!(code, 202);
     assert_eq!(two.unwrap(), (202, receipt.clone()));
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(
-        https(
-            addr,
-            &cert,
-            host,
-            "GET",
-            &format!("operations/{key}"),
-            token,
-            ""
-        )
-        .await
-        .unwrap(),
-        (200, receipt.clone())
-    );
-    serde_json::from_value::<crate::mobile_protocol::TaskPage>(json!({"data":receipt})).unwrap();
+    let (code, recovered) =
+        https(addr, &cert, host, "GET", &format!("operations/{key}"), token, "")
+            .await
+            .unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(recovered, receipt);
+
+    // Android reads the plugin response into TaskPage before returning it to the webview.
+    let through_bridge = |data: &Value| {
+        let page: crate::mobile_protocol::TaskPage =
+            serde_json::from_value(json!({"data": data})).unwrap();
+        serde_json::to_value(page).unwrap()["data"].take()
+    };
+    let session_id = receipt["session"].as_str().unwrap();
+    assert!(!session_id.is_empty());
+    for response in [&receipt, &recovered] {
+        let bridged = through_bridge(response);
+        assert_eq!(bridged["session"], session_id);
+        assert_eq!(bridged["id"], receipt["id"]);
+    }
     assert_eq!(
         https(addr, &cert, host, "POST", "tasks", &write_token, "{}")
             .await
@@ -1620,6 +1630,17 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
         .await
         .unwrap()
         .1;
+    let bridged = through_bridge(&detail);
+    assert_eq!(bridged["id"], id);
+    assert_eq!(bridged["session_id"], session_id);
+    assert_eq!(bridged["session"], detail["session"]);
+    assert_ne!(bridged["session"], session_id);
+    for (mut legacy, field) in [(receipt.clone(), "session"), (detail.clone(), "session_id")] {
+        legacy.as_object_mut().unwrap().remove(field);
+        let bridged = through_bridge(&legacy);
+        assert_eq!(bridged["id"], id);
+        assert!(bridged.get(field).is_none());
+    }
     let request = |key: char, rev: &str| {
         format!(
             "{token}\r\nIdempotency-Key: {}\r\nIf-Match: \"{rev}\"",

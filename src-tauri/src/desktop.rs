@@ -52,7 +52,15 @@ async fn notification_tasks(controller: State<'_, AppController>) -> Result<Vec<
 }
 
 #[tauri::command]
-fn task_notifications(window: tauri::WebviewWindow, count: usize, show: Vec<(String, String)>, clear: Vec<String>) -> Result<(), String> {
+fn take_notification_target() -> Option<String> {
+    #[cfg(windows)]
+    return crate::notifications::take_target();
+    #[cfg(not(windows))]
+    None
+}
+
+#[tauri::command]
+fn task_notifications(window: tauri::WebviewWindow, count: usize, show: Vec<(String, String, String)>, clear: Vec<String>) -> Result<(), String> {
     #[cfg(windows)]
     return crate::notifications::update(window, count, show, clear);
     #[cfg(not(windows))]
@@ -72,6 +80,25 @@ async fn get_session_messages(
     let controller = controller.inner().clone();
     tokio::task::spawn_blocking(move || controller.get_session_messages_snapshot(&session_id))
         .await.map_err(|e| format!("读取会话失败：{e}"))
+}
+
+#[tauri::command]
+fn get_session_batches(controller: State<'_, AppController>, session_id: String) -> Vec<serde_json::Value> {
+    let state = controller.inner.lock().unwrap();
+    crate::mobile_access::tasks::desktop_session_batches(&state, &session_id)
+}
+
+#[tauri::command]
+fn pause_queued_batch(controller: State<'_, AppController>, batch: String, revision: String, expected: usize) -> Result<(), String> {
+    controller.require_task_writer()?;
+    runner::mobile::pause_queued_batch(&mut controller.inner.lock().unwrap(), &batch, &revision, expected, config::save_state)?;
+    controller.emit_snapshot();
+    Ok(())
+}
+
+#[tauri::command]
+fn get_task_logs(controller: State<'_, AppController>, batch: String) -> Result<Vec<String>, String> {
+    crate::mobile_access::tasks::task_logs(&controller.inner.lock().unwrap(), &batch)
 }
 
 #[tauri::command]
@@ -124,18 +151,26 @@ fn send_chat_message(
     content: String,
     selected_agent: Option<String>,
     attachments: Option<Vec<AttachmentUpload>>,
+    chat_options: Option<crate::runner::mobile::ChatOptions>,
 ) -> Result<SendMessageResult, String> {
     controller.require_task_writer()?;
-    controller.send_user_chat(
-        session_id,
-        new_session_title,
-        new_session_allowed_agents,
-        new_session_project_id,
-        content,
-        selected_agent,
-        attachments.unwrap_or_default(),
-        None,
-    )
+    controller.send_user_chat(None, crate::runner::Turn {
+        session_id, new_session_title, new_session_allowed_agents, new_session_project_id,
+        content, selected_agent, attachments: attachments.unwrap_or_default(), chat_options,
+    })
+}
+
+#[tauri::command]
+fn submit_turn(
+    controller: State<'_, AppController>, client_request_key: String, turn: crate::runner::Turn,
+) -> Result<SendMessageResult, String> {
+    controller.require_task_writer()?;
+    controller.send_user_chat(Some(("desktop", &client_request_key)), turn)
+}
+
+#[tauri::command]
+fn get_turn_receipt(controller: State<'_, AppController>, client_request_key: String) -> Option<SendMessageResult> {
+    controller.get_turn_receipt("desktop", &client_request_key)
 }
 
 #[tauri::command]
@@ -204,11 +239,22 @@ fn respond_approval(
 }
 
 #[tauri::command]
-fn interrupt_session(
+pub(crate) fn interrupt_session(
     controller: State<'_, AppController>,
     session_id: String,
+    target: Option<crate::models::LiveBatchTarget>,
+    route_key: Option<String>,
+    pause: Option<bool>,
 ) -> Result<AppSnapshot, String> {
-    controller.interrupt_session(&session_id)
+    let pause = pause.unwrap_or_default();
+    if let Some(target) = target {
+        if pause { controller.require_task_writer()?; }
+        runner::mobile::desktop_live_action(&mut controller.inner.lock().unwrap(), &session_id, target, pause)?;
+        if pause { controller.emit_live_runs(); }
+        return Ok(controller.snapshot());
+    }
+    if pause { return Err("缺少运行步骤信息，请刷新对话后再试。".into()); }
+    controller.interrupt_route(&session_id, route_key.as_deref())
 }
 
 #[tauri::command]
@@ -232,8 +278,12 @@ fn takeover_paused_task(
     model_override: Option<String>,
     effort_override: Option<String>,
     extra_instruction: Option<String>,
+    resume_pending: Option<bool>,
 ) -> Result<AppSnapshot, String> {
     controller.require_task_writer()?;
+    if resume_pending == Some(true) {
+        return controller.schedule_takeover(&session_id, &task_id, &target, None, None);
+    }
     controller.takeover_paused_task(
         session_id,
         task_id,
@@ -313,6 +363,8 @@ fn save_model_settings(
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    if crate::notifications::forward_activation() { return; }
     std::panic::set_hook(Box::new(|info| {
         let log_path = config::resolve_data_dir().join("harness_panic.log");
         let msg = format!(
@@ -344,6 +396,8 @@ pub fn run() {
             controller.start_initial_capability_probe();
             app.manage(controller);
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                crate::notifications::listen(window.clone());
                 let _ = window.show();
                 let _ = window.set_focus();
             }
@@ -353,16 +407,22 @@ pub fn run() {
             network_restored,
             check_desktop_update,
             notification_tasks,
+            take_notification_target,
             task_notifications,
             crate::mobile_access::mobile_access,
             crate::mobile_access::grant_mobile_tasks,
             get_snapshot,
             get_session_messages,
+            get_session_batches,
+            pause_queued_batch,
+            get_task_logs,
             save_settings,
             codex_account_pool,
             start_codex_account_login,
             probe_codex_account,
             send_chat_message,
+            submit_turn,
+            get_turn_receipt,
             delete_session,
             pick_folder,
             add_project,

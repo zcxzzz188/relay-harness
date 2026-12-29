@@ -82,7 +82,7 @@ fn mobile_titles_filter_full_local_upload_and_dispatch_sources_before_cutting() 
             runner::derive_new_session_titles(&cfg, None, "", &[upload]),
             format!("{prefix}[已隐藏]尾"),
         ),
-        ((desktop, mail), format!("T103 {prefix}[已隐藏]尾")),
+        ((desktop, mail), format!("{prefix}[已隐藏]尾")),
     ] {
         assert!(desktop.ends_with("abcdefgh"));
         db.sessions[0].title = desktop;
@@ -142,6 +142,8 @@ fn codex_phase_controls_mobile_summary_review_text_and_attachments() {
         (vec![], vec![&final_msg, &progress], true),
     ] {
         let mut reply = crate::agent::CodexReply::default();
+        let only_progress = items.iter().chain(&terminal).all(|item| item["phase"] == "commentary"
+            || item["text"].as_str().unwrap_or("").trim().is_empty());
         for item in items {
             reply.completed_item(item);
         }
@@ -149,7 +151,7 @@ fn codex_phase_controls_mobile_summary_review_text_and_attachments() {
         let (text, verified) = reply.finish(true);
         assert_eq!(verified, expected);
         if !expected {
-            assert_eq!(text, "进度内容");
+            assert_eq!(text, if only_progress { "" } else { "进度内容" });
         }
         let mut db = fixture();
         db.sessions[0].messages[0].content = text;
@@ -186,30 +188,39 @@ fn codex_phase_controls_mobile_summary_review_text_and_attachments() {
 }
 
 #[test]
-fn gemini_acp_mobile_results_require_only_final_chunks_and_matching_body() {
-    let answer = r#"{"verdict":"通过"}"#;
-    let final_chunk = json!({"phase":"final_answer","content":{"text":answer}});
-    let unmarked = json!({"content":{"text":"正在核实。"}});
-    let progress = json!({"phase":"commentary","content":{"text":"进度"}});
-    let unknown = json!({"phase":"unknown","content":{"text":"未知"}});
-    for (chunks, stop, verified) in [
-        (vec![&final_chunk], "end_turn", true),
-        (vec![&unmarked], "end_turn", false),
-        (vec![&unmarked, &final_chunk], "end_turn", false),
-        (vec![&final_chunk, &unmarked], "end_turn", false),
-        (vec![&progress, &final_chunk], "end_turn", false),
-        (vec![&unknown], "end_turn", false),
-        (vec![&final_chunk], "cancelled", false),
+fn gemini_acp_end_turn_keeps_review_body_results_and_notification() {
+    // agy 1.6.5 returned one chunk for the first echo and two for the second.
+    let failed = r#"{"verdict":"不通过","reason":"ACP echo T467"}"#;
+    let passed = r#"{"verdict":"通过","reason":"ACP protocol echo"}"#;
+    let message = |id: &str, text: &str| json!({
+        "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text},"messageId":id
+    });
+    let thought = json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"分析"},"messageId":"step-0"});
+    let usage = json!({"sessionUpdate":"usage_update","used":16551,"size":65536});
+    let tool = json!({"sessionUpdate":"tool_call","toolCallId":"call-1"});
+    let answer = message("step-1", failed);
+    for (updates, stop, desktop, verdict) in [
+        (vec![thought.clone(), answer.clone(), usage], "end_turn", failed, "不通过"),
+        (vec![message("step-1", r#"{"verdict":"通过",""#), message("step-1", r#"reason":"ACP protocol echo"}"#)], "end_turn", passed, "通过"),
+        (vec![answer.clone(), message("step-2", passed)], "end_turn", passed, "通过"),
+        (vec![message("step-0", passed), tool.clone(), answer.clone()], "end_turn", failed, "不通过"),
+        (vec![answer.clone(), tool], "end_turn", "", "未明确"),
+        (vec![answer.clone(), thought], "end_turn", "", "未明确"),
+        (vec![answer.clone()], "cancelled", failed, "未明确"),
+        (vec![answer.clone()], "max_tokens", failed, "未明确"),
+        (vec![answer], "refusal", failed, "未明确"),
     ] {
         let mut reply = crate::agent::AcpReply::default();
-        let mut desktop = String::new();
-        for chunk in chunks {
-            desktop.push_str(chunk["content"]["text"].as_str().unwrap());
-            reply.update("agent_message_chunk", chunk);
+        for update in updates {
+            reply.update(update["sessionUpdate"].as_str().unwrap(), &update);
         }
         assert_eq!(reply.text, desktop);
-        let confirmed = reply.verified(&json!({"result":{"stopReason":stop}}));
+        let confirmed = reply.verified(&json!({"jsonrpc":"2.0","id":4,"result":{"stopReason":stop}}));
+        let verified = verdict != "未明确";
         assert_eq!(confirmed, verified);
+        let output = runner::step_result(AgentKind::Gemini, true, confirmed, reply.text.clone());
+        assert_eq!(runner::extract_review_conclusion(&output), verdict);
+        if verified { assert_eq!(output, desktop); }
         let mut db = fixture();
         let mut task = dispatch("first");
         task.steps[0].agent = AgentKind::Gemini;
@@ -230,10 +241,16 @@ fn gemini_acp_mobile_results_require_only_final_chunks_and_matching_body() {
         let mut data = serde_json::to_value(db).unwrap();
         let restored: PersistedState = serde_json::from_value(data.clone()).unwrap();
         assert_eq!(restored.sessions[0].messages[0].content, desktop);
+        let body = notification_body(&AppConfig::default(), &rows(&restored, &[], &[])[0], "completed");
+        assert_eq!(body, match verdict {
+            "通过" => "已完成，审查通过。",
+            "不通过" => "审查未通过，请查看审查意见并决定如何修改。",
+            _ => "已完成，审查结论未明确，请核对答复。",
+        });
         if verified {
             let page = results(&restored, &key("s", "start"), "");
-            assert_eq!(page["result"]["text"], answer);
-            assert_eq!(page["result"]["verdict"], "通过");
+            assert_eq!(page["result"]["text"], desktop);
+            assert_eq!(page["result"]["verdict"], verdict);
             assert_eq!(
                 results(&restored, &key("s", "start"), "1")["files"][0]["name"],
                 "result.md"
@@ -582,6 +599,73 @@ fn notification_targets_stay_in_their_batch_even_without_a_reply() {
 }
 
 #[test]
+fn failure_notice_selects_its_own_message_instead_of_an_earlier_step_or_next_batch() {
+    let mut state = SharedInner::default();
+    state.persisted = fixture();
+    let messages = &mut state.persisted.sessions[0].messages;
+    messages.swap(0,1);
+    messages[0].id = "start".into();
+    let mut failure = messages[1].clone();
+    failure.id = "failed-step".into();
+    failure.content = "执行失败".into();
+    messages.push(failure.clone());
+    let mut next = messages[0].clone();
+    next.id = "next".into();
+    messages.push(next);
+    failure.id = "unrelated".into();
+    messages.push(failure);
+    let record = &mut state.persisted.tasks[0];
+    Batch::finish(record, "partial");
+    record.batches.push(Batch::new("s","next","second",&dispatch("second").steps,false));
+    Batch::finish(record, "interrupted");
+    let items = task_alerts(&state,2);
+    let message = |kind| items.iter().find(|a| a.kind == kind).unwrap().message.as_deref();
+    assert_eq!(message("partial"),Some("failed-step"));
+    assert_eq!(message("interrupted"),Some("unrelated"));
+}
+
+#[test]
+fn notification_titles_verdict_legacy_search_and_metadata_budget() {
+    let mut g = SharedInner::default();
+    g.persisted = fixture();
+    g.persisted.sessions[0].title = "T103 检查界面".into();
+    let snap = AppController::state_snapshot(&g, true, |_|0);
+    assert_eq!(snap.sessions[0].title,"检查界面");
+    assert!(snap.sessions[0].search_aliases.contains(&"T103 检查界面".to_string()));
+    assert!(snap.sessions[0].search_aliases.contains(&"T103".to_string()));
+    assert_eq!(g.persisted.sessions[0].title, "T103 检查界面");
+    let alert = task_alerts(&g,1).pop().unwrap();
+    assert_eq!(alert.title,"检查界面");
+    assert!(alert.body.contains("审查通过"));
+    g.persisted.sessions[0].messages[0].content = r#"{"verdict":"不通过"}"#.into();
+    assert!(task_alerts(&g,1)[0].body.contains("审查未通过"));
+    g.persisted.tasks[0].batches[0].steps[0].confirmed = false;
+    assert!(task_alerts(&g,1)[0].body.contains("未明确"));
+    let mut session = g.persisted.sessions[0].clone();
+    session.title = "M100-391 · 待补邮件".into();
+    assert_eq!(runner::conversation_title(&session.title,&session,None),"待补邮件");
+    session.title = "T103 派发失败".into();
+    assert_eq!(runner::conversation_title(&session.title,&session,None),"派发失败");
+    session.title = "T103".into();
+    g.persisted.tasks[0].description = "核对界面".into();
+    assert_eq!(runner::conversation_title(&session.title,&session,Some(&g.persisted.tasks[0])),"核对界面");
+    for i in 0..63 {
+        let mut b = g.persisted.tasks[0].batches[0].clone();
+        b.id = digest(i.to_string());
+        g.persisted.tasks[0].batches.push(b);
+    }
+    let source = std::sync::Arc::new(Mutex::new(g));
+    let meta = with_alerts(crate::mobile_protocol::DesktopMeta {
+        alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(),
+        desktop_version: "test".into(), protocol_major: 1, protocol_minor: 0, instance_id: "test".into(),
+        receipt_scope: None, permissions: vec!["view".into()], features: vec![],
+    }, &std::sync::Arc::downgrade(&source));
+    assert_eq!(meta.alerts.as_ref().unwrap().len(),64);
+    assert!(!meta.alert_titles.is_empty() && !meta.alert_bodies.is_empty());
+    assert!(serde_json::to_vec(&meta).unwrap().len() <= 8192);
+}
+
+#[test]
 fn notification_outcomes_follow_detail_and_hide_private_fields() {
     let mut state = SharedInner::default();
     state.persisted = fixture();
@@ -698,6 +782,7 @@ fn local_parallel_partial_success_and_legacy_are_not_success() {
         requested: None,
         mapped: None,
         reported: None,
+        acp_effort: None,
         number: 2,
         agent: AgentKind::Gemini,
         review: false,
@@ -837,4 +922,99 @@ fn mail_notice_precedes_record_filter_and_phone_only_sends_v1_tuple() {
         assert_eq!(phone_alerts(&std::sync::Arc::downgrade(&source)).unwrap(),[(n.id.clone(),"rejected".into(),n.token.clone())]);
         state=std::sync::Arc::into_inner(source).unwrap().into_inner().unwrap();
     }
+}
+
+#[test]
+fn takeover_sync_steps_and_index_update_phone_step_card_metadata() {
+    let mut db = fixture();
+    let mut task = dispatch("first");
+    task.steps[0].agent = AgentKind::Gpt;
+    task.steps[0].model = Some("gpt-6.3-astra".into());
+    task.steps[0].explicit_effort = Some("low".into());
+    task.steps[0].effective_effort = Some("low".into());
+    db.tasks[0].batches[0] = Batch::new("s", "start", "first", &task.steps, false);
+
+    // Takeover switches agent/model/requested/mapped on the same active batch.
+    task.steps[0].agent = AgentKind::Gemini;
+    task.steps[0].model = Some("gemini-4-neon".into());
+    task.steps[0].explicit_effort = Some("medium".into());
+    task.steps[0].effective_effort = Some("medium".into());
+    db.tasks[0].batches[0].sync_steps(&task, 0, &[]);
+
+    let before = rows(&db, &[], &[])[0].view(&AppConfig::default(), "示例", true);
+    assert_eq!(before["steps"][0]["agent"], "Gemini");
+    assert_eq!(before["steps"][0]["model"], "gemini-4-neon");
+    assert_eq!(before["steps"][0]["requested"], "medium");
+    assert_eq!(before["steps"][0]["mapped"], "medium");
+
+    db.tasks[0].batches[0].report(1, Some("gemini-4-neon-live".into()), Some(crate::agent::AcpEffort {
+        sent: Some("medium".into()), reported: Some("low".into()),
+    }));
+    Batch::index(&mut db.tasks[0], &task, "s", &task.steps[0], "m", Some("ok"));
+    let after = rows(&db, &[], &[])[0].view(&AppConfig::default(), "示例", true);
+    assert_eq!(after["steps"][0]["agent"], "Gemini");
+    assert_eq!(after["steps"][0]["model"], "gemini-4-neon");
+    assert_eq!(after["steps"][0]["requested"], "medium");
+    assert_eq!(after["steps"][0]["mapped"], "medium");
+    assert_eq!(after["steps"][0]["reported"], "gemini-4-neon-live");
+    assert_eq!(after["steps"][0]["acp_effort"], json!({"sent":"medium","reported":"low"}));
+    let mut restored: PersistedState = serde_json::from_value(serde_json::to_value(db).unwrap()).unwrap();
+    assert_eq!(list_and_detail(&restored, &AppConfig::default())[1]["steps"][0], after["steps"][0]);
+    restored.tasks[0].batches[0].sync_steps(&task, 0, &[]);
+    assert!(list_and_detail(&restored, &AppConfig::default())[1]["steps"][0]["acp_effort"].is_null());
+}
+
+#[test]
+fn session_batches_isolates_conversation_and_exposes_session_id_and_queued_pause() {
+    let mut state = SharedInner::default();
+    state.persisted = fixture();
+    // Point project to a valid existing directory so validate_target passes.
+    state.persisted.projects[0].path = std::env::temp_dir().to_string_lossy().into();
+    let mut other_session = state.persisted.sessions[0].clone();
+    other_session.id = "s-other".into();
+    other_session.title = "复查 M0120".into();
+    state.persisted.sessions.push(other_session);
+
+    let mut t1 = state.persisted.tasks[0].clone();
+    t1.task_id = "M012".into();
+    t1.status = TaskStatus::Pending;
+    t1.batches[0].id = key("s", "m012");
+    t1.batches[0].outcome = None;
+    t1.batches[0].control.queued = true;
+
+    let mut t2 = t1.clone();
+    t2.task_id = "M013".into();
+    t2.batches[0].id = key("s", "m013");
+
+    let mut t_other = t1.clone();
+    t_other.task_id = "M014".into();
+    t_other.session_id = Some("s-other".into());
+    t_other.batches[0].id = key("s-other", "m014");
+    t_other.batches[0].session = "s-other".into();
+
+    state.persisted.tasks = vec![t1, t2, t_other];
+
+    let detail = read(
+        &state.persisted,
+        &[],
+        &[],
+        &state.config,
+        Some(&key("s", "m012")),
+        false,
+        &Filter::default(),
+    )
+    .unwrap();
+    assert_eq!(detail["session_id"], "s");
+    assert_eq!(detail["status"], "queued");
+
+    let batches = session_batches(&state, "s", true);
+    assert_eq!(batches.len(), 2);
+    assert!(batches.iter().all(|b| b["session_id"] == "s"));
+    assert!(batches.iter().all(|b| {
+        b["actions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "pause"))
+    }));
+    let tasks: Vec<_> = batches.iter().map(|b| b["task"].as_str().unwrap()).collect();
+    assert!(tasks.contains(&"M012") && tasks.contains(&"M013") && !tasks.contains(&"M014"));
 }

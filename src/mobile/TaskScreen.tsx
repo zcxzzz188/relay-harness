@@ -1,8 +1,9 @@
+import { displayTitle, systemText } from "../progress";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { messages, permissions, type Connection } from "./main";
-import { isConnectionLoss, mobileCapabilities, protocolLabel } from "./protocol";
-import { PhoneNav, usePhoneBack } from "./ChatChrome";
+import { messages, permissions, type Connection } from "./connection";
+import { acpEffortLabel, isConnectionLoss, mobileCapabilities, nextConnectionLoss, protocolLabel, type BatchReport, type SessionBatchItem } from "./protocol";
+import { usePhoneBack } from "./ChatChrome";
 import "./tasks.css";
 import { desktopBridge } from "./workspace";
 import { Control, type StepConfig, type Approval } from "./Control";
@@ -20,7 +21,7 @@ type Item = {
   runs:{ number:number; agent:string; seconds:number; approval:boolean;model?:string;effort?:string;
     events?:{title:string;at:string;duration?:number;status:string}[] }[];
   actions?:string[]; revision?:string; expected?:number; allowed?:string[]; original?:StepConfig;
-  steps?:{model?:string;requested?:string;mapped?:string;reported?:string; number:number; agent:string; done:boolean; review:boolean }[];
+  steps?: SessionBatchItem["steps"];
 };
 type List = { items:Item[]; active:boolean; next?:string };
 type Results = {
@@ -75,7 +76,7 @@ function Files({page}:{page:Results}){
   </>;
 }
 
-function TaskLogs({batch,exit}:{batch:string;exit:(state:Connection)=>void}){
+function TaskLogs({batch,task,exit}:{batch:string;task:string;exit:(state:Connection)=>void}){
   const [logs,setLogs]=useState<string[]>([]);
   const [busy,setBusy]=useState(false);
   async function read(){
@@ -87,16 +88,15 @@ function TaskLogs({batch,exit}:{batch:string;exit:(state:Connection)=>void}){
     }catch(e){setLogs([String(e)])}finally{bridge.close();setBusy(false)}
   }
   return <><button disabled={busy} onClick={()=>void read()}>{busy?"正在读取…":logs.length?"刷新任务日志":"查看任务日志"}</button>
-    {logs.length>0&&<pre>{logs.join("\n")}</pre>}</>
+    {logs.length>0&&<pre>{logs.map(line=>systemText(line,task)).join("\n")}</pre>}</>
 }
 
 function Summary({row,canApprove}:{row:Item;canApprove?:boolean}) {
   const status = protocolLabel(labels, row.status) ? row.status : "unknown";
   return <>
-    <div className="task-line"><strong>{row.task || "等待分配任务号"}</strong>
+    <div className="task-line"><strong>{displayTitle(row.title || row.session, row.task)}</strong>
       <span className={'phase '+status}>{labels[status]}</span></div>
-    {row.title&&<div className="task-title">{row.title}</div>}
-    <div>{row.project} · {row.session}</div>
+    <div>{row.project} · {displayTitle(row.session, row.task)}</div>
     {row.progress&&row.progress[1]>0&&<div className="completion">
       {row.mode} · 已完成 {row.progress[0]}/{row.progress[1]} 步
       <progress value={row.progress[0]} max={row.progress[1]} aria-label="任务进度"/>
@@ -114,7 +114,7 @@ function Summary({row,canApprove}:{row:Item;canApprove?:boolean}) {
         </div>)}
       </details>}
     </div>)}
-    {row.note && <div>{row.note}</div>}
+    {row.note && <div>{systemText(row.note,row.task)}</div>}
     {row.quota && <div>{row.quota.checking ? "正在检测额度" : "等待额度恢复"} · 预计恢复 {time(row.quota.reset)}
       <br/>下次检测 {time(row.quota.next)} · 恢复后自动继续</div>}
     {row.delivery && <div>DONE 回信 · {protocolLabel(mail,row.delivery) ?? labels.unknown}</div>}
@@ -123,16 +123,16 @@ function Summary({row,canApprove}:{row:Item;canApprove?:boolean}) {
 }
 
 type Desktop = NonNullable<Connection["meta"]>;
-export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDispatch,target,consumed,unread,canLeave}:{
+export function TaskScreen({desktop,setMeta,lastSync,onExit,target,consumed,canLeave,report}:{
+  report?:BatchReport;
   canLeave:RefObject<(back?:boolean)=>boolean>;
-  target?:{id:string}; consumed:()=>void; unread?:number; startDispatch?:boolean;desktop:Desktop;
-  lastSync:string; setMeta:(meta:Desktop)=>void; onExit:(next?:Connection)=>void;onAccounts:()=>void}) {
-  const [dispatch,setDispatch]=useState(!!startDispatch);
+  target?:{id:string}; consumed:()=>void; desktop:Desktop;
+  lastSync:string; setMeta:(meta:Desktop)=>void; onExit:(next?:Connection)=>void}) {
   const meta=desktop;
   const [filter,setFilter]=useState(filters);
   const [draft,setDraft]=useState(filters);
-  const [id,setId]=useState(target?.id || "");
-  const [batch,setBatch]=useState("");
+  const [id,setId]=useState(report?.id || target?.id || "");
+  const [batch,setBatch]=useState(report?.batch || "");
   const [pages,setPages]=useState([""]);
   const [listPages,setListPages]=useState([""]);
   const [data,setData]=useState<Page>();
@@ -141,6 +141,8 @@ export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDisp
   const [online,setOnline]=useState<boolean | null>(null);
   const [retry,setRetry]=useState(0);
   const limited=useRef(0);
+  const lossStreak=useRef(0);
+  const submitting=useRef(false);
   const exit=useRef(onExit);
   exit.current=onExit;
   const controlFailure=useRef<(reply:Connection)=>void>(onExit);
@@ -155,10 +157,10 @@ export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDisp
     consumed();
   },[target]);
   useEffect(()=>{
-    if (data && "status" in data && !dispatch && !batch && data.id===id) {
+    if (data && "status" in data && !batch && data.id===id) {
       void invoke("task_notifications", {action:"read",scope:desktop.instance_id,id}).catch(()=>{});
     }
-  },[data,dispatch,batch,id,desktop.instance_id]);
+  },[data,batch,id,desktop.instance_id]);
   useEffect(()=>{
     let ended=false, generation=0, timer:number|undefined, backoff=1, etag="", check=!!desktop.receipt_scope;
     setData(undefined);
@@ -170,21 +172,29 @@ export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDisp
     function failure(reply:Connection) {
       if (reply.state==="busy") return schedule(300);
       if(desktop.receipt_scope) {
-        setData(undefined);etag="";check=true;
+        setData(undefined); etag="";
+        check=true;
         if(["route_missing","forbidden","unauthorized"].includes(reply.state)) return exit.current(reply);
       }
       if (reply.state==="revoked" || reply.state==="unpaired" || reply.state==="incompatible" || !reply.paired)
         return exit.current(reply);
-      setOnline(isConnectionLoss(reply.state) ? false : null);
-      setNotice(reply.state==="missing" ? "记录或分页已变化，请返回列表刷新。" :
-        desktop.receipt_scope&&reply.state==="interrupted" ? "连接中断，恢复后将核对回执。" : messages[reply.state] || "读取失败");
+      if (isConnectionLoss(reply.state)) {
+        const loss=nextConnectionLoss(lossStreak.current,true);
+        lossStreak.current=loss.streak;
+        if (loss.offline) {
+          setOnline(false);
+          setNotice(desktop.receipt_scope&&reply.state==="interrupted" ? "连接中断，恢复后将核对回执。" : messages[reply.state] || "离线，正在重连");
+        }
+        check=true;
+        schedule(Math.min(15000,backoff*1000+Math.random()*400));
+        backoff=Math.min(15,backoff*2);
+        return;
+      }
+      setOnline(null);
+      setNotice(reply.state==="missing" ? "记录或分页已变化，请返回列表刷新。" : messages[reply.state] || "读取失败");
       if (reply.state==="limited") {
         limited.current=Date.now()+(reply.retry_after || 60)*1000;
         schedule(limited.current-Date.now());
-      } else if (isConnectionLoss(reply.state)) {
-        check=true;
-        schedule(Math.min(30000,backoff*1000+Math.random()*400));
-        backoff=Math.min(30,backoff*2);
       } else { setData(undefined); etag=""; }
     }
     controlFailure.current=reply=>{
@@ -196,6 +206,7 @@ export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDisp
     async function refresh() {
       const n=generation;
       if(stale(n)) return;
+      if(submitting.current) return schedule(300);
       if(limited.current>Date.now()) return schedule(limited.current-Date.now());
       try {
         if(check) {
@@ -206,8 +217,9 @@ export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDisp
           if(link.meta.instance_id!==desktop.instance_id || link.meta.receipt_scope!==desktop.receipt_scope || !next.canList)
             return exit.current(link);
           setMeta(link.meta);
-          if(batch&&!next.results) return navigate(id);
+          if(batch&&!next.results) return report ? exit.current() : navigate(id);
           check=false;
+          if(submitting.current) return schedule(300);
         }
         const query={...(id?filters:filter),id,batch,cursor,etag};
         const reply=await invoke<Reply>("connection",{action:"tasks",query});
@@ -222,6 +234,7 @@ export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDisp
           etag=reply.page.etag || "";
           active="items" in page ? page.active : "status" in page && ["running","queued","quota"].includes(page.status);
         } else if(!reply.page.unchanged || !etag) return failure({state:"invalid",paired:true});
+        lossStreak.current=0;
         setLast(new Date().toLocaleString("zh-CN",{hour12:false}));
         setNotice("");
         setOnline(true);
@@ -249,16 +262,15 @@ export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDisp
   },[desktop.instance_id,desktop.receipt_scope,id,batch,filter,cursor,retry]);
 
   function navigate(next:string,result="") {
-    setDispatch(false);setData(undefined);setNotice("");setId(next);setBatch(result);setPages([""]);
+    setData(undefined);setNotice("");setId(next);setBatch(result);setPages([""]);
     window.scrollTo(0,0);
   }
   const access=mobileCapabilities(meta);
   const canWrite=online===true&&access.canDispatch;
-  const canView=access.canView;
-  const detail=!dispatch&&data&&"status" in data ? {...data,actions:data.actions?.filter(access.canAct)} : undefined;
+  const detail=data&&"status" in data ? {...data,actions:data.actions?.filter(access.canAct)} : undefined;
   function back() {
     if(canLeave.current?.(true)!==false){
-      if(id) navigate(batch?id:"");
+      if(id && !report) navigate(batch?id:"");
       else onExit();
     }
     return true;
@@ -270,18 +282,16 @@ export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDisp
       <small>{meta.permissions.map(p=>permissions[p]).join(" · ")} · 最后同步 {last || "等待同步"}</small>
     </header>
     <main>
-      {id && <button className="back" onClick={()=>{if(canLeave.current?.()!==false) navigate(batch?id:"")}}>‹ 返回{batch?"详情":"列表"}</button>}
-      <h1>{dispatch?"派发":batch?"步骤结果":id?"任务详情":"任务"}</h1>
+      <button className="back" onClick={back}>‹ 返回{report||!id?"对话":batch?"详情":"列表"}</button>
+      <h1>{batch?"步骤结果":id?"任务详情":"任务"}</h1>
       {online!==null&&!canWrite&&!batch&&<p>{!online?"离线时不可提交操作。":!access.canControl?"当前电脑仅支持查看任务。":access.grantOnDesktop?
         "在电脑「设置 → 手机访问 → 已配对手机」授予任务控制，返回对话即可刷新权限。":"重新配对并在电脑上勾选任务控制。"}</p>}
-      <Control canLeave={canLeave} support={access} instance={desktop.instance_id} scope={desktop.receipt_scope} enabled={canWrite} dispatch={dispatch} target={detail}
+      {!report && <Control canLeave={canLeave} submitting={submitting} support={access} instance={desktop.instance_id} scope={desktop.receipt_scope} enabled={canWrite} dispatch={false} target={detail}
         detailId={batch ? "" : id}
-        open={navigate} refresh={()=>setRetry(v=>v+1)} disconnect={desktop.receipt_scope?r=>controlFailure.current(r):onExit}/>
-      {dispatch&&notice&&<div role="status">{notice} <button onClick={()=>setRetry(retry+1)}>重试</button></div>}
-      {!dispatch&&<>
+        open={nextId=>navigate(nextId)} refresh={()=>setRetry(v=>v+1)} disconnect={desktop.receipt_scope?r=>controlFailure.current(r):onExit}/>}
       {!id && <form onSubmit={e=>{e.preventDefault();setListPages([""]);setFilter({...draft});}}>
         <input placeholder="项目名称" aria-label="项目名称" maxLength={96} value={draft.project} onChange={e=>setDraft({...draft,project:e.target.value})}/>
-        <input placeholder="任务号" aria-label="任务号" maxLength={96} value={draft.task} onChange={e=>setDraft({...draft,task:e.target.value})}/>
+        <input placeholder="搜索历史任务" aria-label="搜索历史任务" maxLength={96} value={draft.task} onChange={e=>setDraft({...draft,task:e.target.value})}/>
         <select aria-label="任务状态" value={draft.status} onChange={e=>setDraft({...draft,status:e.target.value})}>
           <option value="">全部状态</option>{Object.entries(labels).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select>
         <button>筛选</button>
@@ -295,17 +305,16 @@ export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDisp
       {data && "status" in data && <article>
         <Summary row={data} canApprove={canWrite&&detail?.actions?.includes("approval")}/>
         {data.batch ? <>
-          <h2>批次 {data.batch.slice(0,10)}</h2>
+          <h2>执行步骤</h2>
           {data.steps?.map(s=><div key={s.number}><div className="task-line">
             <span>第 {s.number} 步 · {s.agent}{s.review?" · 审查":""}</span><span>{s.done?"已完成":"未完成"}</span></div>
             <div className="task-muted">请求模型 {s.model||"默认"} · 请求档位 {s.requested||"默认"} · 映射 {s.mapped||"未提供"}<br/>
-              实际模型 {s.reported||"执行端未提供"} · 实际档位 执行端未提供</div></div>)}
-          {access.workspace&&<TaskLogs key={data.batch} batch={data.batch} exit={onExit}/>}
+              实际模型 {s.reported||"执行端未提供"} · {s.acp_effort ? acpEffortLabel(s.acp_effort) : "实际档位 执行端未提供"}</div></div>)}
+          {access.workspace&&<TaskLogs key={data.batch} batch={data.batch} task={data.task} exit={onExit}/>}
           {access.results&&<button onClick={()=>{if(canLeave.current?.()!==false) navigate(id,data.batch)}}>{access.files?"查看报告与返回文件":"查看报告"}</button>}
         </> : data.status==="rejected" && data.source==="邮件" && data.note ? null : <p>{data.status==="queued" || data.status==="running"?"等待绑定执行批次":"旧记录缺少可靠关联，请回桌面查看。"}</p>}
       </article>}
       {data && "files" in data && <article>
-        <div className="task-muted">批次 {data.batch.slice(0,10)}</div>
         {data.missing && <p>暂无可核对的完整结果，请回桌面查看。</p>}
         {data.result && <>
           <h2>第 {data.result.number} 步 · {data.result.agent}</h2>
@@ -319,18 +328,6 @@ export function TaskScreen({desktop,setMeta,lastSync,onExit,onAccounts,startDisp
         <span>{cursors.length}</span>
         <button disabled={!next} onClick={()=>{if(next){setData(undefined);setCursors([...cursors,next]);window.scrollTo(0,0)}}}>下一页</button>
       </div>}
-      </>}
     </main>
-    <PhoneNav current={dispatch?"dispatch":"tasks"} canList canDispatch={access.canDispatch} canView={canView} unread={unread}
-      onOpen={page=>{
-        if(dispatch && page==="dispatch") return window.scrollTo(0,0);
-        if(canLeave.current?.()===false) return;
-        if(page==="home") return onExit();
-        if(page==="accounts") return onAccounts();
-        if(page==="tasks") setListPages([""]);
-        navigate("");
-        setDispatch(page==="dispatch");
-        setRetry(v=>v+1);
-      }}/>
   </div>;
 }

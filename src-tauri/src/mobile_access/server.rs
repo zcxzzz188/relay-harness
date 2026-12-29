@@ -272,7 +272,7 @@ async fn meta(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Jso
         return Err(Status::BAD_REQUEST);
     }
     DesktopMeta {
-        alerts: tasks::phone_alerts(&hub.task_source),
+        alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(),
         desktop_version: env!("CARGO_PKG_VERSION").into(),
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: 0,
@@ -282,7 +282,7 @@ async fn meta(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Jso
         features: vec![],
     }
     .negotiate(hello.as_ref())
-    .map(Json)
+    .map(|meta| Json(tasks::with_alerts(meta, &hub.task_source)))
     .map_err(|_| Status::UPGRADE_REQUIRED)
 }
 
@@ -493,6 +493,9 @@ async fn control_write(
         };
         let device_id = device.id.clone();
         let (code, value) = receipt.response(&g.config);
+        // A legacy boundary pause advances the target even while the step keeps running.
+        let paused_live = verb == "pause" && code == 200
+            && g.live_runs.iter().any(|run| Some(&run.session_id) == receipt.session.as_ref());
         drop(g);
         storage::audit(
             match verb {
@@ -508,7 +511,14 @@ async fn control_write(
             Some(device),
             code,
         );
+        let desktop = hub.desktop.clone();
         drop(hub);
+        if paused_live {
+            use tauri::Manager;
+            if let Some(c) = desktop.as_ref().and_then(|app| app.try_state::<crate::runner::AppController>()) {
+                c.emit_live_runs();
+            }
+        }
         queue(job, ctx.service.clone(), ctx.epoch, device_id);
         Ok((
             Status::from_u16(code).unwrap_or(Status::CONFLICT),
@@ -570,8 +580,9 @@ async fn workspace_call(
     };
     // Long-running model, account and login calls may outlive a relay round trip.
     let permissions=grant.permissions.clone();
+    let device_id=grant.id.clone();
     let mut worker=tokio::spawn(async move {
-        let value=match cmd.run(app,source,&permissions).await {
+        let value=match cmd.run(app,source,&permissions,&device_id).await {
             Ok(v)=>json!({"value":v}), Err(e)=>json!({"error":e})
         };
         let bytes=serde_json::to_vec(&value).unwrap();

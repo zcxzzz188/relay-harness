@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { messages, type Connection } from "./main";
-import { isConnectionLoss, mobileCapabilities, protocolLabel } from "./protocol";
-import { PhoneNav, usePhoneBack } from "./ChatChrome";
+import { messages, type Connection } from "./connection";
+import { isConnectionLoss, mobileCapabilities, nextConnectionLoss, protocolLabel } from "./protocol";
+import { Icon, PhoneNav, usePhoneBack } from "./ChatChrome";
 import { desktopBridge } from "./workspace";
 import { missingCodexWindows } from "./usageWindows";
 import { usageGroupQuotaStatus } from "../quotaWait";
@@ -68,7 +68,7 @@ function ModelEditor({item,disabled,save}:{item:Agent;disabled:boolean;save:(mod
   </article>;
 }
 
-export function AccountScreen({desktop,setMeta,unread,onExit,onTasks}:{desktop:Desktop;setMeta:(meta:Desktop)=>void;unread:number;onExit:(next?:Connection)=>void;onTasks:(dispatch:boolean)=>void}) {
+export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:(meta:Desktop)=>void;onExit:(next?:Connection)=>void}) {
   const meta=desktop;
   const [pool,setPool]=useState<Pool>();
   const [models,setModels]=useState<Models>();
@@ -90,6 +90,7 @@ export function AccountScreen({desktop,setMeta,unread,onExit,onTasks}:{desktop:D
   const generation=useRef(0);
   const timer=useRef<number>();
   const backoff=useRef(1);
+  const lossStreak=useRef(0);
   const limited=useRef(0);
   const exit=useRef(onExit);
   exit.current=onExit;
@@ -100,18 +101,28 @@ export function AccountScreen({desktop,setMeta,unread,onExit,onTasks}:{desktop:D
   }
   function failure(r:Connection) {
     if(r.state==="busy"){schedule(300);return}
-    setOnline(isConnectionLoss(r.state) ? false : null);setConfirm("");
-    if(desktop.receipt_scope) {
-      setPool(undefined);setModels(undefined);
-      if(["route_missing","unauthorized"].includes(r.state)) return exit.current(r);
-    }
+    if(desktop.receipt_scope && ["route_missing","unauthorized"].includes(r.state)) return exit.current(r);
     if(["unpaired","revoked","forbidden","incompatible"].includes(r.state)){
       exit.current(r);return;
     }
+    if(isConnectionLoss(r.state)) {
+      const loss=nextConnectionLoss(lossStreak.current,true);
+      lossStreak.current=loss.streak;
+      if(loss.offline) {
+        setOnline(false);setConfirm("");
+        if(desktop.receipt_scope) { setPool(undefined);setModels(undefined); }
+        setNotice(scope&&r.state==="interrupted"?"连接中断，恢复后将核对回执。":messages[r.state]||"离线，正在重连");
+      }
+      schedule(Math.max(limited.current-Date.now(),backoff.current*1000+Math.random()*400));
+      backoff.current=Math.min(15,backoff.current*2);
+      return;
+    }
+    setOnline(null);setConfirm("");
+    if(desktop.receipt_scope) { setPool(undefined);setModels(undefined); }
     if(r.state==="limited")limited.current=Date.now()+(r.retry_after||60)*1000;
-    setNotice(scope&&r.state==="interrupted"?"连接中断，恢复后将核对回执。":messages[r.state]||"暂时无法读取配置，正在重试。");
+    setNotice(messages[r.state]||"暂时无法读取配置，正在重试。");
     schedule(Math.max(limited.current-Date.now(),backoff.current*1000+Math.random()*400));
-    backoff.current=Math.min(30,backoff.current*2);
+    backoff.current=Math.min(15,backoff.current*2);
   }
   async function sync(write?:Query, force=false) {
     if(document.hidden||active.current)return;
@@ -198,6 +209,7 @@ export function AccountScreen({desktop,setMeta,unread,onExit,onTasks}:{desktop:D
       if(m&&!m.page)return failure(m);
       setWaiting(pending);
       setPool(a.page.data);setModels(m?.page?.data);
+      lossStreak.current=0;
       setOnline(true);setLast(new Date().toLocaleTimeString());backoff.current=1;
       if(!key){
         setMissing("");
@@ -238,20 +250,27 @@ export function AccountScreen({desktop,setMeta,unread,onExit,onTasks}:{desktop:D
     }catch{failure({state:"offline",paired:true})}
   }
   const blocked=busy||!online||waiting;
-  const canList=access.canList;
-  const canDispatch=access.canDispatch;
-  usePhoneBack(()=>{
+  function back() {
     if(confirm) setConfirm("");
     else onExit();
     return true;
-  });
+  }
+  usePhoneBack(back);
   const available=pool?.accounts.filter(a=>a.status==="available").length;
   const refresh=(provider:string)=>void sync({operation:"usage-refresh",payload:JSON.stringify({provider})});
-  return <div className="mobile-shell tasks accounts">
-    <header><strong>桌面 {meta.instance_id.slice(0,8)}</strong><span className="status">{online?"已连接":online===false?"离线":busy||!notice?"同步中":"等待同步"}</span>
-      <small>{manage?"账号调整":"查看权限"} · 最后同步 {last||"等待同步"}</small></header>
+  return <div className={"mobile-shell tasks accounts" + (access.workspace ? " phone-modern" : "")}>
+    {access.workspace ? (
+      <header className="phone-subbar">
+        <button className="return-chat" onClick={back} aria-label="返回对话"><Icon name="back"/></button>
+        <strong>剩余额度</strong>
+        {online===false ? <span className="phone-conn-pill">离线 · 重连中</span> : last ? <small>更新于 {last}</small> : null}
+      </header>
+    ) : (
+      <header><strong>桌面 {meta.instance_id.slice(0,8)}</strong><span className="status">{online?"已连接":online===false?"离线":busy||!notice?"同步中":"等待同步"}</span>
+        <small>{manage?"账号调整":"查看权限"} · 最后同步 {last||"等待同步"}</small></header>
+    )}
     <main>
-      <h1>电脑额度与设置</h1>
+      {!access.workspace && <><button className="back" onClick={back}>‹ 返回对话</button><h1>电脑额度与设置</h1></>}
       {!manage&&<p>{access.syncUsage ? "打开本页或点同步用量时实时查询。" : "当前桌面仅支持读取已有用量，更新桌面后可实时查询。"}账号调整需在桌面配对时授权。</p>}
       {!pool&&!notice&&<p>正在读取桌面用量…</p>}
       {pool?.settings&&<details className="basic"><summary>桌面基本设置</summary>
@@ -310,11 +329,6 @@ export function AccountScreen({desktop,setMeta,unread,onExit,onTasks}:{desktop:D
           item={item} disabled={blocked} save={(model,effort)=>void sync({operation:"model-change",id:item.agent,revision:models.revision,payload:JSON.stringify({model,effort})})}/>)}
       </>}
     </main>
-    <PhoneNav current="accounts" canList={canList} canDispatch={canDispatch} canView unread={unread}
-      onOpen={page=>{
-        if(page==="home") onExit();
-        else if(page==="accounts") void sync(undefined,true);
-        else onTasks(page==="dispatch");
-      }}/>
+    <PhoneNav canView onChat={back} onQuota={()=>void sync(undefined,true)}/>
   </div>;
 }

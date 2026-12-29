@@ -5,7 +5,7 @@ use std::time::Instant;
 use chrono::Local;
 use serde_json::Value;
 
-use crate::models::{ProcessEvent, ProcessEventKind, ProcessEventStatus};
+use crate::models::{ProcessEvent, ProcessEventKind, ProcessEventStatus, ThoughtSource};
 
 /// Collects and deduplicates live process events during a single agent attempt.
 pub struct ProcessEventCollector {
@@ -13,6 +13,9 @@ pub struct ProcessEventCollector {
     index_by_id: HashMap<String, usize>,
     started_at_by_id: HashMap<String, Instant>,
     seq: u64,
+    last_sent: HashMap<String, Instant>,
+    pending_message: Option<(String, String)>,
+    parts: HashMap<String, u64>,
 }
 
 impl ProcessEventCollector {
@@ -22,6 +25,9 @@ impl ProcessEventCollector {
             index_by_id: HashMap::new(),
             started_at_by_id: HashMap::new(),
             seq: 0,
+            last_sent: HashMap::new(),
+            pending_message: None,
+            parts: HashMap::new(),
         }
     }
 
@@ -35,28 +41,50 @@ impl ProcessEventCollector {
         self.index_by_id.clear();
         self.started_at_by_id.clear();
         self.seq = 0;
+        self.last_sent.clear();
+        self.parts.clear();
+        self.pending_message = None;
     }
 
     /// Insert or update an event by `id`, returning a clone of the stored event.
     pub fn upsert(&mut self, mut event: ProcessEvent) -> ProcessEvent {
         if let Some(&idx) = self.index_by_id.get(&event.id) {
             let existing = &mut self.events[idx];
+            if existing.kind == ProcessEventKind::Thinking {
+                // A completion may only contain a shorter preview of the same stream.
+                if let Some(original) = existing.detail.as_deref() {
+                    let incoming = event.detail.as_deref().unwrap_or_default();
+                    if incoming.len() < original.len() || original.contains(incoming) {
+                        event.detail = None;
+                        event.title.clear();
+                    } else if !incoming.contains(original) {
+                        // A later section is not a replacement for the streamed original.
+                        event.detail = Some(format!("{original}\n{incoming}"));
+                    }
+                }
+                if existing.status == ProcessEventStatus::Done {
+                    event.status = ProcessEventStatus::Done;
+                }
+            }
             if !event.title.trim().is_empty() {
                 existing.title = event.title;
             }
-            if let Some(d) = event.detail.filter(|s| !s.trim().is_empty()) {
+            if let Some(d) = event.detail.filter(|s| existing.kind == ProcessEventKind::Thinking || !s.trim().is_empty()) {
                 existing.detail = Some(d);
             }
             existing.status = event.status;
             if event.duration_ms.is_some() {
                 existing.duration_ms = event.duration_ms;
-            } else if matches!(
+            } else if existing.duration_ms.is_none() && matches!(
                 existing.status,
                 ProcessEventStatus::Done | ProcessEventStatus::Error | ProcessEventStatus::Denied
             ) {
                 if let Some(st) = self.started_at_by_id.get(&existing.id) {
                     existing.duration_ms = Some(st.elapsed().as_millis() as u64);
                 }
+            }
+            if existing.kind == ProcessEventKind::Thinking && existing.detail.is_some() {
+                refresh_line(existing);
             }
             existing.clone()
         } else {
@@ -68,6 +96,7 @@ impl ProcessEventCollector {
                 event.timestamp = now_hms();
             }
             let idx = self.events.len();
+            event.seq = Some(idx as u64 + 1);
             self.index_by_id.insert(event.id.clone(), idx);
             self.events.push(event.clone());
             event
@@ -112,37 +141,152 @@ impl ProcessEventCollector {
         Some(existing.clone())
     }
 
-    /// Append a streaming thought delta to a thinking event and update its one-line summary.
-    pub fn append_thinking_chunk(&mut self, id: &str, delta: &str) -> Option<ProcessEvent> {
-        if delta.is_empty() {
-            return None;
-        }
-        if let Some(&idx) = self.index_by_id.get(id) {
-            let existing = &mut self.events[idx];
-            let full = existing.detail.get_or_insert_with(String::new);
-            full.push_str(delta);
-            let summary = summarize_thinking(full);
-            if !summary.is_empty() {
-                existing.title = summary;
+    /// Finish at the next real action, including when a CLI omits item/completed.
+    pub fn close_text(&mut self, emit: &mut impl FnMut(ProcessEvent)) {
+        for e in self.events.iter_mut().rev() {
+            if e.kind != ProcessEventKind::Thinking { break; }
+            if e.status == ProcessEventStatus::Running {
+                e.status = ProcessEventStatus::Done;
+                e.duration_ms = self.started_at_by_id.get(&e.id).map(|t| t.elapsed().as_millis() as u64);
+                refresh_line(e);
+                emit(e.clone());
             }
-            Some(existing.clone())
-        } else {
-            let summary = summarize_thinking(delta);
-            let ev = ProcessEvent {
-                id: id.to_string(),
-                kind: ProcessEventKind::Thinking,
-                title: if summary.is_empty() {
-                    "思考中…".to_string()
-                } else {
-                    summary
-                },
-                detail: Some(delta.to_string()),
-                status: ProcessEventStatus::Running,
-                duration_ms: None,
-                timestamp: now_hms(),
-            };
-            Some(self.upsert(ev))
         }
+    }
+
+    pub fn text(&mut self, id: &str, source: ThoughtSource, text: &str, delta: bool,
+        status: ProcessEventStatus, emit: &mut impl FnMut(ProcessEvent)) {
+        if text.is_empty() { return; }
+        if let Some(&idx) = self.index_by_id.get(id) {
+            if delta {
+                let event = &mut self.events[idx];
+                event.detail.get_or_insert_with(String::new).push_str(text);
+                // Keep every byte in memory, coalesce only live snapshots. close_text flushes the tail.
+                if self.last_sent.get(id).is_some_and(|t| t.elapsed().as_millis() < 100) { return; }
+                self.last_sent.insert(id.to_owned(), Instant::now());
+                refresh_line(event);
+                emit(event.clone());
+                return;
+            }
+        }
+        let mut event = ProcessEvent {
+            id: id.to_owned(), kind: ProcessEventKind::Thinking, title: String::new(),
+            detail: Some(text.to_owned()), status, duration_ms: None, timestamp: now_hms(),
+            seq: None, thought_source: Some(source), summary_line: None,
+        };
+        refresh_line(&mut event);
+        self.last_sent.insert(id.to_owned(), Instant::now());
+        emit(self.upsert(event));
+    }
+
+    // Unphased messages are candidates for a direct answer until another action arrives.
+    pub fn defer_message(&mut self, id: &str, text: &str, delta: bool, emit: &mut impl FnMut(ProcessEvent)) {
+        if self.pending_message.as_ref().is_some_and(|(old, _)| old != id) {
+            self.before_action(emit);
+        }
+        let (_, buf) = self.pending_message.get_or_insert_with(|| (id.to_owned(), String::new()));
+        if delta { buf.push_str(text); } else if text.len() >= buf.len() { *buf = text.to_owned(); }
+    }
+
+    pub fn before_action(&mut self, emit: &mut impl FnMut(ProcessEvent)) {
+        self.close_text(emit);
+        if let Some((id, text)) = self.pending_message.take() {
+            self.text(&id, ThoughtSource::Commentary, &text, false, ProcessEventStatus::Done, emit);
+        }
+    }
+
+    pub fn codex_message(&mut self, id: &str, item: &Value, text: &str, delta: bool,
+        status: ProcessEventStatus, emit: &mut impl FnMut(ProcessEvent)) {
+        let key = format!("{id}:progress");
+        if item["phase"] == "commentary" || self.index_by_id.contains_key(&key) {
+            if self.pending_message.as_ref().is_some_and(|(k,_)| k != &key) { self.before_action(emit); }
+            if !self.index_by_id.contains_key(&key) { self.close_text(emit); }
+            if let Some((_, mut previous)) = self.pending_message.take() {
+                if delta { previous.push_str(text); }
+                else if text.contains(&previous) { previous = text.to_owned(); }
+                self.text(&key, ThoughtSource::Commentary, &previous, false, status, emit);
+            } else {
+                self.text(&key, ThoughtSource::Commentary, text, delta, status, emit);
+            }
+        } else {
+            self.close_text(emit);
+            if item["phase"] == "final_answer" {
+                if self.pending_message.as_ref().is_some_and(|(k, _)| k == &key) {
+                    self.pending_message = None;
+                } else {
+                    self.before_action(emit);
+                }
+            } else if !text.is_empty() {
+                self.defer_message(&key, text, delta, emit);
+            }
+        }
+    }
+
+    pub fn codex_delta(&mut self, method: &str, params: &Value, emit: &mut impl FnMut(ProcessEvent)) {
+        let item = params["itemId"].as_str().unwrap_or("cx-reason");
+        let summary = method.contains("/summary");
+        let (suffix, source, index) = if summary {
+            ("summary", ThoughtSource::OfficialSummary, "summaryIndex")
+        } else {
+            ("content", ThoughtSource::NativeThought, "contentIndex")
+        };
+        let id = format!("{item}:{suffix}");
+        if self.pending_message.is_some() { self.before_action(emit); }
+        let part = self.parts.entry(id.clone()).or_default();
+        let next = params[index].as_u64().unwrap_or(*part);
+        if next > *part {
+            *part = next;
+            if self.index_by_id.contains_key(&id) {
+                self.text(&id, source, "\n", true, ProcessEventStatus::Running, emit);
+            }
+        }
+        if let Some(delta) = params["delta"].as_str() {
+            self.text(&id, source, delta, true, ProcessEventStatus::Running, emit);
+        }
+    }
+
+    // The last unphased message is still an answer candidate. Replaying older
+    // turn items must not turn it into progress merely because they arrived twice.
+    pub fn codex_turn_text(&mut self, turn: &Value, emit: &mut impl FnMut(ProcessEvent)) {
+        let candidate = self.pending_message.take();
+        let items = turn["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for (pos, item) in items.iter().enumerate() {
+            let Some(id) = item["id"].as_str() else { continue };
+            match item["type"].as_str() {
+                Some("reasoning") => self.codex_reasoning(id, item, ProcessEventStatus::Done, emit),
+                Some("agentMessage") if item["phase"] == "commentary"
+                    || (item["phase"].is_null() && pos + 1 < items.len())
+                    || self.index_by_id.contains_key(&format!("{id}:progress")) => {
+                    let key = format!("{id}:progress");
+                    let text = item["text"].as_str().unwrap_or_default();
+                    let full = candidate.as_ref().filter(|(k, s)| k == &key && s.len() > text.len())
+                        .map_or(text, |(_, s)| s.as_str());
+                    self.text(&key, ThoughtSource::Commentary, full, false, ProcessEventStatus::Done, emit);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn codex_reasoning(&mut self, id: &str, item: &Value,
+        status: ProcessEventStatus, emit: &mut impl FnMut(ProcessEvent)) {
+        if self.pending_message.is_some() { self.before_action(emit); }
+        for (field, source) in [("content", ThoughtSource::NativeThought),
+                                ("summary", ThoughtSource::OfficialSummary)] {
+            let parts = &item[field];
+            let mut text = if let Some(parts) = parts.as_array() {
+                parts.iter().filter_map(|v| v.as_str().or_else(|| v["text"].as_str())).collect::<Vec<_>>().join("\n")
+            } else { parts.as_str().unwrap_or_default().to_owned() };
+            // codex exec reasoning.text is an official summary, never raw content.
+            if field == "summary" {
+                if let Some(other) = item["text"].as_str().filter(|s| !s.is_empty()) {
+                    if other.contains(&text) { text = other.to_owned(); }
+                    else if !text.contains(other) { text.push('\n'); text.push_str(other); }
+                }
+            }
+            self.text(&format!("{id}:{field}"), source, &text, false, status, emit);
+        }
+        if status != ProcessEventStatus::Running { self.close_text(emit); }
     }
 
     pub fn mark_running_done(&mut self) {
@@ -170,11 +314,34 @@ impl ProcessEventCollector {
         self.events.clone()
     }
 
+    pub fn has_progress(&self, text: Option<&str>) -> bool {
+        self.events.iter().any(|event| {
+            event.thought_source == Some(ThoughtSource::Commentary)
+                && text.is_none_or(|t| event.detail.as_deref().is_some_and(|d| d.trim() == t.trim()))
+        })
+    }
+
     pub fn has_thinking_event(&self) -> bool {
         self.events
             .iter()
             .any(|e| e.kind == ProcessEventKind::Thinking)
     }
+}
+
+pub(crate) fn refresh_line(event: &mut ProcessEvent) {
+    let text = event.detail.as_deref().unwrap_or_default();
+    let line = if event.status == ProcessEventStatus::Running {
+        text.lines().rev().find(|s| !s.trim().is_empty()).unwrap_or(text)
+    } else { text };
+    let line = summarize_thinking(line);
+    let label = match event.thought_source {
+        Some(ThoughtSource::OfficialSummary) => "官方摘要",
+        Some(ThoughtSource::Commentary) => "进展",
+        _ => "思考",
+    };
+    let line = line.trim_start_matches("思考：");
+    event.summary_line = Some(line.to_owned());
+    event.title = format!("{label}：{line}");
 }
 
 /// Format collected process events as clean human-readable lines for `logs/<task_id>.log`.
@@ -341,6 +508,7 @@ pub fn build_tool_process_event(
             detail_parts.push(truncate_chars(out.trim(), 1000));
         }
         return ProcessEvent {
+            seq: None, thought_source: None, summary_line: None,
             id,
             kind: ProcessEventKind::Command,
             title,
@@ -373,6 +541,7 @@ pub fn build_tool_process_event(
             detail.push_str(&truncate_chars(out.trim(), 600));
         }
         return ProcessEvent {
+            seq: None, thought_source: None, summary_line: None,
             id,
             kind: ProcessEventKind::FileOp,
             title: format!("Created file {label}"),
@@ -405,6 +574,7 @@ pub fn build_tool_process_event(
             detail.push_str(&truncate_chars(out.trim(), 600));
         }
         return ProcessEvent {
+            seq: None, thought_source: None, summary_line: None,
             id,
             kind: ProcessEventKind::FileOp,
             title: format!("Edited file {label}"),
@@ -424,6 +594,7 @@ pub fn build_tool_process_event(
             .map(|p| short_path(p, workdir))
             .unwrap_or_else(|| "file".to_string());
         return ProcessEvent {
+            seq: None, thought_source: None, summary_line: None,
             id,
             kind: ProcessEventKind::FileOp,
             title: format!("Explored file {label}"),
@@ -447,6 +618,7 @@ pub fn build_tool_process_event(
             })
             .unwrap_or_else(|| "workspace".to_string());
         return ProcessEvent {
+            seq: None, thought_source: None, summary_line: None,
             id,
             kind: ProcessEventKind::FileOp,
             title: format!("Explored {target}"),
@@ -476,6 +648,7 @@ pub fn build_tool_process_event(
             format!("Searched files")
         };
         return ProcessEvent {
+            seq: None, thought_source: None, summary_line: None,
             id,
             kind: ProcessEventKind::FileOp,
             title,
@@ -492,6 +665,7 @@ pub fn build_tool_process_event(
             .map(|p| short_path(p, workdir))
             .unwrap_or_else(|| "file".to_string());
         return ProcessEvent {
+            seq: None, thought_source: None, summary_line: None,
             id,
             kind: ProcessEventKind::FileOp,
             title: format!("Deleted file {label}"),
@@ -517,6 +691,7 @@ pub fn build_tool_process_event(
         detail_parts.push(truncate_chars(out.trim(), 800));
     }
     ProcessEvent {
+        seq: None, thought_source: None, summary_line: None,
         id,
         kind: ProcessEventKind::ToolCall,
         title,
@@ -687,6 +862,7 @@ pub fn handle_codex_exec_json_line<F>(
         state.is_error_result = true;
     }
     if ev_type == "turn.completed" {
+        collector.close_text(on_event);
         state.codex_turn_completed = true;
         let reasoning_tokens = val
             .get("usage")
@@ -696,6 +872,7 @@ pub fn handle_codex_exec_json_line<F>(
         if reasoning_tokens > 0 && !collector.has_thinking_event() {
             let id = collector.next_id("cx-reason-usage");
             let ev = ProcessEvent {
+                seq: None, thought_source: Some(ThoughtSource::UsageNotice), summary_line: None,
                 id,
                 kind: ProcessEventKind::Thinking,
                 title: format!(
@@ -741,47 +918,25 @@ pub fn handle_codex_exec_json_line<F>(
         ProcessEventStatus::Done
     };
 
+    if !matches!(item_type, "agent_message" | "reasoning") {
+        collector.before_action(on_event);
+        if state.final_response.is_none() { state.last_assistant_text = None; }
+    }
     match item_type {
         "agent_message" => {
-            if is_completed {
-                if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
-                    let t = txt.trim();
-                    if !t.is_empty() {
-                        if is_codex_final_message(item) && status == ProcessEventStatus::Done {
-                            state.final_response = Some(t.to_owned());
-                        }
-                        state.last_assistant_text = Some(t.to_string());
-                    }
+            let text = item["text"].as_str().unwrap_or_default();
+            collector.codex_message(&item_id, item, text, false, status, on_event);
+            let t = text.trim();
+            if is_completed && !t.is_empty() && item["phase"] != "commentary" {
+                if is_codex_final_message(item) && status == ProcessEventStatus::Done {
+                    state.final_response = Some(t.to_owned());
                 }
+                state.last_assistant_text = Some(t.to_string());
             }
         }
         "reasoning" => {
-            let text = item
-                .get("text")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .or_else(|| {
-                    item.get("summary").and_then(|v| v.as_array()).map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                })
-                .unwrap_or_default();
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                let ev = ProcessEvent {
-                    id: item_id,
-                    kind: ProcessEventKind::Thinking,
-                    title: summarize_thinking(trimmed),
-                    detail: Some(trimmed.to_string()),
-                    status,
-                    duration_ms: None,
-                    timestamp: now_hms(),
-                };
-                on_event(collector.upsert(ev));
-            }
+            if state.final_response.is_none() { state.last_assistant_text = None; }
+            collector.codex_reasoning(&item_id, item, status, on_event);
         }
         "command_execution" => {
             let raw_cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -803,6 +958,7 @@ pub fn handle_codex_exec_json_line<F>(
                 detail_lines.push(truncate_chars(&o, 1000));
             }
             let ev = ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: item_id,
                 kind: ProcessEventKind::Command,
                 title: format!("Ran command: {}", truncate_chars(&clean_cmd, 90)),
@@ -841,6 +997,7 @@ pub fn handle_codex_exec_json_line<F>(
                 format!("Edited {} files ({})", paths.len(), paths.join(", "))
             };
             let ev = ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: item_id,
                 kind: ProcessEventKind::FileOp,
                 title,
@@ -868,6 +1025,7 @@ pub fn handle_codex_exec_json_line<F>(
                 format!("Used {name}")
             };
             let ev = ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: item_id,
                 kind: ProcessEventKind::ToolCall,
                 title,
@@ -919,11 +1077,11 @@ pub fn handle_claude_stream_json_line<F>(
                             let thought = block
                                 .get("thinking")
                                 .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .trim();
+                                .unwrap_or("");
                             if !thought.is_empty() {
                                 let id = collector.next_id("cl-th");
                                 let ev = ProcessEvent {
+                                    seq: None, thought_source: Some(ThoughtSource::NativeThought), summary_line: None,
                                     id,
                                     kind: ProcessEventKind::Thinking,
                                     title: summarize_thinking(thought),
@@ -936,6 +1094,7 @@ pub fn handle_claude_stream_json_line<F>(
                             }
                         }
                         "tool_use" => {
+                            collector.before_action(on_event);
                             let id = block
                                 .get("id")
                                 .and_then(|v| v.as_str())
@@ -961,7 +1120,12 @@ pub fn handle_claude_stream_json_line<F>(
                             if let Some(txt) = block.get("text").and_then(|v| v.as_str()) {
                                 let t = txt.trim();
                                 if !t.is_empty() {
-                                    state.last_assistant_text = Some(t.to_string());
+                                    if content.iter().any(|c| c["type"] == "tool_use") {
+                                        let id = collector.next_id("cl-progress");
+                                        collector.text(&id, ThoughtSource::Commentary, txt, false, ProcessEventStatus::Done, on_event);
+                                    } else {
+                                        state.last_assistant_text = Some(t.to_string());
+                                    }
                                 }
                             }
                         }
@@ -1095,7 +1259,20 @@ pub fn handle_agy_stream_json_line<F>(
                 return;
             };
             let step_type = su.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+            let idx = su["step_index"].as_u64().unwrap_or_default();
+            let tid = format!("agy-thought-{idx}");
+            if let Some(delta) = su["thinking_delta"].as_str().or_else(|| su["thought_delta"].as_str()) {
+                if !collector.index_by_id.contains_key(&tid) { collector.before_action(on_event); }
+                collector.text(&tid, ThoughtSource::NativeThought, delta, true, ProcessEventStatus::Running, on_event);
+            }
+            if let Some(text) = su["thinking"].as_str().or_else(|| su["thought"].as_str()) {
+                if !collector.index_by_id.contains_key(&tid) { collector.before_action(on_event); }
+                collector.text(&tid, ThoughtSource::NativeThought, text, false,
+                    if su["state"] == "DONE" { ProcessEventStatus::Done } else { ProcessEventStatus::Running }, on_event);
+            }
             if step_type == "tool" {
+                collector.before_action(on_event);
+                state.last_assistant_text = None;
                 let step_idx = su.get("step_index").and_then(|v| v.as_u64()).unwrap_or(0);
                 let tool_name = su
                     .get("tool_name")
@@ -1155,8 +1332,15 @@ pub fn handle_agy_stream_json_line<F>(
                 on_event(collector.upsert(ev));
             } else if step_type == "agent_response" {
                 if let Some(delta) = su.get("text_delta").and_then(|v| v.as_str()) {
-                    let buf = state.last_assistant_text.get_or_insert_with(String::new);
-                    buf.push_str(delta);
+                    let id = format!("agy-response-{idx}");
+                    if su["phase"] == "commentary" || collector.index_by_id.contains_key(&id) && su["phase"] != "final_answer" {
+                        if !collector.index_by_id.contains_key(&id) { collector.before_action(on_event); }
+                        collector.text(&id, ThoughtSource::Commentary, delta, true, ProcessEventStatus::Running, on_event);
+                    } else {
+                        collector.close_text(on_event);
+                        collector.defer_message(&id, delta, true, on_event);
+                        state.last_assistant_text = collector.pending_message.as_ref().map(|(_, text)| text.clone());
+                    }
                 }
                 let state_str = su.get("state").and_then(|v| v.as_str()).unwrap_or("");
                 if state_str == "DONE" {
@@ -1165,13 +1349,14 @@ pub fn handle_agy_stream_json_line<F>(
                         .and_then(|u| u.get("thinking_tokens"))
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    if thinking_tokens > 0 {
+                    if thinking_tokens > 0 && !collector.has_thinking_event() {
                         let step_idx = su.get("step_index").and_then(|v| v.as_u64()).unwrap_or(0);
                         let duration_ms = su
                             .get("duration_seconds")
                             .and_then(|v| v.as_f64())
                             .map(|s| (s * 1000.0).round() as u64);
                         let ev = ProcessEvent {
+                            seq: None, thought_source: Some(ThoughtSource::UsageNotice), summary_line: None,
                             id: format!("agy-think-{step_idx}"),
                             kind: ProcessEventKind::Thinking,
                             title: format!(
@@ -1190,7 +1375,13 @@ pub fn handle_agy_stream_json_line<F>(
         }
         "result" => {
             state.saw_result_event = true;
+            collector.close_text(on_event);
             if let Some(res) = val.get("result") {
+                if let Some((_, text)) = &collector.pending_message {
+                    if res["response"].as_str().is_some_and(|s| !s.is_empty() && !s.contains(text.trim()) && !text.trim().ends_with(s.trim())) {
+                        collector.before_action(on_event);
+                    }
+                }
                 if let Some(resp) = res.get("response").and_then(|v| v.as_str()) {
                     let t = resp.trim();
                     if !t.is_empty() {
@@ -1227,8 +1418,17 @@ pub fn ensure_non_empty_process_events(
     elapsed_secs: u64,
     elapsed_ms: u64,
 ) -> Vec<ProcessEvent> {
+    if !events.is_empty() && !events.iter().any(|e| e.kind == ProcessEventKind::Thinking) {
+        events.push(ProcessEvent {
+            seq: Some(events.len() as u64 + 1), thought_source: Some(ThoughtSource::UsageNotice), summary_line: None,
+            id: "no-thought".into(), kind: ProcessEventKind::Thinking,
+            title: "执行端未提供思考正文或进展叙述".into(), detail: None,
+            status: ProcessEventStatus::Done, duration_ms: None, timestamp: now_hms(),
+        });
+    }
     if events.is_empty() {
         events.push(ProcessEvent {
+            seq: Some(1), thought_source: Some(ThoughtSource::UsageNotice), summary_line: None,
             id: "direct-reply".to_string(),
             kind: ProcessEventKind::Thinking,
             title: format!("直接回复，无工具调用（用时 {} 秒）", elapsed_secs),
@@ -1245,6 +1445,115 @@ pub fn ensure_non_empty_process_events(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn codex_keeps_complete_body_separate_from_official_summary_and_streams_tail() {
+        use serde_json::json;
+        let mut c = ProcessEventCollector::new();
+        let mut live = vec![];
+        let mut emit = |event| live.push(event);
+        let long = "第一段\n含空白  \n".repeat(5000);
+        c.codex_delta("item/reasoning/textDelta",&json!({"itemId":"r","delta":long}), &mut emit);
+        c.codex_delta("item/reasoning/textDelta",&json!({"itemId":"r","delta":"末尾  "}), &mut emit);
+        c.codex_delta("item/reasoning/summaryTextDelta",&json!({"itemId":"r","delta":"摘要一"}), &mut emit);
+        c.codex_delta("item/reasoning/summaryPartAdded",&json!({"itemId":"r","summaryIndex":1}), &mut emit);
+        c.codex_delta("item/reasoning/summaryTextDelta",&json!({"itemId":"r","summaryIndex":1,"delta":"摘要二"}), &mut emit);
+        c.codex_reasoning("r",&json!({"summary":["短"],"content":["更短"]}), ProcessEventStatus::Done, &mut emit);
+        let events = c.into_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].thought_source, Some(ThoughtSource::NativeThought));
+        assert_eq!(events[1].thought_source, Some(ThoughtSource::OfficialSummary));
+        assert_eq!(events[0].detail.as_deref(), Some(format!("{long}末尾  ").as_str()));
+        assert_eq!(events[1].detail.as_deref(), Some("摘要一\n摘要二"));
+        assert_eq!(live[0].status, ProcessEventStatus::Running);
+        assert_eq!(live.iter().rev().find(|e| e.id == events[0].id).unwrap(), &events[0]);
+        assert_eq!(events, serde_json::from_slice::<Vec<ProcessEvent>>(&serde_json::to_vec(&events).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn codex_late_phase_preserves_both_progress_segments_without_duplicate_delta() {
+        use serde_json::json;
+        let mut c = ProcessEventCollector::new();
+        let mut emit = |_| {};
+        c.codex_message("a", &Value::Null, "第一段", true, ProcessEventStatus::Running, &mut emit);
+        c.codex_message("b", &json!({"phase":"commentary"}), "下一段", true, ProcessEventStatus::Running, &mut emit);
+        c.codex_message("c", &Value::Null, "新", true, ProcessEventStatus::Running, &mut emit);
+        c.codex_message("c", &json!({"phase":"commentary"}), "进展", true, ProcessEventStatus::Running, &mut emit);
+        c.codex_message("c", &json!({"phase":"commentary"}), "新进展", false, ProcessEventStatus::Done, &mut emit);
+        c.codex_message("d", &json!({"phase":"final_answer"}), "终答", false, ProcessEventStatus::Done, &mut emit);
+        let events = c.into_events();
+        assert_eq!(events.iter().map(|e| e.detail.as_deref().unwrap()).collect::<Vec<_>>(),
+                   ["第一段", "下一段", "新进展"]);
+    }
+
+    #[test]
+    fn codex_replayed_turn_does_not_move_unphased_answer_into_progress() {
+        use serde_json::json;
+        let mut c = ProcessEventCollector::new();
+        let mut emit = |_| {};
+        c.codex_message("a", &Value::Null, "答复", true, ProcessEventStatus::Running, &mut emit);
+        c.codex_turn_text(&json!({"items":[
+            {"id":"r","type":"reasoning","summary":["摘要"],"content":["原文"]},
+            {"id":"m","type":"agentMessage","phase":"commentary","text":"检查中"},
+            {"id":"a","type":"agentMessage","text":"答复"}
+        ]}), &mut emit);
+        assert!(c.has_progress(Some("检查中")));
+        assert!(!c.has_progress(Some("答复")));
+        assert_eq!(c.into_events().len(),3);
+    }
+
+    #[test]
+    fn exec_summary_commentary_edits_tests_and_answer_have_distinct_owners() {
+        use serde_json::json;
+        let mut c = ProcessEventCollector::new();
+        let mut state = StreamParseState::default();
+        for item in [
+            json!({"type":"reasoning","id":"r","text":"仅摘要"}),
+            json!({"type":"command_execution","id":"read","command":"type lib.rs"}),
+            json!({"type":"agent_message","id":"mid","text":"定位到问题"}),
+            json!({"type":"file_change","id":"edit","changes":[{"path":"lib.rs","kind":"update"}]}),
+            json!({"type":"agent_message","id":"progress","phase":"commentary","text":"开始验证"}),
+            json!({"type":"command_execution","id":"test","command":"cargo test","exit_code":0,"aggregated_output":"1 passed"}),
+            json!({"type":"reasoning","id":"r2","content":[{"text":"完整正文"}],"summary":["另一个摘要"]}),
+            json!({"type":"agent_message","id":"end","phase":"final_answer","text":"最终答复"}),
+        ] {
+            handle_codex_exec_json_line(&json!({"type":"item.completed","item":item}),
+                Path::new("."), &mut c, &mut state, &mut |_| {});
+        }
+        let events = c.into_events();
+        assert_eq!(events.len(), 8);
+        assert!(events.iter().enumerate().all(|(i,e)|e.seq == Some(i as u64+1)));
+        assert_eq!(events[0].thought_source, Some(ThoughtSource::OfficialSummary));
+        assert_eq!(events[2].detail.as_deref(),Some("定位到问题"));
+        assert_eq!(events[3].kind,ProcessEventKind::FileOp);
+        assert_eq!(events[4].thought_source, Some(ThoughtSource::Commentary));
+        assert!(events[5].detail.as_ref().unwrap().contains("1 passed"));
+        assert_eq!(events[6].detail.as_deref(), Some("完整正文"));
+        assert_eq!(events[7].detail.as_deref(), Some("另一个摘要"));
+        assert_eq!(state.final_response.as_deref(),Some("最终答复"));
+    }
+
+    #[test]
+    fn gemini_stream_tool_boundary_and_explicit_result() {
+        use serde_json::json;
+        let mut c = ProcessEventCollector::new();
+        let mut state = StreamParseState::default();
+        for v in [
+            json!({"event":"step_update","step_update":{"step_index":1,"thinking_delta":"原文\n"}}),
+            json!({"event":"step_update","step_update":{"step_index":1,"thinking_delta":"第二段"}}),
+            json!({"event":"step_update","step_update":{"step_index":2,"step_type":"agent_response","text_delta":"先看文件"}}),
+            json!({"event":"step_update","step_update":{"step_index":3,"step_type":"tool","tool_name":"read_file","state":"DONE"}}),
+            json!({"event":"result","result":{"status":"DONE","response":"最终段"}}),
+        ] {
+            handle_agy_stream_json_line(&v, Path::new("."), &mut c, &mut state, &mut |_|{});
+        }
+        let events = c.into_events();
+        assert_eq!(events[0].detail.as_deref(),Some("原文\n第二段"));
+        assert!(events[0].duration_ms.is_some());
+        assert_eq!(events[1].detail.as_deref(),Some("先看文件"));
+        assert_eq!(events.len(),3);
+        assert_eq!(state.final_response.as_deref(),Some("最终段"));
+    }
 
     #[test]
     fn parses_codex_exec_jsonl_events() {

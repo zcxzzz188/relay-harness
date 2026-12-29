@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const RESET_BUFFER: i64 = 30;
-const MAX_BACKOFF: i64 = 300;
+const MAX_BACKOFF: i64 = 60 * 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParallelStep {
@@ -25,6 +25,8 @@ pub struct QuotaWait {
     pub next_check_at: i64,
     pub checks: u32,
     pub checking: bool,
+    #[serde(default)]
+    pub phase_attempt_id: u64,
     // Other unfinished parallel steps have independent threads, but share the pool timer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parallel: BTreeMap<usize, ParallelStep>,
@@ -71,6 +73,7 @@ impl QuotaWait {
             next_check_at,
             checks,
             checking: false,
+            phase_attempt_id: 0,
             parallel: BTreeMap::new(),
         }
     }
@@ -180,6 +183,9 @@ pub struct Check {
     pub session_id: String,
     pub step: usize,
     pub wait: QuotaWait,
+    loop_attempt: Option<crate::runner::loop_mode::Attempt>,
+    batch_generation: Option<(String, u64)>,
+    legacy_generation: Option<u64>,
     pub targets: Vec<QuotaTarget>,
 }
 
@@ -197,6 +203,7 @@ impl Check {
         let wait_snapshot = {
             let wait = paused.quota_wait.as_mut()?;
             wait.checking = true;
+            wait.phase_attempt_id = wait.phase_attempt_id.wrapping_add(1);
             wait.clone()
         };
         let targets = collect_targets(paused, &wait_snapshot);
@@ -206,6 +213,9 @@ impl Check {
             session_id: paused.session_id.clone(),
             step: paused.failed_step_pos,
             wait: wait_snapshot,
+            loop_attempt: paused.loop_attempt.clone(),
+            batch_generation: record.batches.last().map(|b| (b.id.clone(), b.control.generation)),
+            legacy_generation: record.legacy_generation,
             targets,
         })
     }
@@ -213,11 +223,14 @@ impl Check {
     pub fn matches(&self, record: &TaskRecord) -> bool {
         record.task_id == self.task_id
             && record.session_id.as_ref() == Some(&self.session_id)
+            && self.batch_generation == record.batches.last().map(|b| (b.id.clone(), b.control.generation))
+            && self.legacy_generation == record.legacy_generation
+            // Includes phase_attempt_id, even if an identical wait was rechecked after restart.
             && waiting(record) == Some(&self.wait)
             && record
                 .paused_state
                 .as_ref()
-                .is_some_and(|p| p.failed_step_pos == self.step)
+                .is_some_and(|p| p.failed_step_pos == self.step && p.loop_attempt == self.loop_attempt)
     }
 
     pub fn defer(
@@ -238,6 +251,7 @@ impl Check {
             unknown,
             self.wait.checks.saturating_add(1),
         );
+        wait.phase_attempt_id = self.wait.phase_attempt_id;
         wait.pool.clone_from(&self.wait.pool);
         wait.parallel.clone_from(&self.wait.parallel);
         record.current_step = wait.notice();
@@ -289,6 +303,20 @@ pub fn stop(record: &mut TaskRecord, cause: Stop) -> bool {
     if waiting(record).is_none() {
         return false;
     }
+    if let Some(b) = record.batches.last_mut() {
+        b.control.generation += 1;
+    } else {
+        *record.legacy_generation.get_or_insert(0) += 1;
+    }
+    if let Some(l) = &mut record.loop_state {
+        use crate::runner::loop_mode::{LoopPhase, Terminal};
+        if matches!(cause, Stop::Cancel) {
+            l.phase = LoopPhase::Completed;
+            l.terminal_reason = Some(Terminal::UserStopped);
+        } else {
+            l.phase = LoopPhase::PausedUser;
+        }
+    }
     if matches!(cause, Stop::Cancel) {
         record.status = TaskStatus::Interrupted;
         record.paused_state = None;
@@ -307,17 +335,12 @@ pub fn stop(record: &mut TaskRecord, cause: Stop) -> bool {
 }
 
 pub fn on_restart(record: &mut TaskRecord) {
-    let Some(wait) = record
-        .paused_state
-        .as_mut()
-        .and_then(|p| p.quota_wait.as_mut())
-    else {
-        return;
-    };
+    let Some(paused) = record.paused_state.as_mut() else { return };
     match record.status {
         TaskStatus::Paused => {
+            let Some(wait) = paused.quota_wait.as_mut() else { return };
             wait.checking = false;
-            // Migrate unknown and mixed-pool timers saved with the old hour-long backoff.
+            // Bound unknown and mixed-pool timers without shortening known reset times.
             if wait.reset_at.map(|t| t.saturating_add(RESET_BUFFER)) != Some(wait.next_check_at) {
                 wait.next_check_at = wait.next_check_at.min(chrono::Utc::now().timestamp() + MAX_BACKOFF);
             }
@@ -325,19 +348,18 @@ pub fn on_restart(record: &mut TaskRecord) {
         }
         TaskStatus::Running if record.pending_done.is_none() => {
             record.status = TaskStatus::Paused;
-            let paused = record.paused_state.as_mut().unwrap();
             paused.quota_wait = None;
             paused.pause_reason = PauseReason::RecoveryInterrupted;
-            // The restart fulfilled this batch's pause. Later requests must still apply.
-            if let Some(b) = record
-                .batches
-                .last_mut()
-                .filter(|b| b.control.pause && b.matches(&paused.session_id, &paused.task))
-            {
+            if let Some(b) = record.batches.last_mut() {
                 b.control.pause = false;
+                b.control.queued = false;
+                b.control.serial = false;
                 b.control.generation += 1;
+            } else {
+                *record.legacy_generation.get_or_insert(0) += 1;
             }
-            record.current_step = "自动恢复执行期间退出，进度待确认，请手动接手".into();
+            record.current_step = "执行期间桌面重启，请先核实进度，再手动接手。".into();
+            paused.failure_reason.clone_from(&record.current_step);
             record.logs.push(record.current_step.clone());
         }
         _ => {}

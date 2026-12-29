@@ -1,21 +1,32 @@
 import type { invoke } from "@tauri-apps/api/core";
 import { useLayoutEffect, useRef } from "react";
 import { flushSync } from "react-dom";
-import type { mobileCapabilities } from "./protocol";
+import type { BatchReport, DispatchTarget, mobileCapabilities } from "./protocol";
 
 export type Phone = ReturnType<typeof mobileCapabilities> & {
   invoke: typeof invoke;
   ready: boolean; paused: boolean; offline: boolean; status: string; notice?: string;
   refresh: () => Promise<boolean>;
   tasks: boolean; accounts: boolean;
-  open: (page: "tasks" | "dispatch" | "accounts" | "connection") => void;
+  instanceId?: string;
+  receiptScope?: string;
+  onControlDisconnect?: (state: { state: string; paired: boolean; retry_after?: number }) => void;
+  open: (page: "tasks" | "accounts" | "connection" | BatchReport) => void;
   unread: string[]; target?: string; consumed: () => void; read: (id: string) => void;
   alerts: boolean; notify: (on: boolean) => void;
+  dispatched: (info: Pick<DispatchTarget,"id"|"sessionId"|"task">) => void;
+  dispatchTarget?: DispatchTarget;
+  clearDispatchTarget?: () => void;
+  onHealthy?: () => void;
+  onSyncLoss?: () => void;
 };
 
 const paths = {
-  home: "M21 11.5a9 9 0 0 1-9.4 9 10 10 0 0 1-4.4-1L3 21l1.3-4.5A9 9 0 1 1 21 11.5Z",
+  chat: "M21 11.5a9 8.5 0 0 1-9 8.5 10 10 0 0 1-4-.9L3 21l1.6-4.6A8 8 0 0 1 3 11.5a9 8.5 0 0 1 18 0Z",
   menu: "M3 7h18M3 16h12",
+  back: "m15 18-6-6 6-6",
+  more: "M6 12h.01M12 12h.01M18 12h.01",
+  search: "M21 21l-4.3-4.3M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Z",
   new: "M13 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-7M10 14l.8-3.5L19 2.3a1.9 1.9 0 0 1 2.7 2.7l-8.2 8.2L10 14Z",
   down: "m6 9 6 6 6-6",
   close: "m6 6 12 12M6 18 18 6",
@@ -31,22 +42,16 @@ const paths = {
   folder: "M2.5 6a2 2 0 0 1 2-2H9l2 2h8.5a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2z",
 };
 
-type Tab = "home" | "tasks" | "dispatch" | "accounts";
-export function PhoneNav({current, canList, canDispatch, canView, unread, onOpen}: {
-  current: Tab; canList: boolean; canDispatch: boolean; canView: boolean;
-  unread?: number; onOpen: (page: Tab) => void;
+export function PhoneNav({canView, onQuota, onChat}: {
+  canView: boolean; onQuota: () => void; onChat?: () => void;
 }) {
-  function tab(page: Tab, icon: keyof typeof paths, label: string) {
-    return <button type="button" aria-current={current===page ? "page" : undefined}
-      onClick={()=>onOpen(page)}><Icon name={icon}/>{label}
-      {page==="tasks" && !!unread && <span className="phone-count" aria-label={unread+" 条未读"}>{unread>99?"99+":unread}</span>}
-    </button>;
-  }
   return <nav className="phone-nav" aria-label="主导航">
-    {tab("home","home","对话")}
-    {canList && tab("tasks","tasks","任务")}
-    {canDispatch && tab("dispatch","steps","派发")}
-    {canView && tab("accounts","quota","额度")}
+    <button type="button" aria-current={onChat ? undefined : "page"} onClick={onChat}>
+      <Icon name="chat"/>对话
+    </button>
+    <button type="button" disabled={!canView} aria-current={onChat ? "page" : undefined} onClick={onQuota}>
+      <Icon name="quota"/>额度
+    </button>
   </nav>;
 }
 
@@ -146,14 +151,20 @@ export function PhoneBar({phone, title, expanded, settings, menu, toggle, create
   menu: () => void; toggle: () => void; create: () => void;
 }) {
   return <header className="phone-bar">
-    <button aria-label="打开菜单" onClick={menu}><Icon name="menu"/>
-      {!!phone.unread.length && <span className="phone-unread" />}</button>
-    <button className="phone-title" onClick={toggle} aria-expanded={settings ? undefined : expanded}
-      aria-label={settings ? "返回对话" : title + "，模型与状态"}>
+    <button type="button" className="phone-bar-btn" aria-label="打开侧边栏" onClick={menu}>
+      <Icon name="menu"/>
+      {!!phone.unread.length && <span className="phone-unread" />}
+    </button>
+    <button type="button" className="phone-title" onClick={toggle} aria-expanded={expanded}
+      aria-label={settings ? "返回对话" : title + (phone.ready ? "，更多选项" : "，连接设置")}>
       <span>{settings ? "返回对话" : title}</span>
       {!settings && <Icon name="down"/>}
     </button>
-    {phone.composer && <button aria-label="新建对话" onClick={create}><Icon name="new"/></button>}
+    {phone.composer && !settings ? (
+      <button type="button" className="phone-bar-btn" aria-label="新建对话" onClick={create}><Icon name="new"/></button>
+    ) : (
+      <span className="phone-bar-spacer" aria-hidden="true" />
+    )}
   </header>;
 }
 
@@ -166,10 +177,8 @@ export function PhoneLinks({phone, close, settings, toggleSettings}:{
     phone.open(page);
   }
   return <nav className="phone-links" aria-label="功能">
-    {phone.canList && <button onClick={()=>go("tasks")}><Icon name="tasks"/>任务列表
+    {!phone.workspace && phone.canList && <button onClick={()=>go("tasks")}><Icon name="tasks"/>任务列表
       {!!phone.unread.length && <small>{phone.unread.length} 未读</small>}</button>}
-    {phone.canDispatch && <button onClick={()=>go("dispatch")}><Icon name="steps"/>多步骤派发</button>}
-    {phone.canView && <button onClick={()=>go("accounts")}><Icon name="quota"/>剩余额度</button>}
     {phone.accounts && <button onClick={toggleSettings}><Icon name="settings"/>{settings?"返回对话":"设置与账号"}</button>}
     <button onClick={()=>go("connection")}><Icon name="desktop"/>{phone.accounts?"连接与更新":"设置与更新"}<small>{phone.status}</small></button>
   </nav>;

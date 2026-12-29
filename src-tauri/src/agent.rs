@@ -16,7 +16,7 @@ use crate::config;
 use crate::context;
 use crate::models::{
     AgentKind, AppConfig, Attachment, DispatchTask, PermissionMode, ProcessEvent,
-    ProcessEventKind, ProcessEventStatus, ReturnFilesSpec, SavedDispatchAttachment, TaskStep,
+    ProcessEventKind, ProcessEventStatus, ThoughtSource, ReturnFilesSpec, SavedDispatchAttachment, TaskStep,
     DEEPSEEK_ANTHROPIC_BASE_URL,
 };
 use crate::stream_parser::{
@@ -204,6 +204,8 @@ pub type WatchdogJudgeCallback = Arc<
 pub struct StepHooks {
     pub(crate) codex_account: Option<(crate::codex_accounts::AccountStore, String)>,
     pub reported_model: Arc<std::sync::Mutex<Option<String>>>,
+    pub(crate) requested_effort: Option<String>,
+    pub(crate) acp_effort: Arc<std::sync::Mutex<Option<AcpEffort>>>,
     pub quota_wait: Arc<std::sync::Mutex<Option<crate::quota::QuotaWait>>>,
     pub quota_retry: Option<crate::quota::QuotaWait>,
     pub on_event: Option<EventCallback>,
@@ -212,7 +214,7 @@ pub struct StepHooks {
     pub on_native_session_invalidated: Option<NativeSessionInvalidatedCallback>,
     pub watchdog_judge: Option<WatchdogJudgeCallback>,
     pub on_log: Option<LogCallback>,
-    pub on_execution_config: Option<Arc<dyn Fn(Option<String>, String) + Send + Sync>>,
+    pub on_execution_config: Option<Arc<dyn Fn(Option<String>, String, bool) + Send + Sync>>,
     pub cancel_token: Option<StepCancelToken>,
 }
 
@@ -487,6 +489,223 @@ impl ActivityTracker {
     fn last_activity_instant(&self) -> Instant {
         let ms = self.last_activity_ms.load(Ordering::Relaxed);
         self.started_at + Duration::from_millis(ms)
+    }
+}
+
+/// Lightweight heartbeat & trajectory probe for `agy`'s per-conversation `transcript.jsonl`.
+/// When `agy` starts a resident `IsDaemon` child command, `--output-format stream-json`
+/// can stop emitting stdout events even though `agy` keeps advancing and appending to
+/// `transcript.jsonl`. Probing file growth refreshes `ActivityTracker` and feeds recent
+/// steps into the watchdog trajectory so active runs are not killed as idle.
+struct AgyTranscriptProbe {
+    home_dir: Option<PathBuf>,
+    conversation_id: Option<String>,
+    last_seen_len: u64,
+    parsed_offset: u64,
+    last_stdout_at: Instant,
+    logged_silence_bridge: bool,
+    fallback_seq: u64,
+}
+
+impl AgyTranscriptProbe {
+    fn new(spec: &InvocationSpec) -> Self {
+        let home_dir = spec
+            .envs
+            .get("USERPROFILE")
+            .or_else(|| spec.envs.get("HOME"))
+            .cloned()
+            .or_else(|| std::env::var("USERPROFILE").ok())
+            .or_else(|| std::env::var("HOME").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let mut probe = Self {
+            home_dir,
+            conversation_id: None,
+            last_seen_len: 0,
+            parsed_offset: 0,
+            last_stdout_at: Instant::now(),
+            logged_silence_bridge: false,
+            fallback_seq: 0,
+        };
+        if let Some(ref sid) = spec.resume_session_id {
+            probe.bind(sid);
+        }
+        probe
+    }
+
+    fn transcript_path(&self) -> Option<PathBuf> {
+        let home = self.home_dir.as_ref()?;
+        let sid = self.conversation_id.as_deref()?;
+        for base in [".gemini/antigravity-cli/brain", ".gemini/antigravity/brain"] {
+            let p = home
+                .join(base)
+                .join(sid)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn bind(&mut self, sid: &str) {
+        let trimmed = sid.trim();
+        if trimmed.is_empty() || self.conversation_id.as_deref() == Some(trimmed) {
+            return;
+        }
+        self.conversation_id = Some(trimmed.to_string());
+        // Record baseline length so pre-existing history in a resumed conversation
+        // never counts as new activity for the current run.
+        let baseline = self
+            .transcript_path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        self.last_seen_len = baseline;
+        self.parsed_offset = baseline;
+    }
+
+    fn on_stdout_activity(&mut self) {
+        self.last_stdout_at = Instant::now();
+        self.logged_silence_bridge = false;
+    }
+
+    fn poll(
+        &mut self,
+        tracker: &ActivityTracker,
+        wd_ctx: &WatchdogRunContext,
+        hooks: &StepHooks,
+        silence_threshold: Duration,
+    ) {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let Some(path) = self.transcript_path() else {
+            return;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return;
+        };
+        let file_len = meta.len();
+        if file_len < self.last_seen_len {
+            self.last_seen_len = 0;
+            self.parsed_offset = 0;
+        }
+        if file_len <= self.last_seen_len {
+            return;
+        }
+        self.last_seen_len = file_len;
+        tracker.touch();
+
+        let silent_for = self.last_stdout_at.elapsed();
+        if silent_for < silence_threshold {
+            self.parsed_offset = file_len;
+            return;
+        }
+
+        if !self.logged_silence_bridge {
+            self.logged_silence_bridge = true;
+            hooks.emit_log(format!(
+                "[agy 断流心跳] stdout 已静默 {}，检测到 transcript.jsonl 持续写入，已刷新活跃心跳并同步轨迹",
+                format_duration_zh(silent_for)
+            ));
+        }
+
+        const MAX_READ_BYTES: u64 = 64 * 1024;
+        let mut read_from = self.parsed_offset;
+        let mut skipped_head = false;
+        if file_len.saturating_sub(read_from) > MAX_READ_BYTES {
+            read_from = file_len - MAX_READ_BYTES;
+            skipped_head = true;
+        }
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(read_from)).is_err() {
+            return;
+        }
+        let to_read = file_len.saturating_sub(read_from) as usize;
+        let mut buf = vec![0u8; to_read];
+        let Ok(n) = file.read(&mut buf) else {
+            return;
+        };
+        buf.truncate(n);
+        let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+            return;
+        };
+        let slice = &buf[..last_nl];
+        self.parsed_offset = read_from + (last_nl as u64) + 1;
+        let text = String::from_utf8_lossy(slice);
+        let mut lines = text.lines();
+        if skipped_head {
+            let _ = lines.next();
+        }
+        for line in lines {
+            if let Some(ev) = self.parse_transcript_line(line) {
+                wd_ctx.record_agent_event(&ev);
+            }
+        }
+    }
+
+    fn parse_transcript_line(&mut self, line: &str) -> Option<ProcessEvent> {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        let val: Value = serde_json::from_str(trimmed).ok()?;
+        let step_idx = val.get("step_index").and_then(|v| v.as_u64()).unwrap_or_else(|| {
+            self.fallback_seq += 1;
+            self.fallback_seq
+        });
+        let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("STEP");
+        let status_str = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let status = match status_str {
+            "DONE" => ProcessEventStatus::Done,
+            "ERROR" | "FAILED" => ProcessEventStatus::Error,
+            _ => ProcessEventStatus::Running,
+        };
+        let kind = if entry_type == "PLANNER_RESPONSE" {
+            ProcessEventKind::Thinking
+        } else {
+            ProcessEventKind::ToolCall
+        };
+        let tools: Vec<&str> = val
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|tc| {
+                        tc.get("name")
+                            .or_else(|| tc.get("tool_name"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .take(4)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let title = if tools.is_empty() {
+            format!("transcript #{step_idx} [{entry_type}]")
+        } else {
+            format!("transcript #{step_idx} [{entry_type}] {}", tools.join(", "))
+        };
+        let detail = val
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_log(&s, 240));
+        Some(ProcessEvent {
+            seq: None, thought_source: None, summary_line: None,
+            id: format!("agy-transcript-{step_idx}"),
+            kind,
+            title,
+            detail,
+            status,
+            duration_ms: None,
+            timestamp: stream_parser::now_hms(),
+        })
     }
 }
 
@@ -1037,6 +1256,8 @@ pub struct AgentRunResult {
 
 #[derive(Debug, Clone, Default)]
 pub struct StepExecutionContext {
+    /// Local conversation style is selected by the original batch, including on takeover.
+    pub local_chat: bool,
     /// Full shared conversation history block (for fresh calls or resume fallback).
     pub full_history_block: String,
     /// Native session ID to attempt resuming, if available and not concurrently in use.
@@ -1057,7 +1278,14 @@ pub fn build_dispatch_header(agent: AgentKind, allowed_agents: &[AgentKind]) -> 
         .collect::<Vec<_>>()
         .join("、");
     format!(
-        "你是本次任务的 {} agent\n本会话准入 agent：{}\n当前任务由 harness.exe（PID {}）承载。不得停止、重启或覆盖此宿主，包括打包前结束旧版的操作。遇到冲突请说明并停止相关操作。\n只回答你自己的事；不要主动判断或评论其他 agent 是否在线、是否收到，除非用户明确问起。",
+        "你是本次任务的 {} agent\n本会话准入 agent：{}\n\
+         当前任务由 harness.exe（PID {}）承载。执行者和自动审批器适用同一授权范围。\
+         整个任务执行期间不得停止、重启或覆盖此宿主，包括打包前结束旧版的操作。\
+         未经明确授权，不得布防或安排延后操作宿主。\n\
+         仅当用户在本次任务中明确授权任务外等待布防时，才可在任务执行期间启动独立等待进程。\
+         此时启动等待进程本身不违反宿主保护。该进程仅可在整单任务结束后按授权范围和条件操作宿主，包括明确授权的主动关窗。\
+         遇到冲突请说明并停止相关操作。\n\
+         只回答你自己的事；不要主动判断或评论其他 agent 是否在线、是否收到，除非用户明确问起。",
         agent.display_name(),
         names,
         std::process::id()
@@ -1095,9 +1323,35 @@ pub fn build_raw_prompt(
     task: &DispatchTask,
     step: &TaskStep,
     previous_outputs: &[(usize, AgentKind, String)],
+    local_chat: bool,
 ) -> String {
-    // For single-step local chat tasks (email_id starts with "local:"), keep prompt super clean
-    if task.email_id.starts_with("local:") && previous_outputs.is_empty() {
+    if local_chat && task.mode.paired() {
+        let goal = task.description.trim();
+        let mut prompt = if task.mode == crate::models::ExecutionMode::Loop {
+            format!("原始目标：{goal}\n{}\n本轮目标包括以上已纳入的追加要求。执行时逐项修正上轮意见，审查时逐项核实。", task.requirements)
+        } else {
+            format!("协作模式\n原始目标：{goal}")
+        };
+        if step.instruction.trim() != goal {
+            prompt.push_str(&format!("\n\n本次接手说明与上次进度：\n{}", step.instruction.trim()));
+        }
+        if step.role == Some(crate::models::StepRole::Review) {
+            if let Some((_, agent, output)) = previous_outputs.last() {
+                prompt.push_str(&format!("\n\n本轮执行者（{}）最终答复全文：\n{output}", agent.display_name()));
+            }
+            prompt.push_str(r#"
+
+【当前角色：独立审查者】
+对照原始目标，亲自读取工作目录中的真实文件、产物、实际 git diff 和新增文件，核对测试代码并独立运行相关测试。不得只信执行报告。核实遗漏、边界与回归，列明具体路径、测试结果和未验证项。
+只做只读审查和必要核验，不修改源码、测试或交付物，不顺手修补。前述执行输出、文件和变更仅供核对。
+末尾单独一行给出唯一结论 JSON，禁止放进代码块。通过时写 {"verdict":"通过","reason":"核实依据"}，否则写 {"verdict":"不通过","reason":"具体问题和修改要求"}。"#);
+        } else {
+            prompt.push_str("\n\n【当前角色：执行者】\n只按原始目标及接手意见完成工作，不加功能，不重构无关代码。实际产物必须落盘，亲自自查并列出文件绝对路径、测试结果与未验证项。不得代替审查者给出结论。");
+        }
+        if step.is_ultra_effort() { prompt.push_str(&format!("\n\n{ULTRA_SUBAGENT_BAN_NOTICE}")); }
+        return prompt;
+    }
+    if local_chat && previous_outputs.is_empty() {
         let base = step.instruction.trim();
         if step.is_ultra_effort() && !base.contains(ULTRA_SUBAGENT_BAN_NOTICE) {
             return format!("{base}\n\n{ULTRA_SUBAGENT_BAN_NOTICE}");
@@ -1106,7 +1360,7 @@ pub fn build_raw_prompt(
     }
 
     let mut sections = Vec::new();
-    sections.push(format!("任务编号：{}", task.task_id));
+    if !local_chat { sections.push(format!("任务编号：{}", task.task_id)); }
     if !task.description.trim().is_empty() {
         sections.push(format!("任务：{}", task.description.trim()));
     }
@@ -1145,6 +1399,21 @@ pub fn build_raw_prompt(
         );
     }
     sections.join("\n\n")
+}
+
+fn build_dispatch_prompt(
+    task: &DispatchTask,
+    step: &TaskStep,
+    previous_outputs: &[(usize, AgentKind, String)],
+    allowed_agents: &[AgentKind],
+    local_chat: bool,
+) -> String {
+    let raw_prompt = build_raw_prompt(task, step, previous_outputs, local_chat);
+    if allowed_agents.is_empty() {
+        return raw_prompt;
+    }
+    let header = build_dispatch_header(step.agent, allowed_agents);
+    format!("{header}\n\n{raw_prompt}")
 }
 
 /// Compose the final prompt by prepending shared history (if non-empty) and appending attachment context.
@@ -1350,10 +1619,12 @@ enum ProtocolMode {
     ClaudeInteractive,
     /// `agy acp` JSON-RPC 2.0 stdio (AskApproval)
     AgyAcp,
+    AgyAcpFull,
     /// `codex app-server --stdio` JSON-RPC 2.0 stdio (AskApproval)
     CodexAppServer,
 }
 
+#[derive(Clone)]
 struct InvocationSpec {
     args: Vec<String>,
     envs: HashMap<String, String>,
@@ -1380,8 +1651,18 @@ fn codex_response_model(response: &Value) -> Option<&str> {
     response.pointer("/result/model").and_then(Value::as_str).filter(|m| !m.trim().is_empty())
 }
 
+fn acp_option<'a>(result: &'a Value, id: &str) -> Option<&'a Value> {
+    result["configOptions"].as_array()?.iter().find(|o| o["id"] == id)
+}
+
+fn acp_choices<'a>(result: &'a Value, id: &str) -> impl Iterator<Item = &'a str> {
+    acp_option(result, id).and_then(|o| o["options"].as_array()).into_iter().flatten()
+        .filter_map(|o| o["value"].as_str())
+}
+
 fn acp_reported_model(result: &Value) -> Option<String> {
-    result.pointer("/models/currentModelId")
+    acp_option(result, "model").and_then(|o| o.get("currentValue"))
+        .or_else(|| result.pointer("/models/currentModelId"))
         .or_else(|| result.get("currentModelId"))
         .and_then(Value::as_str)
         .filter(|m| !m.trim().is_empty())
@@ -1507,7 +1788,8 @@ fn build_invocation(
 
     let spec = match step.agent {
         AgentKind::Gemini => {
-            if ask_approval {
+            // ACP prompts here carry text only. Keep the image-compatible CLI path.
+            if ask_approval || image_paths.is_empty() {
                 args.push("acp".to_string());
                 for dir in extra_dirs {
                     args.push("--add-dir".to_string());
@@ -1526,7 +1808,7 @@ fn build_invocation(
                     image_paths: image_paths.to_vec(),
                     codex_output_file: None,
                     temp_context_file: None,
-                    protocol: ProtocolMode::AgyAcp,
+                    protocol: if ask_approval { ProtocolMode::AgyAcp } else { ProtocolMode::AgyAcpFull },
                 }
             } else {
                 args.push("--dangerously-skip-permissions".to_string());
@@ -1652,6 +1934,7 @@ fn build_invocation(
                     }
                     args.push("-c".to_string());
                     args.push(format!("model_reasoning_effort=\"{}\"", cli_effort));
+                    args.extend(["-c".to_string(), DETAILED_SUMMARY.to_string()]);
                     args.push(sid.trim().to_string());
                     args.push("-".to_string());
                 } else {
@@ -1685,6 +1968,7 @@ fn build_invocation(
                     }
                     args.push("-c".to_string());
                     args.push(format!("model_reasoning_effort=\"{}\"", cli_effort));
+                    args.extend(["-c".to_string(), DETAILED_SUMMARY.to_string()]);
                     args.push("-".to_string());
                 }
 
@@ -1827,7 +2111,7 @@ async fn spawn_and_verify(
     policy: StepTimeoutPolicy,
 ) -> Result<SpawnOutput, String> {
     validate_ultra_invocation_spec(spec, agent)?;
-    let result = spawn_and_capture(
+    let mut result = spawn_and_capture(
         step_index,
         agent,
         task_description,
@@ -1838,6 +2122,19 @@ async fn spawn_and_verify(
         policy,
     )
     .await;
+    // Retry only the configuration rejection before any work/answer was emitted.
+    if agent == AgentKind::Gpt && result.as_ref().is_ok_and(|out| {
+        let msg = out.stderr.to_ascii_lowercase();
+        !out.success && !out.has_final_reply && out.process_events.is_empty()
+            && (msg.contains("reasoning_summary") || msg.contains("reasoning.summary"))
+            && (msg.contains("unsupported") || msg.contains("not supported") || msg.contains("invalid value"))
+    }) {
+        if let Some(i) = spec.args.iter().position(|s| s == DETAILED_SUMMARY) {
+            let mut fallback = spec.clone();
+            fallback.args.drain(i-1..=i);
+            result = spawn_and_capture(step_index, agent, task_description, binary, &fallback, workdir, hooks, policy).await;
+        }
+    }
     if let Ok(out) = &result {
         if !out.success && agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
             if let Some(error) = codex_account_error(&out.stderr) {
@@ -2116,8 +2413,9 @@ async fn spawn_and_capture(
     }
     let wd_ctx = WatchdogRunContext::new(task_description.to_string());
     *hooks.reported_model.lock().unwrap() = None;
+    *hooks.acp_effort.lock().unwrap() = None;
     if let Some(callback) = &hooks.on_execution_config {
-        callback(spec.effective_model.clone(), spec.effective_effort.clone());
+        callback(spec.effective_model.clone(), spec.effective_effort.clone(), true);
     }
     match spec.protocol {
         ProtocolMode::StreamCli => {
@@ -2126,7 +2424,7 @@ async fn spawn_and_capture(
         ProtocolMode::ClaudeInteractive => {
             spawn_claude_interactive(step_index, binary, spec, workdir, hooks, policy, wd_ctx).await
         }
-        ProtocolMode::AgyAcp => {
+        ProtocolMode::AgyAcp | ProtocolMode::AgyAcpFull => {
             spawn_agy_acp(step_index, binary, spec, workdir, hooks, policy, wd_ctx).await
         }
         ProtocolMode::CodexAppServer => {
@@ -2135,6 +2433,7 @@ async fn spawn_and_capture(
     }
 }
 
+const DETAILED_SUMMARY: &str = r#"model_reasoning_summary="detailed""#;
 const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn drain_cli_stderr(
@@ -2239,6 +2538,13 @@ async fn spawn_stream_cli(
     let mut finish_deadline: Option<tokio::time::Instant> = None;
     let mut stdout_error = None;
     let mut drain_expired = false;
+    let mut transcript_probe = (agent == AgentKind::Gemini).then(|| AgyTranscriptProbe::new(spec));
+    let probe_interval = (policy.idle_timeout / 4).clamp(Duration::from_millis(100), Duration::from_secs(5));
+    let mut probe_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + probe_interval,
+        probe_interval,
+    );
+    probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let monitor = monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone());
     tokio::pin!(monitor);
 
@@ -2279,6 +2585,11 @@ async fn spawn_stream_cli(
                 }
             },
             reason = &mut monitor, if status.is_none() && finish_deadline.is_none() => break Some(reason),
+            _ = probe_tick.tick(), if transcript_probe.is_some() && status.is_none() && finish_deadline.is_none() => {
+                if let Some(probe) = transcript_probe.as_mut() {
+                    probe.poll(&tracker, &wd_ctx, hooks, probe_interval.saturating_mul(2));
+                }
+            }
             read = async { stderr_pipe.as_mut().unwrap().read(&mut chunk).await }, if stderr_pipe.is_some() => {
                 match read {
                     Ok(0) | Err(_) => stderr_pipe = None,
@@ -2303,7 +2614,12 @@ async fn spawn_stream_cli(
                         continue;
                     }
                 };
-                if !line.is_empty() { tracker.touch(); }
+                if !line.is_empty() {
+                    tracker.touch();
+                    if let Some(probe) = transcript_probe.as_mut() {
+                        probe.on_stdout_activity();
+                    }
+                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() { continue; }
                 if trimmed.starts_with('{') {
@@ -2363,6 +2679,9 @@ async fn spawn_stream_cli(
                         }
                         if !reported_sid {
                             if let Some(ref sid) = state.native_session_id {
+                                if let Some(probe) = transcript_probe.as_mut() {
+                                    probe.bind(sid);
+                                }
                                 hooks.emit_native_session_id(sid);
                                 reported_sid = true;
                             }
@@ -2384,6 +2703,11 @@ async fn spawn_stream_cli(
         }
     };
     if let Some(h) = stdin_handle { h.abort(); }
+    if stopped.is_some() || state.is_error_result || !status.is_some_and(|s| s.success()) {
+        collector.before_action(&mut |event| hooks.emit_event(event));
+    } else {
+        collector.close_text(&mut |event| hooks.emit_event(event));
+    }
     if let Some(reason) = stopped {
         let elapsed = tracker.elapsed();
         let pid = kill_process_tree(&mut child, &mut job).await;
@@ -2444,9 +2768,16 @@ async fn spawn_stream_cli(
         None
     };
 
-    let (text, has_final_reply) = response_or_diagnostics(
-        agent, state.final_response, state.last_assistant_text, codex_file_text, &raw_stdout,
-    );
+    // Never re-import known progress through the CLI's last-message file or raw JSON fallback.
+    let progress_only = state.final_response.is_none()
+        && collector.has_progress(codex_file_text.as_deref().or(state.last_assistant_text.as_deref()));
+    let (text, has_final_reply) = if progress_only {
+        // Retain a failed CLI's last message for diagnostics only. Quota classification
+        // below continues to use the protocol error and stderr, never assistant text.
+        (if success { String::new() } else { state.last_assistant_text.unwrap_or_default() }, false)
+    } else {
+        response_or_diagnostics(agent, state.final_response, state.last_assistant_text, codex_file_text, &raw_stdout)
+    };
     let account_error = if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
         codex_account_error(&stderr)
     } else { None };
@@ -2771,55 +3102,114 @@ async fn spawn_claude_interactive(
     })
 }
 
-// Text emitted before a tool call or thinking event may include progress.
-// Preserve the complete buffer for the desktop only when that happens.
+// The session/prompt response confirms the last message with end_turn.
 #[derive(Default)]
 pub(crate) struct AcpReply {
     pub(crate) text: String,
-    mixed: bool,
+    message_id: Option<String>,
+    thought_id: Option<String>,
 }
 
 impl AcpReply {
-    pub(crate) fn update(&mut self, kind: &str, update: &Value) {
+    fn progress(&mut self, collector: &mut ProcessEventCollector, emit: &mut impl FnMut(ProcessEvent)) {
+        if !self.text.is_empty() {
+            let id = collector.next_id("agy-progress");
+            collector.text(&id, ThoughtSource::Commentary, &self.text, false, ProcessEventStatus::Done, emit);
+            self.text.clear();
+        }
+        self.message_id = None;
+    }
+
+    fn stream(&mut self, kind: &str, update: &Value, collector: &mut ProcessEventCollector,
+              emit: &mut impl FnMut(ProcessEvent)) {
+        let chunk = update.pointer("/content/text").and_then(Value::as_str).unwrap_or("");
+        // agy emits a messageId per step. Only the last uninterrupted message can
+        // be the reply. Usage/config notifications do not end a message.
         match kind {
             "agent_message_chunk" => {
-                if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
-                    self.mixed |= !text.is_empty() && update["phase"] != "final_answer";
-                    self.text.push_str(text);
+                self.thought_id = None;
+                collector.close_text(emit);
+                let id = update["messageId"].as_str();
+                if self.message_id.as_deref() != id {
+                    self.progress(collector, emit);
+                    self.message_id = id.map(str::to_owned);
                 }
+                self.text.push_str(chunk);
             }
-            "agent_thought_chunk" | "tool_call" | "tool_call_update" => {
-                self.mixed |= !self.text.trim().is_empty();
+            "agent_thought_chunk" => {
+                self.progress(collector, emit);
+                let id = self.thought_id.get_or_insert_with(|| collector.next_id("agy-text"));
+                collector.text(id, ThoughtSource::NativeThought, chunk, true, ProcessEventStatus::Running, emit);
+            }
+            "tool_call" | "tool_call_update" | "user_message_chunk" | "plan" => {
+                self.thought_id = None;
+                collector.close_text(emit);
+                self.progress(collector, emit);
             }
             _ => {}
         }
     }
 
-    pub(crate) fn verified(&self, response: &Value) -> bool {
-        !self.mixed && !self.text.trim().is_empty() && response["result"]["stopReason"] == "end_turn"
+    #[cfg(test)]
+    pub(crate) fn update(&mut self, kind: &str, update: &Value) {
+        self.stream(kind, update, &mut ProcessEventCollector::new(), &mut |_| {});
     }
+
+    pub(crate) fn verified(&self, response: &Value) -> bool {
+        !self.text.trim().is_empty() && response["id"] == 4
+            && response.get("method").is_none() && response.get("error").is_none()
+            && response["result"]["stopReason"] == "end_turn"
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn acp_progress_stream_finishes_before_final_without_polluting_it() {
+    let mut reply = AcpReply::default();
+    let mut collector = ProcessEventCollector::new();
+    let mut live = vec![];
+    for update in [
+        json!({"sessionUpdate":"agent_thought_chunk","messageId":"step-0","content":{"type":"text","text":"第一段\n"}}),
+        json!({"sessionUpdate":"agent_thought_chunk","messageId":"step-0","content":{"type":"text","text":"第二段"}}),
+        json!({"sessionUpdate":"agent_message_chunk","messageId":"step-1","content":{"type":"text","text":"进展"}}),
+        json!({"sessionUpdate":"agent_message_chunk","messageId":"step-1","content":{"type":"text","text":"一次"}}),
+        json!({"sessionUpdate":"tool_call","toolCallId":"call-1"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}),
+        json!({"sessionUpdate":"agent_message_chunk","messageId":"step-3","content":{"type":"text","text":"结论"}}),
+        json!({"sessionUpdate":"agent_message_chunk","messageId":"step-3","content":{"type":"text","text":"通过"}}),
+        json!({"sessionUpdate":"usage_update","used":238,"size":65536}),
+    ] {
+        reply.stream(update["sessionUpdate"].as_str().unwrap(), &update, &mut collector, &mut |event| live.push(event));
+    }
+    assert!(reply.verified(&json!({"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}})));
+    assert_eq!(reply.text, "结论通过");
+    let events = collector.into_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].detail.as_deref(), Some("第一段\n第二段"));
+    assert_eq!(events[1].detail.as_deref(), Some("进展一次"));
+    assert_eq!(events[1].thought_source, Some(ThoughtSource::Commentary));
+    assert!(live.iter().any(|e| e.status == ProcessEventStatus::Running));
+    assert!(live.iter().any(|e| e.duration_ms.is_some()));
 }
 
 #[cfg(test)]
 #[test]
 fn mobile_acp_excludes_unfinished_and_mixed_messages() {
     let mut reply = AcpReply::default();
-    let end = json!({"result":{"stopReason":"end_turn"}});
-    let chunk = json!({"content":{"text":"消息"}});
-    reply.update("agent_message_chunk", &chunk);
-    assert!(!reply.verified(&json!({"result":{}})));
+    let end = json!({"id":4,"result":{"stopReason":"end_turn"}});
+    let chunk = json!({"messageId":"step-1","content":{"type":"text","text":"消息"}});
     assert!(!reply.verified(&end));
-    let mut reply = AcpReply::default();
-    let chunk = json!({"phase":"final_answer","content":{"text":"消息"}});
     reply.update("agent_message_chunk", &chunk);
+    assert!(!reply.verified(&json!({"id":4,"result":{}})));
+    assert!(!reply.verified(&json!({"id":3,"result":{"stopReason":"end_turn"}})));
+    assert!(!reply.verified(&json!({"id":4,"error":{"code":-1},"result":{"stopReason":"end_turn"}})));
     assert!(reply.verified(&end));
     reply.update("tool_call", &Value::Null);
-    reply.update("agent_message_chunk", &chunk);
-    assert_eq!(reply.text, "消息消息");
     assert!(!reply.verified(&end));
-    let mut progress = AcpReply::default();
-    progress.update("agent_message_chunk", &json!({"phase":"commentary","content":{"text":"进度"}}));
-    assert!(!progress.verified(&end));
+    reply.update("agent_message_chunk", &chunk);
+    assert_eq!(reply.text, "消息");
+    reply.update("agent_thought_chunk", &json!({"content":{"type":"text","text":"分析"}}));
+    assert!(!reply.verified(&end));
 }
 
 /// Interactive streaming runner for Gemini via `agy acp` (JSON-RPC 2.0 over stdio).
@@ -2879,23 +3269,53 @@ async fn spawn_agy_acp(
     let mut collector = ProcessEventCollector::new();
     let mut session_id: Option<String> = None;
     let mut reply = AcpReply::default();
-    let mut current_thought_id: Option<String> = None;
+    let mut setup = AcpSetup::default();
+    let mut prompt_sent = false;
     let mut prompt_succeeded = false;
     let mut has_final_reply = false;
     let mut rpc_error: Option<String> = None;
-    let prompt_text = spec.stdin_prompt.as_deref().unwrap_or("").to_string();
     let wd_str = workdir.display().to_string();
     let stdout_opt = child.stdout.take();
+    let transcript_probe = Arc::new(std::sync::Mutex::new(AgyTranscriptProbe::new(spec)));
+    let probe_interval = (policy.idle_timeout / 4).clamp(Duration::from_millis(100), Duration::from_secs(5));
+    let probe_handle = {
+        let probe_ref = transcript_probe.clone();
+        let tracker_for_probe = tracker.clone();
+        let wd_for_probe = wd_ctx.clone();
+        let hooks_for_probe = hooks.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + probe_interval,
+                probe_interval,
+            );
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Ok(mut probe) = probe_ref.lock() {
+                    probe.poll(
+                        &tracker_for_probe,
+                        &wd_for_probe,
+                        &hooks_for_probe,
+                        probe_interval.saturating_mul(2),
+                    );
+                }
+            }
+        })
+    };
 
     let loop_outcome: Result<Result<(), String>, MonitorStopReason> = {
         let tracker_for_read = tracker.clone();
         let wd_for_read = wd_ctx.clone();
+        let probe_for_read = transcript_probe.clone();
         let read_loop = async {
             if let Some(stdout) = stdout_opt {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     if !line.is_empty() {
                         tracker_for_read.touch();
+                        if let Ok(mut probe) = probe_for_read.lock() {
+                            probe.on_stdout_activity();
+                        }
                     }
                     let trimmed = line.trim();
                     if !trimmed.starts_with('{') {
@@ -2930,7 +3350,7 @@ async fn spawn_agy_acp(
                             tool_name, args, title, workdir,
                         );
 
-                        let approved = hooks
+                        let approved = spec.protocol == ProtocolMode::AgyAcpFull || hooks
                             .ask_approval(ApprovalPrompt {
                                 tool_name: tool_name.to_string(),
                                 summary,
@@ -2982,6 +3402,10 @@ async fn spawn_agy_acp(
 
                     // Server -> Client notifications (session/update)
                     if method == Some("session/update") {
+                        // Session setup can replay earlier messages before this prompt.
+                        if !prompt_sent || val["params"]["sessionId"].as_str() != session_id.as_deref() {
+                            continue;
+                        }
                         let Some(upd) = val.get("params").and_then(|p| p.get("update")) else {
                             continue;
                         };
@@ -2989,34 +3413,29 @@ async fn spawn_agy_acp(
                             .get("sessionUpdate")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        reply.update(upd_type, upd);
-                        match upd_type {
-                            "agent_thought_chunk" => {
-                                if let Some(txt) = upd
-                                    .get("content")
-                                    .and_then(|c| c.get("text"))
-                                    .and_then(|t| t.as_str())
-                                {
-                                    let tid = current_thought_id
-                                        .get_or_insert_with(|| collector.next_id("agy-th"))
-                                        .clone();
-                                    if let Some(ev) = collector.append_thinking_chunk(&tid, txt) {
-                                        wd_for_read.record_agent_event(&ev);
-                                        hooks.emit_event(ev);
-                                    }
+                        if upd_type == "config_option_update" {
+                            if acp_option(upd, "model").is_some() || acp_option(upd, "thought_level").is_some() {
+                                let before = (setup.model.clone(), setup.effort.reported.clone());
+                                setup.read_config(upd);
+                                if before.0 != setup.model || before.1 != setup.effort.reported {
+                                    setup.record(spec, hooks, &wd_for_read);
                                 }
                             }
-                            "agent_message_chunk" => {
-                                current_thought_id = None;
-                            }
+                            continue;
+                        }
+                        reply.stream(upd_type, upd, &mut collector, &mut |event| {
+                            wd_for_read.record_agent_event(&event);
+                            hooks.emit_event(event);
+                        });
+                        match upd_type {
                             "tool_call" | "tool_call_update" => {
-                                current_thought_id = None;
                                 let call_id = upd
                                     .get("toolCallId")
                                     .and_then(|v| v.as_str())
                                     .map(|s| s.to_string())
                                     .unwrap_or_else(|| collector.next_id("agy-tc"));
-                                let name = upd.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                                let name = upd["name"].as_str().or_else(|| upd["kind"].as_str())
+                                    .or_else(|| upd["title"].as_str()).unwrap_or("tool");
                                 let args = upd
                                     .get("args")
                                     .or_else(|| upd.get("rawInput"))
@@ -3031,7 +3450,19 @@ async fn spawn_agy_acp(
                                 let output = upd
                                     .get("rawOutput")
                                     .and_then(|ro| ro.get("output").and_then(|v| v.as_str()))
-                                    .map(stream_parser::clean_agy_command_output);
+                                    .or_else(|| upd["rawOutput"].as_str())
+                                    .map(stream_parser::clean_agy_command_output)
+                                    .or_else(|| upd["content"].as_array().map(|items| items.iter()
+                                        .filter_map(|item| item.pointer("/content/text").and_then(Value::as_str))
+                                        .collect::<Vec<_>>().join("\n")));
+                                if upd_type == "tool_call_update" && status != ProcessEventStatus::Running {
+                                    if let Some(event) = collector.finish_tool_result(&call_id, output.clone(),
+                                        status == ProcessEventStatus::Error, status == ProcessEventStatus::Denied) {
+                                        wd_for_read.record_agent_event(&event);
+                                        hooks.emit_event(event);
+                                        continue;
+                                    }
+                                }
                                 let ev = stream_parser::build_tool_process_event(
                                     call_id, name, args, workdir, status, None, output,
                                 );
@@ -3075,127 +3506,35 @@ async fn spawn_agy_acp(
                                 .await?;
                             }
                         }
-                        Some(2) => {
-                            if val.get("error").is_some() {
-                                rpc_error = Some(format!(
-                                    "agy acp session/resume 失败: {}",
-                                    val.get("error").unwrap()
-                                ));
-                                break;
-                            }
-                            let res = val.get("result").unwrap_or(&Value::Null);
-                            let sid = res
-                                .get("sessionId")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string())
-                                .or_else(|| spec.resume_session_id.clone())
-                                .unwrap_or_default();
-                            if !sid.is_empty() {
-                                hooks.emit_native_session_id(&sid);
-                            }
-                            session_id = Some(sid.clone());
-                            let actual_model = acp_reported_model(res);
-                            *hooks.reported_model.lock().unwrap()=actual_model.clone();
-                            let chosen_model = acp_model_selection(res, spec, hooks, &wd_for_read);
-                            if let Some(mid) = chosen_model {
-                                *hooks.reported_model.lock().unwrap() = None;
-                                write_json_line(
-                                    &mut stdin,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": 3,
-                                        "method": "session/set_model",
-                                        "params": { "sessionId": sid, "modelId": mid }
-                                    }),
-                                )
-                                .await?;
-                            } else {
-                                write_json_line(
-                                    &mut stdin,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": 4,
-                                        "method": "session/prompt",
-                                        "params": {
-                                            "sessionId": sid,
-                                            "prompt": [{ "type": "text", "text": model_context(&prompt_text, actual_model.as_deref()) }]
-                                        }
-                                    }),
-                                )
-                                .await?;
-                            }
-                        }
-                        Some(20) => {
+                        Some(id @ (2 | 20 | 3 | 5)) if !prompt_sent && method.is_none() => {
                             if let Some(err) = val.get("error") {
-                                rpc_error = Some(format!("agy acp session/new 失败: {err}"));
+                                let action = match id {
+                                    2 => "session/resume",
+                                    20 => "session/new",
+                                    3 => "选择模型",
+                                    _ => "设置 thought_level",
+                                };
+                                rpc_error = Some(format!("agy acp {action} 失败: {err}"));
                                 break;
                             }
-                            let res = val.get("result").unwrap_or(&Value::Null);
-                            let sid = res
-                                .get("sessionId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if !sid.is_empty() {
-                                hooks.emit_native_session_id(&sid);
-                            }
-                            session_id = Some(sid.clone());
-                            let actual_model = acp_reported_model(res);
-                            *hooks.reported_model.lock().unwrap()=actual_model.clone();
-                            let chosen_model = acp_model_selection(res, spec, hooks, &wd_for_read);
-                            if let Some(mid) = chosen_model {
-                                *hooks.reported_model.lock().unwrap() = None;
-                                write_json_line(
-                                    &mut stdin,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": 3,
-                                        "method": "session/set_model",
-                                        "params": { "sessionId": sid, "modelId": mid }
-                                    }),
-                                )
-                                .await?;
-                            } else {
-                                write_json_line(
-                                    &mut stdin,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": 4,
-                                        "method": "session/prompt",
-                                        "params": {
-                                            "sessionId": sid,
-                                            "prompt": [{ "type": "text", "text": model_context(&prompt_text, actual_model.as_deref()) }]
-                                        }
-                                    }),
-                                )
-                                .await?;
-                            }
-                        }
-                        Some(3) => {
-                            if let Some(err) = val.get("error") {
-                                rpc_error = Some(format!("agy acp session/set_model 失败: {err}"));
-                                break;
-                            }
-                            let actual_model = acp_reported_model(&val["result"]);
-                            *hooks.reported_model.lock().unwrap()=actual_model.clone();
-                            record_model_audit(hooks, &wd_for_read,
-                                model_audit_note(spec, actual_model.as_deref(), None));
-                            let sid = session_id.clone().unwrap_or_default();
-                            write_json_line(
-                                &mut stdin,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "id": 4,
-                                    "method": "session/prompt",
-                                    "params": {
-                                        "sessionId": sid,
-                                        "prompt": [{ "type": "text", "text": model_context(&prompt_text, actual_model.as_deref()) }]
+                            let res = &val["result"];
+                            if matches!(id, 2 | 20) {
+                                let sid = res["sessionId"].as_str().or(spec.resume_session_id.as_deref())
+                                    .unwrap_or_default();
+                                if !sid.is_empty() {
+                                    if let Ok(mut probe) = probe_for_read.lock() {
+                                        probe.bind(sid);
                                     }
-                                }),
-                            )
-                            .await?;
+                                    hooks.emit_native_session_id(sid);
+                                }
+                                session_id = Some(sid.to_owned());
+                            }
+                            let sid = session_id.as_deref().unwrap_or_default();
+                            let request = setup.next_request(id, sid, res, spec, hooks, &wd_for_read);
+                            write_json_line(&mut stdin, &request).await?;
+                            prompt_sent = request["method"] == "session/prompt";
                         }
-                        Some(4) => {
+                        Some(4) if prompt_sent && method.is_none() => {
                             if let Some(err) = val.get("error") {
                                 rpc_error = Some(format!("agy acp 执行失败: {err}"));
                             } else {
@@ -3217,6 +3556,11 @@ async fn spawn_agy_acp(
         }
     };
 
+    if !prompt_succeeded {
+        reply.progress(&mut collector, &mut |event| hooks.emit_event(event));
+    }
+    collector.close_text(&mut |event| hooks.emit_event(event));
+    probe_handle.abort();
     drop(stdin);
     let elapsed = tracker.elapsed();
     let killed_pid = kill_process_tree(&mut child, &mut job).await;
@@ -3287,40 +3631,113 @@ async fn spawn_agy_acp(
     })
 }
 
-fn pick_acp_model_id(
-    session_result: &Value,
-    requested_model: Option<&str>,
-    effort: &str,
-) -> Option<String> {
-    let model = requested_model?.trim();
-    if model.is_empty() {
-        return None;
+fn acp_variant(id: &str) -> Option<(&str, &str)> {
+    let (model, level) = id.rsplit_once('-')?;
+    crate::models::PROTOCOL_EFFORTS.contains(&level).then_some((model, level))
+}
+
+fn acp_level<'a>(requested: &str, levels: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let rank = crate::capabilities::effort_rank(requested);
+    levels.filter(|level| crate::models::PROTOCOL_EFFORTS.contains(level))
+        .filter(|level| crate::capabilities::effort_rank(level) <= rank)
+        .max_by_key(|level| crate::capabilities::effort_rank(level))
+}
+
+// Older servers expose only model variants. Match a complete family name and
+// a known level, never the first model sharing a prefix.
+fn pick_acp_model_id(result: &Value, requested: Option<&str>, effort: &str) -> Option<String> {
+    let available = result.pointer("/models/availableModels")?.as_array()?;
+    let ids = available.iter().filter_map(|m| m["modelId"].as_str());
+    let current = acp_reported_model(result);
+    let model = requested.map(str::trim).filter(|m| !m.is_empty()).or_else(|| {
+        current.as_deref().map(|id| acp_variant(id).map_or(id, |(base, _)| base))
+    })?;
+    let variants = ids.clone().filter_map(acp_variant)
+        .filter(|(base, _)| base.eq_ignore_ascii_case(model)).map(|(_, level)| level);
+    let desired = acp_level(effort, variants).map(|level| format!("{model}-{level}"));
+    ids.clone().find(|id| id.eq_ignore_ascii_case(desired.as_deref().unwrap_or(model)))
+        .map(str::to_owned)
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct AcpEffort {
+    pub(crate) sent: Option<String>,
+    pub(crate) reported: Option<String>,
+}
+
+#[derive(Default)]
+struct AcpSetup {
+    model: Option<String>,
+    effort: AcpEffort,
+}
+
+impl AcpSetup {
+    fn read_config(&mut self, res: &Value) {
+        let model = acp_reported_model(res);
+        self.effort.reported = acp_option(res, "thought_level")
+            .and_then(|o| o["currentValue"].as_str())
+            .or_else(|| model.as_deref().and_then(acp_variant).map(|(_, level)| level))
+            .filter(|level| crate::models::PROTOCOL_EFFORTS.contains(level))
+            .map(str::to_owned);
+        if model.is_some() {
+            self.model = model;
+        }
     }
-    let avail: Vec<String> = session_result
-        .get("models")
-        .and_then(|m| m.get("availableModels"))
-        .and_then(|a| a.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("modelId").and_then(|v| v.as_str()).map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if avail.is_empty() {
-        return None;
+
+    fn record(&self, spec: &InvocationSpec, hooks: &StepHooks, ctx: &WatchdogRunContext) {
+        *hooks.reported_model.lock().unwrap() = self.model.clone();
+        *hooks.acp_effort.lock().unwrap() = Some(self.effort.clone());
+        let requested = hooks.requested_effort.as_deref().unwrap_or(&spec.effective_effort);
+        let sent = self.effort.sent.as_deref().map(|level| format!("ACP 下发 {level}"))
+            .unwrap_or_else(|| "ACP 无法传递档位".into());
+        let actual = self.effort.reported.as_deref().unwrap_or("执行端未提供");
+        let label = format!("请求 {requested} · {sent} · 实际档位 {actual}");
+        record_model_audit(hooks, ctx, format!("[ACP] {}；路由映射 {}；{label}",
+            model_audit_note(spec, self.model.as_deref(), None), spec.effective_effort));
+        if let Some(callback) = &hooks.on_execution_config {
+            callback(Some(self.model.clone().unwrap_or_else(|| "执行端未提供".to_owned())), label, false);
+        }
     }
-    let eff = effort.trim().to_ascii_lowercase();
-    let with_eff = format!("{model}-{eff}");
-    if let Some(found) = avail.iter().find(|m| m.eq_ignore_ascii_case(&with_eff)) {
-        return Some(found.clone());
+
+    fn next_request(&mut self, id: i64, sid: &str, res: &Value, spec: &InvocationSpec,
+                    hooks: &StepHooks, ctx: &WatchdogRunContext) -> Value {
+        let set_option = |id: i64, key: &str, value: &str| json!({
+            "jsonrpc":"2.0", "id":id, "method":"session/set_config_option",
+            "params":{"sessionId":sid,"configId":key,"value":value}
+        });
+        if matches!(id, 2 | 20) {
+            // The levels belong to the selected model. Read them again after switching.
+            if let Some(model) = spec.effective_model.as_deref().and_then(|requested|
+                acp_choices(res, "model").find(|v| v.eq_ignore_ascii_case(requested.trim()))) {
+                return set_option(3, "model", model);
+            }
+            if spec.effective_model.is_some() || acp_option(res, "model").is_none() {
+                if let Some(mid) = acp_model_selection(res, spec, hooks, ctx) {
+                    self.effort.sent = acp_variant(&mid).map(|(_, level)| level.to_owned());
+                    return json!({"jsonrpc":"2.0","id":3,"method":"session/set_model",
+                        "params":{"sessionId":sid,"modelId":mid}});
+                }
+            }
+        }
+
+        // An empty set_model acknowledgement reports neither model nor level.
+        self.read_config(res);
+        if id != 5 {
+            if let Some(level) = acp_level(&spec.effective_effort, acp_choices(res, "thought_level")) {
+                self.effort.sent = Some(level.to_owned());
+                return set_option(5, "thought_level", level);
+            }
+        }
+        self.record(spec, hooks, ctx);
+        let text = spec.stdin_prompt.as_deref().unwrap_or("");
+        let prompt = match self.effort.reported.as_deref() {
+            Some(actual) => format!("本次会话实际生效档位：{actual}\n{text}"),
+            None => text.to_owned(),
+        };
+        json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{
+            "sessionId":sid,"prompt":[{"type":"text","text":model_context(&prompt, self.model.as_deref())}]
+        }})
     }
-    if let Some(found) = avail.iter().find(|m| m.eq_ignore_ascii_case(model)) {
-        return Some(found.clone());
-    }
-    avail
-        .iter()
-        .find(|m| m.to_ascii_lowercase().starts_with(&model.to_ascii_lowercase()))
-        .cloned()
 }
 
 /// Interactive streaming runner for GPT via `codex app-server --stdio` (JSON-RPC 2.0 over stdio).
@@ -3546,18 +3963,23 @@ async fn spawn_codex_app_server(
                         // Server -> Client notifications
                         let params = val.get("params").unwrap_or(&Value::Null);
                         match m {
-                            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-                                let item_id = params
-                                    .get("itemId")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("cx-reason");
-                                if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
-                                    if let Some(ev) = collector.append_thinking_chunk(item_id, delta)
-                                    {
-                                        wd_for_read.record_agent_event(&ev);
-                                        hooks.emit_event(ev);
-                                    }
+                            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" | "item/reasoning/summaryPartAdded" => {
+                                collector.codex_delta(m, params, &mut |ev| {
+                                    wd_for_read.record_agent_event(&ev);
+                                    hooks.emit_event(ev);
+                                });
+                            }
+                            "item/agentMessage/delta" => {
+                                let id = params["itemId"].as_str().unwrap_or("cx-message");
+                                let delta = params["delta"].as_str().unwrap_or_default();
+                                let mut message = params.clone();
+                                if message["phase"].is_null() && reply.commentary.contains(id) {
+                                    message["phase"] = json!("commentary");
                                 }
+                                collector.codex_message(id, &message, delta, true, ProcessEventStatus::Running, &mut |ev| {
+                                    wd_for_read.record_agent_event(&ev);
+                                    hooks.emit_event(ev);
+                                });
                             }
                             "item/started" | "item/completed" => {
                                 let is_completed = m == "item/completed";
@@ -3577,6 +3999,13 @@ async fn spawn_codex_app_server(
                                 let turn = params.get("turn").unwrap_or(&Value::Null);
                                 let st = turn.get("status").and_then(|v| v.as_str()).unwrap_or("");
                                 hooks.emit_log(format!("[协议终态] codex turn/completed：status={st}；error={}", turn.get("error").unwrap_or(&Value::Null)));
+                                if st != "completed" {
+                                    collector.before_action(&mut |ev| hooks.emit_event(ev));
+                                }
+                                collector.codex_turn_text(turn, &mut |ev| {
+                                    wd_for_read.record_agent_event(&ev);
+                                    hooks.emit_event(ev);
+                                });
                                 if st == "completed" {
                                     turn_succeeded = true;
                                     reply.completed_turn(turn);
@@ -3744,6 +4173,8 @@ async fn spawn_codex_app_server(
         }
     };
 
+    if !turn_succeeded { collector.before_action(&mut |event| hooks.emit_event(event)); }
+    else { collector.close_text(&mut |event| hooks.emit_event(event)); }
     drop(stdin);
     let elapsed = tracker.elapsed();
     let killed_pid = if exit_status.is_some() {
@@ -3803,7 +4234,12 @@ async fn spawn_codex_app_server(
         });
     }
 
-    let (text, has_final_reply) = reply.finish(turn_succeeded);
+    let (mut text, has_final_reply) = reply.finish(turn_succeeded);
+    if !has_final_reply && process_events.iter().any(|ev| {
+        ev.thought_source == Some(ThoughtSource::Commentary) && ev.detail.as_deref().map(str::trim) == Some(&text)
+    }) {
+        text.clear();
+    }
     Ok(SpawnOutput {
         has_final_reply,
         success: turn_succeeded,
@@ -3817,13 +4253,15 @@ async fn spawn_codex_app_server(
 
 #[derive(Default)]
 pub(crate) struct CodexReply {
+    commentary: std::collections::HashSet<String>,
     final_text: Option<String>,
     last_text: Option<String>,
 }
 
 impl CodexReply {
     pub(crate) fn completed_item(&mut self, item: &Value) {
-        if item["type"] != "agentMessage" {
+        if item["type"] != "agentMessage" || item["phase"] == "commentary"
+            || item["id"].as_str().is_some_and(|id| self.commentary.contains(id)) {
             return;
         }
         let Some(text) = item["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
@@ -3882,50 +4320,18 @@ fn handle_codex_app_item(
         ProcessEventStatus::Done
     };
 
+    let mut emit = |event| {
+        wd_ctx.record_agent_event(&event);
+        hooks.emit_event(event);
+    };
+    if !matches!(item_type, "agentMessage" | "reasoning") { collector.before_action(&mut emit); }
     match item_type {
         "agentMessage" => {
-            if is_completed {
-                reply.completed_item(item);
-            }
+            if item["phase"] == "commentary" { reply.commentary.insert(item_id.clone()); }
+            collector.codex_message(&item_id, item, item["text"].as_str().unwrap_or_default(), false, status, &mut emit);
+            if is_completed && !reply.commentary.contains(&item_id) { reply.completed_item(item); }
         }
-        "reasoning" => {
-            let text = item
-                .get("summary")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    item.get("content")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .unwrap_or_default();
-            if !text.trim().is_empty() {
-                let ev = ProcessEvent {
-                    id: item_id,
-                    kind: ProcessEventKind::Thinking,
-                    title: stream_parser::summarize_thinking(&text),
-                    detail: Some(text),
-                    status,
-                    duration_ms: None,
-                    timestamp: stream_parser::now_hms(),
-                };
-                let upserted = collector.upsert(ev);
-                wd_ctx.record_agent_event(&upserted);
-                hooks.emit_event(upserted);
-            }
-        }
+        "reasoning" => collector.codex_reasoning(&item_id, item, status, &mut emit),
         "commandExecution" => {
             let raw_cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("");
             let clean_cmd = stream_parser::clean_shell_command(raw_cmd);
@@ -3948,6 +4354,7 @@ fn handle_codex_app_item(
                 detail_lines.push(stream_parser::truncate_chars(out, 1000));
             }
             let ev = ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: item_id,
                 kind: ProcessEventKind::Command,
                 title: format!(
@@ -3991,6 +4398,7 @@ fn handle_codex_app_item(
                 format!("Edited {} files ({})", paths.len(), paths.join(", "))
             };
             let ev = ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: item_id,
                 kind: ProcessEventKind::FileOp,
                 title,
@@ -4031,6 +4439,7 @@ fn handle_codex_app_item(
                 detail_parts.push(stream_parser::truncate_chars(&rp, 400));
             }
             let ev = ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: item_id,
                 kind: ProcessEventKind::ToolCall,
                 title,
@@ -4060,6 +4469,7 @@ fn handle_codex_app_item(
                 format!("Used {name}")
             };
             let ev = ProcessEvent {
+                seq: None, thought_source: None, summary_line: None,
                 id: item_id,
                 kind: ProcessEventKind::ToolCall,
                 title,
@@ -4848,11 +5258,8 @@ where
         )
     })?;
 
-    let mut raw_prompt = build_raw_prompt(task, step, previous_outputs);
-    if !exec_ctx.session_allowed_agents.is_empty() {
-        let header = build_dispatch_header(step.agent, &exec_ctx.session_allowed_agents);
-        raw_prompt = format!("{header}\n\n{raw_prompt}");
-    }
+    let raw_prompt =
+        build_dispatch_prompt(task, step, previous_outputs, &exec_ctx.session_allowed_agents, exec_ctx.local_chat);
     let att_bundle =
         context::build_current_attachments_bundle(&exec_ctx.current_attachments, step.agent);
 
@@ -5708,12 +6115,77 @@ while ($line = [Console]::ReadLine()) {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn gemini_acp_full_stdio_replay_preserves_only_the_current_review() {
+        let step = mk_step(AgentKind::Gemini, Some("gemini-4-neon"), EffortLevel::Max, Some("max"));
+        let mut spec = build_invocation(&step, "echo", &AppConfig::default(), None, None, None, &[], &[]).unwrap();
+        assert_eq!(spec.protocol, ProtocolMode::AgyAcpFull);
+        // Replay the agy 1.6.5 exchange over stdio, including setup history and
+        // a foreign update. The review body and stop reason are from the echo.
+        let script = r#"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+while ($line = [Console]::ReadLine()) {
+ $r = $line | ConvertFrom-Json
+ switch ($r.method) {
+  'initialize' { '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' }
+  'session/new' {
+   '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"step-1","content":{"type":"text","text":"history"}}}}'
+   '{"jsonrpc":"2.0","id":20,"result":{"sessionId":"s","configOptions":[{"id":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon"}]}]}}'
+  }
+  'session/set_config_option' {
+   if ($r.params.configId -eq 'model' -and $r.params.value -eq 'gemini-4-neon') {
+    '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","currentValue":"gemini-4-neon"},{"id":"thought_level","type":"select","currentValue":"high","options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]}]}}'
+   } elseif ($r.params.configId -eq 'thought_level' -and $r.params.value -eq 'xhigh') {
+    '{"jsonrpc":"2.0","id":5,"result":{"configOptions":[{"id":"model","currentValue":"gemini-4-neon"},{"id":"thought_level","currentValue":"xhigh"}]}}'
+   } else { exit 2 }
+  }
+  'session/prompt' {
+   '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"think"},"messageId":"step-0"}}}'
+   '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"gemini-4-neon"},{"id":"thought_level","currentValue":"high"}]}}}'
+   '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"ing"},"messageId":"step-0"}}}'
+   '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"verdict\":\"不通过\",\"reason\":\"ACP echo T467\"}"},"messageId":"step-1"}}}'
+   '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"verdict\":\"通过\"}"},"messageId":"step-1"}}}'
+   '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":16551,"size":65536}}}'
+   '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":16313,"outputTokens":238,"thoughtTokens":221,"totalTokens":16551}}}'
+   exit
+  }
+  default { exit 3 }
+ }
+}
+"#;
+        spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()];
+        let configs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = configs.clone();
+        let hooks = StepHooks {
+            on_execution_config: Some(Arc::new(move |_, label, new_attempt| {
+                captured.lock().unwrap().push((label, new_attempt));
+            })),
+            ..Default::default()
+        };
+        let out = spawn_and_verify(None, 1, AgentKind::Gemini, "ACP replay", Path::new("powershell.exe"),
+            &spec, Path::new(env!("CARGO_MANIFEST_DIR")), &hooks, StepTimeoutPolicy::default()).await.unwrap();
+        assert!(out.success && out.has_final_reply, "{:?}", out.stderr);
+        assert_eq!(out.text, r#"{"verdict":"不通过","reason":"ACP echo T467"}"#);
+        assert_eq!(out.process_events.len(), 1);
+        assert_eq!(out.process_events[0].detail.as_deref(), Some("thinking"));
+        let result = crate::runner::step_result(AgentKind::Gemini, true, out.has_final_reply, out.text);
+        assert_eq!(crate::runner::extract_review_conclusion(&result), "不通过");
+        assert_eq!(*hooks.acp_effort.lock().unwrap(), Some(AcpEffort {
+            sent: Some("xhigh".into()), reported: Some("high".into()),
+        }));
+        let configs = configs.lock().unwrap();
+        assert_eq!(configs.iter().map(|(_, new)| *new).collect::<Vec<_>>(), [true, false, false]);
+        assert_eq!(configs[2].0, "请求 max · ACP 下发 xhigh · 实际档位 high");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn gemini_captures_quota_in_both_protocols_and_ignores_assistant_text() {
         let step = mk_step(AgentKind::Gemini, Some("gemini-4-neon"), EffortLevel::XHigh, Some("xhigh"));
         for permission_mode in [PermissionMode::FullControl, PermissionMode::AskApproval] {
             let cfg = AppConfig { permission_mode, ..Default::default() };
             let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
             let script = if permission_mode == PermissionMode::FullControl {
+                spec.protocol = ProtocolMode::StreamCli; // The fixture emits stream-json, not ACP.
                 r#"
 [Console]::Error.WriteLine('error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h35m37s.')
 [Console]::Error.WriteLine('AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 3h35m37s.","status":"RESOURCE_EXHAUSTED","error_code":429}')
@@ -5748,6 +6220,7 @@ while ($line = [Console]::ReadLine()) {
 
         // Negative case: assistant text mentioning quota must NOT be classified as quota error.
         let mut spec = build_invocation(&step, "test", &AppConfig::default(), None, None, None, &[], &[]).unwrap();
+        spec.protocol = ProtocolMode::StreamCli;
         spec.args = vec![
             "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
             concat!(
@@ -5866,6 +6339,7 @@ while ($line = [Console]::ReadLine()) {
         eff_str: Option<&str>,
     ) -> TaskStep {
         TaskStep {
+            role: None,
             index: 1,
             agent,
             instruction: "do work".to_string(),
@@ -5907,6 +6381,83 @@ while ($line = [Console]::ReadLine()) {
                 assert!(notes[0].contains("gemini-real"));
             }
         }
+    }
+
+    #[test]
+    fn acp_new_and_resume_read_levels_after_model_switch_and_audit_actual_value() {
+        let options = |current: &str| json!({"configOptions":[
+            {"id":"model","type":"select","currentValue":"gemini-4-neon",
+             "options":[{"value":"gemini-4-neon"}]},
+            {"id":"thought_level","type":"select","currentValue":current,
+             "options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]}
+        ]});
+        for (id, requested, sent, reported) in [
+            (20, "max", "xhigh", "xhigh"), (2, "high", "high", "high"),
+            (2, "max", "xhigh", "high"), (20, "medium", "medium", "medium"),
+        ] {
+            let step = mk_step(AgentKind::Gemini, Some("gemini-4-neon"), EffortLevel::Max, Some(requested));
+            let spec = build_invocation(&step, "hello", &AppConfig::default(), None, None, None, &[], &[]).unwrap();
+            let mut setup = AcpSetup::default();
+            let hooks = StepHooks::default();
+            let ctx = WatchdogRunContext::new("config".into());
+            let mut initial = options("high");
+            initial["configOptions"][0]["currentValue"] = json!("gemini-4-carbon");
+            initial["configOptions"][1]["options"] = json!([{"value":"high"}]);
+            let select = setup.next_request(id, "s", &initial, &spec, &hooks, &ctx);
+            assert_eq!(select["method"], "session/set_config_option");
+            assert_eq!(select["params"], json!({"sessionId":"s","configId":"model","value":"gemini-4-neon"}));
+            let level = setup.next_request(3, "s", &options("high"), &spec, &hooks, &ctx);
+            assert_eq!(level["method"], "session/set_config_option");
+            assert_eq!(level["params"], json!({"sessionId":"s","configId":"thought_level","value":sent}));
+            let prompt = setup.next_request(5, "s", &options(reported), &spec, &hooks, &ctx);
+            assert_eq!(prompt["method"], "session/prompt");
+            assert!(prompt["params"]["prompt"][0]["text"].as_str().unwrap()
+                .contains(&format!("实际生效档位：{reported}")));
+            assert_eq!(hooks.reported_model.lock().unwrap().as_deref(), Some("gemini-4-neon"));
+            assert_eq!(*hooks.acp_effort.lock().unwrap(), Some(AcpEffort {
+                sent: Some(sent.into()), reported: Some(reported.into()),
+            }));
+            let notes = ctx.take_action_notes();
+            assert!(notes[0].contains(&format!("请求 {requested} · ACP 下发 {sent} · 实际档位 {reported}")));
+        }
+    }
+
+    #[test]
+    fn acp_no_level_is_explicit_and_legacy_variant_selection_is_order_independent() {
+        let step = mk_step(AgentKind::Gemini, Some("gemini-pro-orchestrator-neon"), EffortLevel::Max, None);
+        let spec = build_invocation(&step, "hello", &AppConfig::default(), None, None, None, &[], &[]).unwrap();
+        let mut setup = AcpSetup::default();
+        let hooks = StepHooks::default();
+        let ctx = WatchdogRunContext::new("model".into());
+        let no_level = json!({"configOptions":[{"id":"model","currentValue":"gemini-pro-orchestrator-neon",
+            "options":[{"value":"gemini-pro-orchestrator-neon"}]}]});
+        let select = setup.next_request(20, "s", &no_level, &spec, &hooks, &ctx);
+        assert_eq!(select["params"]["value"], "gemini-pro-orchestrator-neon");
+        let prompt = setup.next_request(3, "s", &no_level, &spec, &hooks, &ctx);
+        assert_eq!(prompt["id"], 4);
+        assert_eq!(*hooks.acp_effort.lock().unwrap(), Some(AcpEffort::default()));
+        assert!(ctx.take_action_notes()[0].contains("请求 max · ACP 无法传递档位 · 实际档位 执行端未提供"));
+        assert_eq!(acp_level("high", ["low", "xhigh"].into_iter()), Some("low"));
+
+        let mut legacy = json!({"models":{"currentModelId":"gemini-4-neon-high","availableModels":[
+            {"modelId":"gemini-4-neon-other-max"},{"modelId":"gemini-4-neon-high"},
+            {"modelId":"gemini-4-neon-xhigh"},{"modelId":"gemini-4-neon-low"}]}});
+        for _ in 0..2 {
+            assert_eq!(pick_acp_model_id(&legacy, Some("gemini-4-neon"), "max").as_deref(), Some("gemini-4-neon-xhigh"));
+            assert_eq!(pick_acp_model_id(&legacy, Some("gemini-4-neon"), "high").as_deref(), Some("gemini-4-neon-high"));
+            assert_eq!(pick_acp_model_id(&legacy, Some("gemini-4"), "high"), None);
+            legacy["models"]["availableModels"].as_array_mut().unwrap().reverse();
+        }
+        let mut setup = AcpSetup::default();
+        let mut spec = spec;
+        spec.effective_model = Some("gemini-4-neon".into());
+        let select = setup.next_request(2, "s", &legacy, &spec, &hooks, &ctx);
+        assert_eq!(select["params"]["modelId"], "gemini-4-neon-xhigh");
+        setup.next_request(3, "s", &json!({}), &spec, &hooks, &ctx);
+        assert!(hooks.reported_model.lock().unwrap().is_none());
+        assert_eq!(*hooks.acp_effort.lock().unwrap(), Some(AcpEffort {
+            sent: Some("xhigh".into()), reported: None,
+        }));
     }
 
     #[test]
@@ -6091,6 +6642,11 @@ while ($line = [Console]::ReadLine()) {
             &[PathBuf::from("D:\\workspace\\attachments\\s1")],
         )
         .unwrap();
+        assert_eq!(agy_spec.protocol, ProtocolMode::AgyAcpFull);
+        assert_eq!(agy_spec.resume_session_id.as_deref(), Some("conv-123"));
+        assert!(agy_spec.args.contains(&"--add-dir".to_string()));
+        let agy_spec = build_invocation(&agy_step, "p", &cfg, None, None, Some("conv-123"),
+             &[PathBuf::from("image.png")], &[PathBuf::from("attachments")]).unwrap();
         assert!(agy_spec.args.contains(&"--conversation".to_string()));
         assert!(agy_spec.args.contains(&"conv-123".to_string()));
         assert!(agy_spec.args.contains(&"--output-format".to_string()));
@@ -6174,6 +6730,53 @@ while ($line = [Console]::ReadLine()) {
     }
 
     #[test]
+    fn host_guard_protects_the_entire_task_and_defaults_to_no_arming() {
+        let header = build_dispatch_header(AgentKind::Gpt, &[AgentKind::Gpt]);
+        assert!(header.contains(&format!("harness.exe（PID {}）", std::process::id())));
+        assert!(header.contains("整个任务执行期间不得停止、重启或覆盖此宿主"));
+        assert!(header.contains("包括打包前结束旧版的操作"));
+        assert!(header.contains("未经明确授权，不得布防或安排延后操作宿主"));
+        assert!(header.contains("遇到冲突请说明并停止相关操作"));
+        assert!(!header.contains("承载。不得停止、重启或覆盖此宿主"));
+    }
+
+    #[test]
+    fn host_guard_and_explicit_arming_scope_reach_codex_together() {
+        let authorization = "明确授权现在启动任务外等待进程，整单 DONE 后按要求主动关窗。";
+        let task = crate::parser::parse_dispatch_body(
+            &format!("任务：切换版本\n步骤：\n1. GPT：布防\n要求：{authorization}"),
+            Some("T439"),
+            None,
+            "test",
+        )
+        .unwrap();
+        let step = &task.steps[0];
+        let cfg = AppConfig {
+            permission_mode: PermissionMode::FullControl,
+            ..AppConfig::default()
+        };
+        let dispatch = build_dispatch_prompt(&task, step, &[], &[AgentKind::Gpt], false);
+        let header = build_dispatch_header(step.agent, &[AgentKind::Gpt]);
+        assert!(header.contains("执行者和自动审批器适用同一授权范围"));
+        assert!(header.contains("仅当用户在本次任务中明确授权任务外等待布防时"));
+        assert!(header.contains("才可在任务执行期间启动独立等待进程"));
+        assert!(header.contains("启动等待进程本身不违反宿主保护"));
+        assert!(header.contains("仅可在整单任务结束后按授权范围和条件操作宿主"));
+        assert!(header.contains("包括明确授权的主动关窗"));
+        let prompt = compose_prompt_with_context("历史消息", &dispatch, "");
+        for resume in [None, Some("thread-abc")] {
+            let spec = build_invocation(step, &prompt, &cfg, None, None, resume, &[], &[]).unwrap();
+            if resume.is_none() {
+                assert!(spec.args.iter().any(|arg| arg == "--approve-for-me"));
+            }
+            assert_eq!(spec.args.last().map(String::as_str), Some("-"));
+            let input = spec.stdin_prompt.unwrap();
+            assert_eq!(input.matches(&header).count(), 1);
+            assert!(input.contains(&format!("要求：{authorization}")));
+        }
+    }
+
+    #[test]
     fn raw_prompt_has_no_injected_review_words() {
         let task = DispatchTask {
             task_id: "T001".to_string(),
@@ -6198,7 +6801,7 @@ while ($line = [Console]::ReadLine()) {
             takeover: None,
         };
         let step = mk_step(AgentKind::Gemini, None, EffortLevel::Low, None);
-        let p = build_raw_prompt(&task, &step, &[]);
+        let p = build_raw_prompt(&task, &step, &[], false);
         assert!(!p.contains("审查"));
         assert!(!p.contains("优化"));
         assert!(!p.contains("改进"));
@@ -7919,9 +8522,12 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-nostack","stat
         let pid_file = std::env::temp_dir().join(format!("harness_interrupt_child_{nanos}.pid"));
         let script = format!(
             r#"$child = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile","-NonInteractive","-Command","Start-Sleep -Seconds 60" -PassThru -WindowStyle Hidden
-Set-Content -Path '{}' -Value $child.Id
 Write-Output '{{"event":"init","conversation_id":"conv-int-1"}}'
+Write-Output '{{"event":"step_update","step_update":{{"step_index":1,"thinking_delta":"first "}}}}'
+Write-Output '{{"event":"step_update","step_update":{{"step_index":1,"thinking_delta":"tail  "}}}}'
+Write-Output '{{"event":"step_update","step_update":{{"step_index":2,"step_type":"agent_response","text_delta":"partial progress"}}}}'
 [Console]::Out.Flush()
+Set-Content -Path '{}' -Value $child.Id
 Start-Sleep -Seconds 60
 "#,
             pid_file.display()
@@ -7958,7 +8564,10 @@ Start-Sleep -Seconds 60
             token_for_trigger.cancel();
         });
 
+        let live = Arc::new(std::sync::Mutex::new(Vec::<ProcessEvent>::new()));
+        let captured = live.clone();
         let hooks = StepHooks {
+            on_event: Some(Arc::new(move |e| captured.lock().unwrap().push(e))),
             cancel_token: Some(cancel_token),
             ..StepHooks::default()
         };
@@ -7983,6 +8592,13 @@ Start-Sleep -Seconds 60
         .err()
         .expect("Interrupted step must return Err");
 
+        let finished: Vec<_> = live.lock().unwrap().iter()
+            .filter(|e| e.status == ProcessEventStatus::Done)
+            .map(|e| (e.thought_source, e.detail.clone())).collect();
+        assert_eq!(finished, vec![
+            (Some(ThoughtSource::NativeThought), Some("first tail  ".into())),
+            (Some(ThoughtSource::Commentary), Some("partial progress".into())),
+        ]);
         assert!(
             is_user_interrupted_error(&err),
             "Error must be recognized as user interrupted, got: {err}"
@@ -8136,16 +8752,16 @@ Start-Sleep -Seconds 60
         let high_gpt = mk_step(AgentKind::Gpt, Some("gpt-6.3-astra"), EffortLevel::High, Some("high"));
 
         // 1. Dispatch template injects ban ONLY for ultra
-        let p_ultra = build_raw_prompt(&task, &ultra_gpt, &[]);
+        let p_ultra = build_raw_prompt(&task, &ultra_gpt, &[], false);
         assert!(p_ultra.contains(ULTRA_SUBAGENT_BAN_NOTICE));
-        let p_high = build_raw_prompt(&task, &high_gpt, &[]);
+        let p_high = build_raw_prompt(&task, &high_gpt, &[], false);
         assert!(!p_high.contains(ULTRA_SUBAGENT_BAN_NOTICE));
 
         // 2. Local single-step chat also injects ban for ultra
         let mut local_task = task.clone();
         local_task.email_id = "local:T960".to_string();
-        assert!(build_raw_prompt(&local_task, &ultra_gpt, &[]).contains(ULTRA_SUBAGENT_BAN_NOTICE));
-        assert!(!build_raw_prompt(&local_task, &high_gpt, &[]).contains(ULTRA_SUBAGENT_BAN_NOTICE));
+        assert!(build_raw_prompt(&local_task, &ultra_gpt, &[], true).contains(ULTRA_SUBAGENT_BAN_NOTICE));
+        assert!(!build_raw_prompt(&local_task, &high_gpt, &[], true).contains(ULTRA_SUBAGENT_BAN_NOTICE));
 
         // 3. GPT FullControl exec & resume explicitly pass --disable multi_agent --disable multi_agent_v2
         let full_cfg = AppConfig {
@@ -8185,10 +8801,10 @@ Start-Sleep -Seconds 60
         assert!(has_cli_flag_pair(&spec_ds.args, "--disallowed-tools", "Agent,Task"));
         assert!(spec_ds.stdin_prompt.as_deref().unwrap().contains(ULTRA_SUBAGENT_BAN_NOTICE));
 
-        // 7. Gemini ultra injects ban in --print prompt
+        // 7. Gemini ultra keeps the ban in the ACP prompt
         let ultra_gem = mk_step(AgentKind::Gemini, Some("gemini-4-neon"), EffortLevel::Ultra, Some("ultra"));
         let spec_gem = build_invocation(&ultra_gem, "hello", &full_cfg, None, None, None, &[], &[]).unwrap();
-        assert!(spec_gem.args.iter().any(|a| a.starts_with("--print=") && a.contains(ULTRA_SUBAGENT_BAN_NOTICE)));
+        assert!(spec_gem.stdin_prompt.as_deref().unwrap().contains(ULTRA_SUBAGENT_BAN_NOTICE));
 
         // 8. Fail-closed validator rejects tampered ultra specs lacking CLI flag or prompt ban
         let mut bad_no_flag = spec_exec;
@@ -8198,5 +8814,190 @@ Start-Sleep -Seconds 60
         let mut bad_no_prompt = spec_app;
         bad_no_prompt.stdin_prompt = Some("plain prompt".to_string());
         assert!(validate_ultra_invocation_spec(&bad_no_prompt, AgentKind::Gpt).is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn agy_isdaemon_stream_silence_stays_alive_via_transcript_and_feeds_watchdog() {
+        use crate::watchdog::{WatchdogConfidence, WatchdogVerdict};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fake_home = std::env::temp_dir().join(format!("harness_agy_probe_{nanos}"));
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let wd = std::env::temp_dir();
+
+        // 1. Active run with stdout silence (IsDaemon stream cutoff): transcript.jsonl keeps growing
+        //    beyond idle_timeout, idle watchdog would fail with "15 秒超时" if ever called,
+        //    and periodic watchdog receives the bridged transcript steps.
+        let conv_alive = "conv-daemon-alive";
+        let t_alive_dir = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(conv_alive)
+            .join(".system_generated")
+            .join("logs");
+        let t_alive_dir_str = t_alive_dir.display().to_string();
+        let script_alive = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+Write-Output '{{"event":"init","conversation_id":"{conv_alive}"}}'
+[Console]::Out.Flush()
+New-Item -ItemType Directory -Force -Path '{t_alive_dir_str}' | Out-Null
+$t = Join-Path '{t_alive_dir_str}' 'transcript.jsonl'
+$enc = [System.Text.UTF8Encoding]::new($false)
+for ($i = 1; $i -le 10; $i++) {{
+    Start-Sleep -Milliseconds 450
+    $line = '{{"step_index":' + $i + ',"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"IsDaemon active progress step ' + $i + '"}}' + "`n"
+    [System.IO.File]::AppendAllText($t, $line, $enc)
+}}
+Write-Output '{{"event":"result","result":{{"conversation_id":"{conv_alive}","status":"SUCCESS","response":"DAEMON_ALIVE_OK"}}}}'
+"#
+        );
+        let mut envs_alive = HashMap::new();
+        envs_alive.insert("USERPROFILE".into(), fake_home.display().to_string());
+        let spec_alive = InvocationSpec {
+            args: vec!["-NoProfile".into(), "-Command".into(), script_alive],
+            envs: envs_alive.clone(),
+            stdin_prompt: None,
+            effective_model: None,
+            model_source: "默认模型",
+            effective_effort: "medium".into(),
+            resume_session_id: None,
+            image_paths: Vec::new(),
+            codex_output_file: None,
+            temp_context_file: None,
+            protocol: ProtocolMode::StreamCli,
+        };
+        let idle_calls = Arc::new(AtomicU64::new(0));
+        let periodic_snaps = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let idle_calls_c = idle_calls.clone();
+        let periodic_snaps_c = periodic_snaps.clone();
+        let hooks_alive = StepHooks {
+            watchdog_judge: Some(Arc::new(move |input: WatchdogInput| {
+                let idle_c = idle_calls_c.clone();
+                let snaps_c = periodic_snaps_c.clone();
+                Box::pin(async move {
+                    match input.trigger {
+                        WatchdogTriggerKind::Idle { .. } => {
+                            idle_c.fetch_add(1, Ordering::SeqCst);
+                            Err("Gemini 调用超时，15 秒超时".into())
+                        }
+                        WatchdogTriggerKind::Periodic => {
+                            snaps_c.lock().unwrap().push(input.trajectory_text);
+                            Ok(WatchdogDecision {
+                                verdict: WatchdogVerdict::Progressing,
+                                confidence: WatchdogConfidence::High,
+                                reason: "transcript 持续推进".into(),
+                            })
+                        }
+                    }
+                })
+            })),
+            ..StepHooks::default()
+        };
+        let policy_alive = StepTimeoutPolicy {
+            // Allow a loaded Windows host to start PowerShell, while 10 * 450ms (~4.5s)
+            // of stdout silence still exceeds idle_timeout (3s).
+            idle_timeout: Duration::from_secs(3),
+            idle_extend: Duration::from_secs(2),
+            max_idle_extensions: 2,
+            watchdog_interval: Duration::from_millis(1200),
+            max_duration: Duration::from_secs(30),
+            watchdog_enabled: true,
+            ..StepTimeoutPolicy::default()
+        };
+        let out = spawn_stream_cli(
+            1,
+            AgentKind::Gemini,
+            Path::new("powershell.exe"),
+            &spec_alive,
+            &wd,
+            &hooks_alive,
+            policy_alive,
+            WatchdogRunContext::new("IsDaemon active run".into()),
+        )
+        .await
+        .expect("active agy task writing transcript.jsonl during stdout silence must NOT be killed");
+        assert!(out.success);
+        assert_eq!(out.text, "DAEMON_ALIVE_OK");
+        assert_eq!(
+            idle_calls.load(Ordering::SeqCst),
+            0,
+            "idle watchdog must not trigger while transcript.jsonl keeps growing"
+        );
+        assert!(
+            periodic_snaps
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("IsDaemon active progress step")),
+            "periodic watchdog should receive bridged transcript steps: {:?}",
+            periodic_snaps.lock().unwrap()
+        );
+
+        // 2. Resumed conversation with pre-existing transcript.jsonl but NO new writes still times out.
+        let conv_stuck = "conv-daemon-stuck";
+        let t_stuck_dir = fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(conv_stuck)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&t_stuck_dir).unwrap();
+        std::fs::write(
+            t_stuck_dir.join("transcript.jsonl"),
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"old history\"}\n",
+        )
+        .unwrap();
+        let script_stuck = format!(
+            r#"
+Write-Output '{{"event":"init","conversation_id":"{conv_stuck}"}}'
+[Console]::Out.Flush()
+Start-Sleep -Seconds 30
+"#
+        );
+        let spec_stuck = InvocationSpec {
+            args: vec!["-NoProfile".into(), "-Command".into(), script_stuck],
+            envs: envs_alive,
+            stdin_prompt: None,
+            effective_model: None,
+            model_source: "默认模型",
+            effective_effort: "medium".into(),
+            resume_session_id: Some(conv_stuck.into()),
+            image_paths: Vec::new(),
+            codex_output_file: None,
+            temp_context_file: None,
+            protocol: ProtocolMode::StreamCli,
+        };
+        let policy_stuck = StepTimeoutPolicy {
+            idle_timeout: Duration::from_millis(600),
+            idle_extend: Duration::from_millis(400),
+            max_idle_extensions: 1,
+            watchdog_interval: Duration::from_secs(60),
+            max_duration: Duration::from_secs(30),
+            watchdog_enabled: false,
+            ..StepTimeoutPolicy::default()
+        };
+        let err = spawn_stream_cli(
+            1,
+            AgentKind::Gemini,
+            Path::new("powershell.exe"),
+            &spec_stuck,
+            &wd,
+            &StepHooks::default(),
+            policy_stuck,
+            WatchdogRunContext::new("truly stuck agy task".into()),
+        )
+        .await
+        .err()
+        .expect("truly silent agy task with no new transcript writes must still time out");
+        assert!(err.contains("执行超时"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&fake_home);
     }
 }
