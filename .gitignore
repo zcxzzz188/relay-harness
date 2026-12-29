@@ -4,6 +4,12 @@ dist/
 /dist-mobile/
 target/
 src-tauri/target/
+/src-tauri/gen/schemas/android-schema.json
+/src-tauri/gen/schemas/mobile-schema.json
+
+# Wrangler account cache, local databases and development bundles
+/.wrangler/
+/relay/.wrangler/
 
 # Local secrets & runtime config / state (NEVER commit)
 harness.config.json
