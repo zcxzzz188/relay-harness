@@ -1,7 +1,7 @@
 {
   "name": "harness",
   "private": true,
-  "version": "2.2.9",
+  "version": "2.2.13",
   "type": "module",
   "scripts": {
     "dev": "vite",
