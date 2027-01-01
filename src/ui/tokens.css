@@ -1,0 +1,104 @@
+/* Keep tokens on :root so portals under body inherit the same theme. */
+:root {
+  --ui-scheme: light;
+  --bg-canvas: #F5F6F8;
+  --bg-subtle: #EDF0F4;
+  --bg-surface: #FFFFFF;
+  --bg-hover: #E5EAF0;
+  --border-subtle: #E1E5EA;
+  --border-strong: #C1C9D2;
+  --text-primary: #1D2633;
+  --text-secondary: #485769;
+  --text-tertiary: #626D7A;
+  /* Tertiary on light subtle is only 4.70543:1. Reserve it for canvas and surface. */
+  --text-muted-on-subtle: var(--text-secondary);
+  --accent: #375578;
+  --accent-hover: #294560;
+  --accent-tint: #E5EDF5;
+  --text-on-accent: var(--bg-surface);
+  --status-ok: #2B6E52;
+  --status-ok-tint: #E9F4EE;
+  --status-warn: #A66315;
+  --status-warn-tint: #FBF2E3;
+  --status-danger: #B53E36;
+  --status-danger-tint: #FBECEB;
+  --member-gpt: #387062;
+  --member-gemini: #3B5B8C;
+  --member-muse: #626D7A;
+  --shadow-popup: 0 4px 16px rgb(28 27 24 / 8%);
+  --backdrop: rgb(28 27 24 / 32%);
+
+  --font-sans: "Inter", "PingFang SC", "Microsoft YaHei UI", "HarmonyOS Sans SC", system-ui, sans-serif;
+  --font-mono: ui-monospace, "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --font-title: 600 15px/1.4 var(--font-sans);
+  --font-section: 600 14px/1.4 var(--font-sans);
+  --font-body: 14.5px/1.72 var(--font-sans);
+  --font-control: 14px/1.4 var(--font-sans);
+  --font-detail: 13px/1.55 var(--font-sans);
+  --font-label: 12px/1.35 var(--font-sans);
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-sheet: 14px;
+  --radius-full: 9999px;
+  --target-size: 40px;
+  --focus-ring: 2px solid var(--accent);
+  --motion-popup: 130ms cubic-bezier(0.2, 0, 0, 1);
+  --motion-sheet: 180ms ease-out;
+  --motion-fold: 150ms ease-out;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ui-scheme: dark;
+    --bg-canvas: #14171C;
+    --bg-subtle: #1B2027;
+    --bg-surface: #20262E;
+    --bg-hover: #29303A;
+    --border-subtle: #303842;
+    --border-strong: #48525F;
+    --text-primary: #E7EBF0;
+    --text-secondary: #B7C1CE;
+    --text-tertiary: #949FAD;
+    --text-muted-on-subtle: var(--text-tertiary);
+    --accent: #95B4D6;
+    --accent-hover: #B5CAE1;
+    --accent-tint: #253446;
+    --text-on-accent: var(--bg-canvas);
+    --status-ok: #63B58E;
+    --status-ok-tint: #182B22;
+    --status-warn: #E0A04B;
+    --status-warn-tint: #302415;
+    --status-danger: #E06C65;
+    --status-danger-tint: #331B1A;
+    --member-gpt: #73B396;
+    --member-gemini: #7DA1D4;
+    --member-muse: #9A978E;
+    --shadow-popup: 0 8px 24px rgb(0 0 0 / 38%);
+    --backdrop: rgb(0 0 0 / 52%);
+  }
+}
+
+@media (pointer: coarse) {
+  :root {
+    --target-size: 44px;
+    --font-title: 600 16px/1.4 var(--font-sans);
+    --font-body: 15.5px/1.65 var(--font-sans);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-popup: 0s;
+    --motion-sheet: 0s;
+    --motion-fold: 0s;
+  }
+}

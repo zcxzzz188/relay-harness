@@ -23,7 +23,7 @@ use crate::mail;
 use crate::mobile_access::tasks::{clean as clean_mobile, Batch, Waiting};
 use crate::models::{
     AgentCapability, AgentKind, AgentModelSelection, AgentNativeSession, AppConfig, AppSnapshot,
-    Attachment, AttachmentUpload, ChatMessage, ChatSender, CompletedStepOutput, DispatchTask,
+    Attachment, AttachmentUpload, ChatMessage, ChatSender, CompletedStepOutput, ContextUsageAccuracy, ContextUsageSnapshot, DispatchTask,
     DoneSentRecord, EffortLevel, ExecutionMode, IncomingEmailAttachment, LiveStepRun,
     ModelSettingsPayload, PausedTaskState, PendingApproval, PendingDoneEmail, ProcessEvent,
     ProcessEventKind, ProcessEventStatus, Project, ReturnFilesSpec, ReviewVerdictRecord, SaveModelResult,
@@ -72,15 +72,63 @@ mod overhaul_tests {
     pub(super) fn incoming(id: u32,subject:&str,body:&str)->mail::RoutedDispatchEmail {
         let raw=format!("From: user@example.org\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}");
         let mut out=mail::PollOutcome::default();
-        mail::PollFilter::default().accept(1,id,raw.as_bytes(),&mut out).unwrap();
+        mail::PollFilter::default().decode_candidate(1,id,raw.as_bytes(),&mut out).unwrap();
         out.emails.remove(0)
     }
     async fn interpreted(input:mail::RoutedDispatchEmail,previous:Option<&Draft>,output:serde_json::Value)->Draft{
-        let result=MailDispatchCoordinator::interpret(input,previous,&[],"test",SemanticMode::Online,|_,_| async move{
+        let result=MailDispatchCoordinator::interpret(input,previous,&[],"test",SemanticMode::Online,|_,_| async {
             Ok(semantic_router::SemanticOutput{actual_model:None,content:output.to_string(),finish_reason:Some("stop".into())})
         }).await;
         match result.outcome{Outcome::Work(d)=>d,_=>panic!("expected work")}
     }
+
+    #[tokio::test]
+    async fn legacy_serial_mail_dispatch_and_takeover_retain_order_and_delivery() {
+        use serde_json::json;
+        let subject = "[HARNESS] T487 DISPATCH";
+        let plan = "任务：核对\n准入：GPT、Gemini\n执行方式：串行\n步骤：\n1. Gemini：核对正文，模型：gemini-4-neon，推理强度：high\n2. GPT：整理结果，模型：gpt-6.3-astra，推理强度：xhigh";
+        let takeover = "操作：接手\n接手步骤：2\n接手Agent：GPT\n模型：gpt-6.3-astra\n推理强度：high";
+        for mode in [SemanticMode::Disabled, SemanticMode::Online] {
+            for (body, action) in [(plan, "dispatch"), (plan.split_once('\n').unwrap().1, "dispatch"), (takeover, "takeover")] {
+                let body = format!("{body}\n发送方式：排队\n返回文件：\nD:\\harness\\result.md");
+                let mut invoked = false;
+                let parsed = MailDispatchCoordinator::interpret(incoming(1, subject, &body), None, &[], "test", mode, |_, _| {
+                    invoked = true;
+                    async move {
+                        Ok(semantic_router::SemanticOutput {
+                            actual_model: None, finish_reason: Some("stop".into()),
+                            content: json!({"action":action, "intent_note":"办理", "target":{"resolved":"T487"},
+                                "steps":[], "ignored_lines":[]}).to_string(),
+                        })
+                    }
+                }).await;
+                assert!(!invoked);
+                let d = match parsed.outcome {
+                    Outcome::Work(d) => d,
+                    Outcome::TechnicalUnavailable(error) => panic!("{mode:?} {action}: {error}"),
+                    Outcome::Notify(_) => panic!("{mode:?} {action}"),
+                };
+                assert!(d.pending_slot.is_none(), "{:?}", d.pending_issues);
+                let task = d.request.task;
+                assert_eq!(task.mode, ExecutionMode::Serial);
+                assert_eq!(task.send_mode, crate::models::MessageSendMode::Queue);
+                assert_eq!(task.reply_to, "user@example.org");
+                assert_eq!(task.return_files, Some(ReturnFilesSpec::Explicit(vec![r"D:\harness\result.md".into()])));
+                if action == "takeover" {
+                    let choice = d.request.takeover_request.unwrap();
+                    assert_eq!((choice.step_index, choice.agent), (Some(2), Some(AgentKind::Gpt)));
+                    assert_eq!(choice.model.as_deref(), Some("gpt-6.3-astra"));
+                    assert_eq!(choice.effort.as_deref(), Some("high"));
+                } else {
+                    let allowed = task.allowed_agents.unwrap();
+                    assert!(allowed.contains(&AgentKind::Gpt) && allowed.contains(&AgentKind::Gemini));
+                    assert_eq!(task.steps.iter().map(|s| (s.agent, s.requested_effort())).collect::<Vec<_>>(),
+                        [(AgentKind::Gemini, "high"), (AgentKind::Gpt, "xhigh")]);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn protocol_rejection_preserves_source_for_a_step_only_correction() {
         let first=incoming(1,"[HARNESS] T103 DISPATCH","操作：接手\n接手步骤：3\n接手Agent：GPT\n发送方式：排队");
@@ -171,7 +219,7 @@ mod overhaul_tests {
         task.reply_to = "sender@example.org".into();
         db.tasks.extend([stale, local, mail, outbox]);
         let checkpoint = mail_recovery::reserve(&mut db, &["<q0>".into(),"uid:1:1".into()],
-            queued, task, "等待".into(), None, |_| Ok(())).unwrap();
+            queued, task, "等待".into(), None, None, |_| Ok(())).unwrap();
         let path = std::env::temp_dir().join(format!("harness_old_mail_{}.json", std::process::id()));
         let mut raw = serde_json::json!(db);
         for r in raw["tasks"].as_array_mut().unwrap() {
@@ -338,6 +386,11 @@ mod overhaul_tests {
             duration_ms: None, timestamp: "t".into(),
         };
         LiveProgress::Event(event.clone()).apply(&mut run);
+        let usage = ContextUsageSnapshot::unknown(AgentKind::Gpt, "compacting");
+        let update = LiveProgress::ContextUsage(usage.clone());
+        update.apply(&mut run);
+        assert_eq!(serde_json::json!(update)["context_usage"]["accuracy"], "Unknown");
+        assert_eq!(run.context_usage, Some(usage));
         let tick = LiveProgress::Elapsed(5);
         tick.apply(&mut run);
         assert_eq!(serde_json::to_value(("r", tick)).unwrap(), serde_json::json!(["r", {"elapsed":5}]));
@@ -351,6 +404,49 @@ mod overhaul_tests {
         let payload = serde_json::to_value(("r", change)).unwrap();
         assert_eq!(payload[1]["event"]["status"], "Done");
         assert!(payload.to_string().len() < 256);
+    }
+
+    #[test]
+    fn window_exceeded_survives_attempt_estimate_and_failed_finish() {
+        let mut run: LiveStepRun = serde_json::from_value(serde_json::json!({
+            "run_id":"r","session_id":"s","task_id":"t","agent":"Gpt","step_index":1,
+            "label":"step","elapsed_secs":0
+        })).unwrap();
+        let initial = ContextUsageSnapshot::estimate(AgentKind::Gpt,"abcd",None);
+        LiveProgress::ContextUsage(initial.clone()).apply(&mut run);
+        let unknown = |reason| ContextUsageSnapshot::unknown(AgentKind::Gpt, reason);
+        assert_eq!(usage_with_estimate(unknown("retry"),Some(initial.clone()),&[]).used_tokens,Some(1));
+        assert_eq!(finished_usage(&run,true).reason_code.as_deref(),Some("incomplete"));
+        let exceeded = unknown("context_window_exceeded");
+        let update = usage_with_estimate(exceeded.clone(),Some(initial),&[]);
+        LiveProgress::ContextUsage(update).apply(&mut run);
+        assert_eq!(run.context_usage.as_ref(),Some(&exceeded));
+        assert_eq!(finished_usage(&run,true),exceeded);
+        assert_eq!(finished_usage(&run,false),exceeded);
+    }
+
+    #[test]
+    fn estimated_window_counts_replacements_once_and_yields_to_usage() {
+        let mut run: LiveStepRun = serde_json::from_value(serde_json::json!({
+            "run_id":"r","session_id":"s","task_id":"t","agent":"Gemini","step_index":1,
+            "label":"step","elapsed_secs":0
+        })).unwrap();
+        let usage = ContextUsageSnapshot::estimate(AgentKind::Gemini,"abcd中文",None);
+        LiveProgress::ContextUsage(usage).apply(&mut run);
+        let mut event: ProcessEvent = serde_json::from_value(serde_json::json!({
+            "id":"e","title":"test","kind":"Command","status":"Running","timestamp":"t"
+        })).unwrap();
+        for (text, n) in [("abcd",4),("中文中文",6),("中文中文",6)] {
+            event.detail = Some(text.into());
+            LiveProgress::Event(event.clone()).apply(&mut run);
+            assert_eq!(run.context_usage.as_ref().unwrap().used_tokens,Some(n));
+        }
+        let mut acp = crate::stream_parser::AcpWindow::default();
+        acp.update(&serde_json::json!({"used":500,"size":1000}));
+        LiveProgress::ContextUsage(acp.current("s")).apply(&mut run);
+        event.detail = Some("long".repeat(400));
+        LiveProgress::Event(event).apply(&mut run);
+        assert_eq!(run.context_usage.unwrap().used_tokens,Some(500));
     }
 
     #[test]
@@ -709,7 +805,7 @@ mod overhaul_tests {
         assert!(task.takeover.is_none());
         correspondence::route_steps(&mut task,&[AgentKind::Gpt],&caps).unwrap();
         let before=paused.task.steps.clone();
-        let mut req=dispatch_fallback::MailExecutionRequest{action:dispatch_fallback::MailBusinessAction::Followup,task,
+        let mut req=dispatch_fallback::MailExecutionRequest{sender:String::new(),title:None,max_rounds:None,action:dispatch_fallback::MailBusinessAction::Followup,task,
             independent_steps:true,chain_seen_ids:vec!["followup".into()],takeover_request:None,fallback_audit:None};
         correspondence::extend_resume(&mut paused,&mut req,&[AgentKind::Gpt,AgentKind::Gemini],&caps, false).unwrap();
         assert_eq!(&paused.task.steps[..2],&before);
@@ -1237,15 +1333,49 @@ pub struct AppController {
 #[serde(rename_all = "snake_case")]
 enum LiveProgress {
     Elapsed(u64),
+    ContextUsage(ContextUsageSnapshot),
     Event(ProcessEvent),
+}
+
+fn usage_with_estimate(mut usage: ContextUsageSnapshot, estimate: Option<ContextUsageSnapshot>,
+    events: &[ProcessEvent]) -> ContextUsageSnapshot {
+    if usage.accuracy == ContextUsageAccuracy::Unknown && usage.reason_code.as_deref() != Some("context_window_exceeded") {
+        if let Some(mut estimate) = estimate {
+            let added = events.iter().map(|e|
+                context::estimate_tokens(e.detail.as_deref().unwrap_or(&e.title)) as u64).sum::<u64>();
+            estimate.used_tokens = estimate.used_tokens.map(|n| n.saturating_add(added));
+            estimate.updated_at = now_str();
+            estimate.breakdown = usage.breakdown;
+            usage = estimate;
+        }
+    }
+    usage
+}
+
+fn finished_usage(run: &LiveStepRun, failed: bool) -> ContextUsageSnapshot {
+    run.context_usage.clone()
+        .filter(|usage| !failed || usage.reason_code.as_deref() == Some("context_window_exceeded"))
+        .unwrap_or_else(|| ContextUsageSnapshot::unknown(run.agent, "incomplete"))
 }
 
 impl LiveProgress {
     fn apply(&self, run: &mut LiveStepRun) {
         match self {
             Self::Elapsed(seconds) => run.elapsed_secs = *seconds,
+            Self::ContextUsage(usage) => run.context_usage = Some(usage.clone()),
             Self::Event(event) => {
-                if let Some(existing) = run.events.iter_mut().find(|e| e.id == event.id) {
+                let existing = run.events.iter_mut().find(|e| e.id == event.id);
+                if let Some(usage) = run.context_usage.as_mut()
+                    .filter(|u| u.accuracy == ContextUsageAccuracy::EstimatedLocal)
+                {
+                    // Deltas replace the same item. Count only the latest body, never
+                    // both the summary and the body or previous versions of a stream.
+                    let tokens = |e: &ProcessEvent| context::estimate_tokens(e.detail.as_deref().unwrap_or(&e.title)) as u64;
+                    let old = existing.as_deref().map_or(0, tokens);
+                    usage.used_tokens = Some(usage.used_tokens.unwrap_or(0).saturating_sub(old) + tokens(event));
+                    usage.updated_at = now_str();
+                }
+                if let Some(existing) = existing {
                     *existing = event.clone();
                 } else {
                     run.events.push(event.clone());
@@ -1492,6 +1622,7 @@ impl AppController {
         watchdog_enabled: Option<bool>,
         llm_parser_fallback_enabled: Option<bool>,
     ) -> Result<SaveModelResult, String> {
+        let was_enabled = router::get_llm_parser_fallback_enabled();
         let roles = router::save_model_and_router_settings(
             &selections,
             semantic_router.as_ref(),
@@ -1499,6 +1630,9 @@ impl AppController {
             llm_parser_fallback_enabled,
             revision,
         )?;
+        if !was_enabled && roles.llm_parser_fallback_enabled {
+            self.notify_poll.notify_one();
+        }
 
         let caps = {
             let guard = self.inner.lock().unwrap();
@@ -1572,7 +1706,24 @@ impl AppController {
                 guard.message_edits.get(&s.id).copied().unwrap_or(0),
             );
             summary.title = conversation_title(&s.title, s, main);
-            summary.active_loop = records.iter().find_map(|r| loop_mode::summary(r, s));
+            if summary.running_count == 0 && summary.queued_count == 0 {
+                summary.review_status = s.messages.iter().rev().find(|m| !m.is_status)
+                    .and_then(|m| {
+                        let review = m.turn_meta.as_ref()?.completed_review()?;
+                        let record = records.iter().find(|r| Some(&r.task_id) == m.task_id.as_ref())?;
+                        (record.status == TaskStatus::Completed).then(|| review.completion_label())
+                    });
+            }
+            // A failed save can overlay Interrupted in notice_view. Loop commands
+            // compare against the last committed checkpoint, including its status.
+            summary.active_loop = records.iter().find(|r| loop_mode::active(r)).and_then(|r| {
+                let task = if guard.execution_notices.contains_key(&r.task_id) {
+                    guard.persisted.tasks.iter().find(|t| t.task_id == r.task_id)?
+                } else {
+                    *r
+                };
+                loop_mode::summary(task, s)
+            });
             summary.route_key = guard.active_route(&s.id).map(|entry| entry.run_key.clone());
             summary.mobile_title = Some(mobile_conversation_title(&guard.config, s, main));
             summary.search_aliases.extend(records.iter().map(|t| t.task_id.clone()));
@@ -1609,14 +1760,19 @@ impl AppController {
 
     fn emit_progress(&self, run_id: &str, progress: LiveProgress) {
         let _delivery = self.live_delivery.lock().unwrap();
-        {
+        let estimate = {
             let mut guard = self.inner.lock().unwrap();
             let Some(run) = guard.live_runs.iter_mut().find(|r| r.run_id == run_id) else {
                 return;
             };
             progress.apply(run);
-        }
+            run.context_usage.as_ref().filter(|u| matches!(progress, LiveProgress::Event(_))
+                && u.accuracy == ContextUsageAccuracy::EstimatedLocal).cloned()
+        };
         let _ = self.app_handle.emit("harness:live-progress", (run_id, progress));
+        if let Some(usage) = estimate {
+            let _ = self.app_handle.emit("harness:live-progress", (run_id, LiveProgress::ContextUsage(usage)));
+        }
     }
 
     pub fn add_project(
@@ -2100,7 +2256,7 @@ impl AppController {
         &self,
         session_id: &str,
         agent: AgentKind,
-        native_id: String,
+        mut native: AgentNativeSession,
         last_synced_msg_id: Option<String>,
     ) {
         let mut guard = self.inner.lock().unwrap();
@@ -2110,13 +2266,8 @@ impl AppController {
             .iter_mut()
             .find(|s| s.id == session_id)
         {
-            session.native_sessions.insert(
-                agent.key_name().to_string(),
-                AgentNativeSession {
-                    session_id: native_id,
-                    last_synced_message_id: last_synced_msg_id,
-                },
-            );
+            native.last_synced_message_id = last_synced_msg_id;
+            session.native_sessions.insert(agent.key_name().to_string(), native);
             let _ = config::save_state(&guard.persisted);
         }
     }
@@ -2140,8 +2291,11 @@ impl AppController {
     pub(crate) fn send_user_chat(
         &self, request: Option<(&str, &str)>, turn: Turn,
     ) -> Result<SendMessageResult, String> {
-        let (target_session_id, launch) = {
+        let (target_session_id, launch, done) = {
             let mut g = self.inner.lock().unwrap();
+            let active = turn.chat_options.as_ref().and_then(|o|o.loop_action.as_ref())
+                .and_then(|_| g.persisted.tasks.iter().position(|r|
+                    r.session_id == turn.session_id && loop_mode::active(r)));
             let (sid, mut launch) = turn::accept(&mut g, request, turn, config::save_state)?;
             if let Some(job) = launch.as_mut().and_then(|l| l.loop_job.take()) {
                 if launch.as_ref().unwrap().options.loop_action.is_none() {
@@ -2157,8 +2311,13 @@ impl AppController {
                 let generation = Self::preempt_locked(&mut g, &sid);
                 (launch, generation, self.session_locks.acquire_urgent(&sid))
             });
-            (sid, scheduled)
+            let done = active.and_then(|i|g.persisted.tasks.get(i))
+                .and_then(|r| r.pending_done.clone().map(|p|(r.task_id.clone(),p)));
+            (sid, scheduled, done)
         };
+        if let Some((tid, mail)) = done {
+            self.spawn_done_sender(tid, mail, None);
+        }
         self.emit_snapshot();
         let Some((turn::Launch {
             content, mode, options: chat_options, allowed: allowed_agents,
@@ -2764,6 +2923,9 @@ impl AppController {
         {
             let mut guard = self.inner.lock().unwrap();
             let mut new_cfg = edit(&guard.config)?;
+            // Directory overrides are managed in harness.config.json, outside the settings forms.
+            new_cfg.attachments_dir.clone_from(&guard.config.attachments_dir);
+            new_cfg.cache_dir.clone_from(&guard.config.cache_dir);
             config::normalize_config(&mut new_cfg);
             config::save_config(&new_cfg)?;
             guard.config = new_cfg.clone();
@@ -2799,20 +2961,17 @@ impl AppController {
     }
 
     fn persist_done_sent_record(&self, record: DoneSentRecord, pending: &PendingDoneEmail) {
-        let canonical = config::canonical_done_task_id(&record.task_id);
         let mut guard = self.inner.lock().unwrap();
+        guard.persisted.register_done(record.clone());
         // A delayed receipt from a previous dispatch cannot replace the current marker.
         if !guard.persisted.tasks.iter().find(|r| r.task_id == record.task_id)
             .and_then(|r| r.pending_done.as_ref())
             .is_some_and(|current| same_delivery(current, pending))
         {
+            let _ = config::save_state(&guard.persisted);
             return;
         }
         let _ = config::write_done_sent_marker(&record);
-        guard
-            .persisted
-            .sent_done_tasks
-            .insert(canonical, record);
         let _ = config::save_state(&guard.persisted);
     }
 
@@ -2990,7 +3149,11 @@ impl AppController {
             rec.pending_done = None;
             rec.paused_state = None;
             rec.status = target_status;
-            rec.current_step = target_step_label;
+            rec.current_step = if rec.mode == ExecutionMode::Collab && target_status == TaskStatus::Completed {
+                format!("已完成（审查{}）", pending.review_conclusion)
+            } else {
+                target_step_label
+            };
         });
         let summary_text = if pending.summary.trim().is_empty() {
             extract_done_summary_from_body(&pending.body)
@@ -3163,6 +3326,7 @@ impl AppController {
                 &pending.body,
                 &pending.attachments,
                 pending.message_id.as_deref(),
+                pending.dispatch_email_id.as_deref(),
             )
             .await
             {
@@ -3272,28 +3436,19 @@ impl AppController {
         tauri::async_runtime::spawn(async move {
             // Failed originals stay unread by the deduplicator. A restart
             // reconstructs this conversation context in IMAP UID order.
-            let mut previous_config=None;
             let mut mail_offline = false;
             {
                 let g=controller.inner.lock().unwrap();
                 correspondence::cleanup(&g,&[]);
             }
             loop {
-                let (cfg,replay,mode)={
-                    let mut g=controller.inner.lock().unwrap();
-                    let mode=dispatch_fallback::SemanticMode::select(router::get_llm_parser_fallback_enabled());
-                    let replay = if previous_config == Some(dispatch_fallback::SemanticMode::Disabled)
-                        && mode == dispatch_fallback::SemanticMode::Online {
-                        semantic_router::resume_semantics();
-                        g.drain_blocked(None)
-                    } else {vec![]};
-                    previous_config=Some(mode);
-                    (g.config.clone(),replay,mode)
+                let mode = dispatch_fallback::SemanticMode::select(router::get_llm_parser_fallback_enabled());
+                let (cfg, skip_ids) = {
+                    let g = controller.inner.lock().unwrap();
+                    let mut filter = g.filter();
+                    filter.technical.clear();
+                    (g.config.clone(), filter)
                 };
-                if let Err(e)=controller.replay_mail(replay,mode).await {
-                    append_poller_log_lines(&[e]);
-                }
-                let skip_ids=controller.inner.lock().unwrap().filter();
 
                 let interval_secs = cfg.poll_interval_secs.max(5);
 
@@ -3325,20 +3480,8 @@ impl AppController {
                             if std::mem::take(&mut mail_offline) {
                                 controller.network_restored();
                             }
-                            let mut new_task_count = 0usize;
-                            let mut failed_count = 0usize;
-                            let mut warnings_to_log = outcome.warnings.clone();
-
-                            for email in outcome.emails {
-                                match controller.receive_mail(email,mode).await{
-                                    Ok(true)=>new_task_count+=1,
-                                    Ok(false)=>(),
-                                    Err(e)=>{failed_count+=1;warnings_to_log.push(e)}
-                                }
-                            }
-                            if let Err(e)=controller.inner.lock().unwrap().aliases(outcome.aliases,outcome.newly_seen_ids,config::save_state){
-                                warnings_to_log.push(e);
-                            }
+                            let (new_task_count, failed_count, warnings_to_log) =
+                                controller.receive_poll(outcome, mode).await;
                             if !warnings_to_log.is_empty() {
                                 append_poller_log_lines(&warnings_to_log);
                             }
@@ -3347,11 +3490,11 @@ impl AppController {
                                     "监听中（每 {} 秒）| {} 封邮件未受理，{}",
                                     interval_secs, failed_count, warnings_to_log.join("；")
                                 )
-                            } else if !outcome.warnings.is_empty() {
+                            } else if !warnings_to_log.is_empty() {
                                 format!(
                                     "监听中（每 {} 秒）| 警告: {}",
                                     interval_secs,
-                                    outcome.warnings.join("; ")
+                                    warnings_to_log.join("; ")
                                 )
                             } else if new_task_count > 0 {
                                 format!(
@@ -3492,6 +3635,7 @@ impl AppController {
         prior_review_exists: bool,
         local_gen: Option<u64>,
         local_chat: bool,
+        context_usage: &Mutex<HashMap<usize, ContextUsageSnapshot>>,
     ) -> Result<execution::StepReply, StepFailure> {
         let task = &checkpoint.task;
         #[cfg(test)]
@@ -3503,6 +3647,13 @@ impl AppController {
                 self.smoke_step(session_id, task, step, local_gen).await?;
             }
             let mut output = "dispatch-smoke-ok".to_owned();
+            #[cfg(windows)]
+            if matches!(step.instruction.as_str(), "cli-alive" | "pipe-open") {
+                let ctrl = self.clone();
+                let id = task.task_id.clone();
+                output = agent::terminal_fixture(step, Arc::new(move |line| ctrl.append_log(&id, line)))
+                    .await.expect("completed turn must not fail");
+            }
             if task.mode.paired() {
                 let prompt = agent::build_raw_prompt(task, step, previous_outputs, local_chat);
                 assert!(!prompt.contains(&task.task_id) && prompt.contains(&task.description));
@@ -3556,6 +3707,9 @@ impl AppController {
             });
         }
         let mut bound_step = step.clone();
+        if bound_step.model.as_deref().is_none_or(|m| m.trim().is_empty() || m == "默认模型") {
+            bound_step.model = turn::FieldDefaultsResolver(&[]).settings(step.agent, None, None, None).0;
+        }
         bind_step_report_paths(task, step, &mut bound_step.instruction);
         let step = &bound_step;
         match self
@@ -3575,6 +3729,7 @@ impl AppController {
                 prior_review_exists,
                 local_gen,
                 local_chat,
+                context_usage,
             )
             .await
         {
@@ -3585,6 +3740,7 @@ impl AppController {
                     || primary_fail.interrupted
                     || primary_fail.preempted
                     || agent::is_step_timeout_error(&primary_fail.error)
+                    || agent::is_recoverable_step_error(&primary_fail.error)
                     || task.mode == ExecutionMode::Loop && !self.inner.lock().unwrap().owns_loop_attempt(checkpoint)
                 {
                     return Err(primary_fail);
@@ -3646,6 +3802,7 @@ impl AppController {
                             prior_review_exists,
                             local_gen,
                             local_chat,
+                            context_usage,
                         )
                         .await
                     {
@@ -3699,6 +3856,7 @@ impl AppController {
         prior_review_exists: bool,
         local_gen: Option<u64>,
         local_chat: bool,
+        context_usage: &Mutex<HashMap<usize, ContextUsageSnapshot>>,
     ) -> Result<execution::StepReply, StepFailure> {
         let task = &checkpoint.task;
         let route_tag = if step.auto_routed { "（自动路由）" } else { "" };
@@ -3728,6 +3886,7 @@ impl AppController {
             let mut guard = self.inner.lock().unwrap();
             guard.live_runs.push(LiveStepRun {
                 target: None, turn_meta: None,
+                context_usage: Some(ContextUsageSnapshot::estimate(step.agent, &step.instruction, step.model.clone())),
                 run_id: run_id.clone(),
                 session_id: session_id.to_string(),
                 task_id: task.task_id.clone(),
@@ -3777,6 +3936,12 @@ impl AppController {
         } else {
             self.try_acquire_native_lease(session_id, step.agent)
         };
+        if lease_info.is_some() {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(session) = g.persisted.sessions.iter_mut().find(|s| s.id == session_id) {
+                session.invalidate_context(step.agent);
+            }
+        }
 
         // Resolve per-model token budget from user settings + model context window (configurable quota, default 50%, 300KB hard cap)
         let live_windows = {
@@ -3889,12 +4054,27 @@ impl AppController {
         let (quota_retry, previous_actions) = self.running_quota_retry(&task.task_id, step)
             .map_or((None, Vec::new()), |(wait, actions)| (Some(wait), actions));
         let saved_native = quota_retry.as_ref().and_then(|w| w.native_session_id.clone())
-            .map(|session_id| AgentNativeSession { session_id, last_synced_message_id: None });
+            .map(|session_id| AgentNativeSession { session_id, ..Default::default() });
         let existing_native_ref = if quota_retry.is_some() {
             // Another turn may have changed the session's current native thread while waiting.
             saved_native.as_ref()
         } else {
-            lease_info.as_ref().and_then(|(_, existing)| existing.as_ref())
+            let previous = lease_info.as_ref().and_then(|(_, existing)| existing.as_ref());
+            let compatible = previous.filter(|native| native_model_matches(
+                native, session_id, step, &self.inner.lock().unwrap().persisted.tasks,
+            ));
+            if compatible.is_none() && lease_info.is_some() && !full_ctx.history_block.is_empty() {
+                let mut notes = full_ctx.continuation_notes(history_snapshot, exclude_msg_id);
+                if previous.is_some() {
+                    notes.insert(0, "模型已更换或无法确认一致，已开启新线程续接，原对话记录已保留。".into());
+                }
+                if !notes.is_empty() {
+                    let note = notes.join(" ");
+                    self.append_log(&task.task_id, note.clone());
+                    self.append_session_message(session_id, ChatSender::Muse, note, Some(task.task_id.clone()), vec![], true);
+                }
+            }
+            compatible
         };
         let (resume_session_id, raw_delta_history_block, delta_missing) =
             resolve_resume_context_with_budget(
@@ -3939,6 +4119,13 @@ impl AppController {
             delta_history_block.push_str(&checkpoint);
         }
 
+        if checkpoint.failed_step_pos + 1 == pos && agent::is_recoverable_step_error(&checkpoint.failure_reason) {
+            let mut note = "\n\n上次执行中断，请核实已完成的操作并接续本步骤，避免重复执行。".to_owned();
+            for action in &checkpoint.partial_progress_summary { note.push_str(&format!("\n- {action}")); }
+            full_history_block.push_str(&note);
+            delta_history_block.push_str(&note);
+        }
+
         if force_fresh_session && quota_retry.is_none() && task.mode != ExecutionMode::Parallel && is_review_step(step) {
             self.append_log(
                 &task.task_id,
@@ -3954,7 +4141,7 @@ impl AppController {
             );
         }
 
-        if local_chat && task.mode.paired() {
+        if task.mode.paired() {
             let execution = (step.role == Some(StepRole::Review)).then(|| {
                 let g = self.inner.lock().unwrap();
                 let session = g.persisted.sessions.iter().find(|s| s.id == session_id)?;
@@ -4126,7 +4313,47 @@ impl AppController {
             config_ctrl.emit_live_runs();
         });
 
+        let usage_controller = self.clone();
+        let usage_run_id = run_id.clone();
+        let resume_base = exec_ctx.resume_session_id.as_ref().map(|id| {
+            let previous = history_snapshot.iter().rev().filter_map(|m| m.turn_meta.as_ref()?.context_usage.as_ref())
+                .find(|u| u.agent == ns_agent && !u.isolated && !u.stale_from_previous_turn
+                    && u.native_session_id.as_ref() == Some(id));
+            let tokens = previous.and_then(|u| u.used_tokens).unwrap_or_else(||
+                context::estimate_tokens(&exec_ctx.full_history_block).saturating_sub(
+                    context::estimate_tokens(&exec_ctx.delta_history_block)) as u64);
+            (id.clone(), tokens, previous.and_then(|u| u.limit_tokens))
+        });
+        let attempt_estimate = Mutex::new(None);
+        let attempt_start = previous_count.clone();
         let hooks = StepHooks {
+            on_context_usage: Some(Arc::new(move |mut usage| {
+                if usage.accuracy == ContextUsageAccuracy::EstimatedLocal {
+                    if let Some((_, tokens, limit)) = resume_base.as_ref().filter(|(id, _, _)|
+                        usage.native_session_id.as_ref() == Some(id))
+                    {
+                        usage.used_tokens = usage.used_tokens.map(|n| n.saturating_add(*tokens));
+                        usage.limit_tokens = *limit;
+                    }
+                    // Only use limits returned by the provider, never the budget table.
+                    if usage.limit_tokens.is_none() {
+                        usage.limit_tokens = usage.model.as_ref().and_then(|m| live_windows.as_ref()?.get(m))
+                            .filter(|&&n| n > 0).map(|&n| n as u64);
+                    }
+                    *attempt_estimate.lock().unwrap() = Some(usage.clone());
+                } else if usage.accuracy == ContextUsageAccuracy::Unknown {
+                    // A retry, compaction or rejected sample invalidates the provider
+                    // figure. Fall back to observable text from this attempt alone.
+                    let estimate = attempt_estimate.lock().unwrap().clone();
+                    let guard = usage_controller.inner.lock().unwrap();
+                    let Some(run) = guard.live_runs.iter().find(|r| r.run_id == usage_run_id) else { return };
+                    let start = attempt_start.load(Ordering::Relaxed) as usize;
+                    usage = usage_with_estimate(usage, estimate, run.events.get(start..).unwrap_or_default());
+                }
+                usage.isolated = !ns_has_lease;
+                usage_controller.emit_progress(&usage_run_id, LiveProgress::ContextUsage(usage));
+            })),
+            invocation_model: Default::default(),
             codex_account: None,
             reported_model:Default::default(),
             requested_effort: Some(step.requested_effort().to_owned()),
@@ -4178,7 +4405,20 @@ impl AppController {
                 .live_runs
                 .iter()
                 .find(|r| r.run_id == run_id)
-                .map(|r| r.events.clone())
+                .map(|r| {
+                    let mut usage = finished_usage(r, run_result.is_err());
+                    if usage.accuracy == ContextUsageAccuracy::EstimatedLocal {
+                        if let Ok(result) = &run_result {
+                            usage.native_session_id = result.native_session_id.as_ref().map(|s| s.session_id.clone());
+                            if !r.events.iter().any(|e| e.detail.as_deref() == Some(result.output.as_str())) {
+                                usage.used_tokens = usage.used_tokens.map(|n| n + context::estimate_tokens(&result.output) as u64);
+                            }
+                        }
+                    }
+                    usage.isolated = !ns_has_lease;
+                    context_usage.lock().unwrap().insert(step.index, usage);
+                    r.events.clone()
+                })
                 .unwrap_or_default()
         };
 
@@ -4207,7 +4447,7 @@ impl AppController {
                 let mut after_img_roots = context::workdir_snapshot_roots(workdir, is_project_wd);
                 after_img_roots.extend(context::agent_generated_image_dirs(
                     step.agent,
-                    res.native_session_id.as_deref(),
+                    res.native_session_id.as_ref().map(|n| n.session_id.as_str()),
                 ));
                 let discovered_images =
                     context::diff_new_or_modified_images(&before_img_snapshot, &after_img_roots);
@@ -4416,6 +4656,7 @@ fn done_marker_covers_dispatch(sent: &DoneSentRecord, email_id: Option<&str>) ->
 
 fn mail_states(inner: &SharedInner, mail: &mail::FailedDispatchEmail) -> Vec<dispatch_fallback::MailState> {
     let state = &inner.persisted;
+    let bound = inner.linked_task(mail);
     let ids: Vec<_> = mail::candidate_ids(&mail.subject)
         .chain(mail::candidate_ids(&mail.raw_body))
         .chain(std::iter::once(mail.task_id.as_str()))
@@ -4423,9 +4664,8 @@ fn mail_states(inner: &SharedInner, mail: &mail::FailedDispatchEmail) -> Vec<dis
     state
         .tasks
         .iter()
-        .filter(|r| ids.iter().any(|id| r.task_id.eq_ignore_ascii_case(id))
-            || mail.references.iter().any(|id| r.batches.iter().any(|b| b.owns(r.session_id.as_deref(), id))
-                || r.paused_state.as_ref().is_some_and(|p| p.task.email_id == *id)))
+        .filter(|r| bound.map_or_else(||ids.iter().any(|id| r.task_id.eq_ignore_ascii_case(id)),
+            |id| r.task_id == id))
         .map(|r| {
             use dispatch_fallback::MailStatus::*;
             let queued = mail_recovery::pending(r).is_some();
@@ -5564,9 +5804,7 @@ pub fn validate_attachment_path(raw_path: &str) -> Result<PathBuf, String> {
         return Err("附件文件不存在".to_string());
     }
     let canonical_target = fs::canonicalize(target).map_err(|e| format!("读取附件路径失败: {e}"))?;
-    let root = config::attachments_root_dir();
-    let canonical_root = fs::canonicalize(&root).map_err(|e| format!("附件根目录不存在: {e}"))?;
-    if !canonical_target.starts_with(&canonical_root) {
+    if !config::contains_attachment(&canonical_target, None) {
         return Err("无权访问附件目录之外的文件".to_string());
     }
     Ok(canonical_target)
@@ -6530,13 +6768,12 @@ pub fn record_done_sent_in(
     marker_dir: &Path,
     record: DoneSentRecord,
 ) -> Result<(), String> {
-    let base_id = config::canonical_done_task_id(&record.task_id);
     config::write_done_sent_marker_in(marker_dir, &record)?;
-    state.sent_done_tasks.insert(base_id, record);
+    state.register_done(record);
     Ok(())
 }
 
-fn extract_artifact_location(outputs: &[(usize, AgentKind, String)], workdir: &PathBuf) -> String {
+fn extract_artifact_location(outputs: &[(usize, AgentKind, String)], workdir: &Path) -> String {
     for (_, _, out) in outputs.iter().rev() {
         for line in out.lines() {
             let trimmed = line.trim();
@@ -6786,6 +7023,39 @@ pub fn resolve_resume_context(
         &[],
     );
     (sid, delta)
+}
+
+fn native_model_matches(
+    native: &AgentNativeSession,
+    session: &str,
+    step: &TaskStep,
+    tasks: &[TaskRecord],
+) -> bool {
+    // ACP can append an effort variant. For Codex, "-max" can be part of the model ID.
+    let normalize = if step.agent == AgentKind::Gemini {
+        collaboration::normalized
+    } else {
+        collaboration::concrete_model
+    };
+    let Some(target) = normalize(step.model.as_deref()) else { return false };
+    let mut request = native.requested_model.as_deref();
+    let mut report = native.reported_model.as_deref();
+    let legacy = request.is_none() && report.is_none() && !native.used_fallback_model;
+    if legacy {
+        let Some(id) = native.last_synced_message_id.as_deref() else { return false };
+        let Some((requested, reported)) = tasks.iter().find_map(|task| {
+            task.batches.iter().find_map(|batch| batch.native_models(task.mode, session, step.agent, id))
+        }) else { return false };
+        request = requested;
+        report = Some(reported);
+    }
+    let request = normalize(request);
+    let report = normalize(report);
+    // Only a new, non-fallback invocation can be identified by its request alone.
+    match report {
+        Some(actual) => actual == target && request.is_none_or(|name| name == target),
+        None => !legacy && !native.used_fallback_model && request == Some(target),
+    }
 }
 
 pub fn resolve_resume_context_with_budget(
@@ -7894,6 +8164,7 @@ mod tests {
         let saved_native = AgentNativeSession {
             session_id: "thread-gpt-t011".into(),
             last_synced_message_id: Some("m-1".into()),
+            ..Default::default()
         };
 
         // 1. Rule-based auto routing for "继续" routes back to GPT (most recent allowed agent)
@@ -7917,7 +8188,7 @@ mod tests {
         // 3. Even when last_synced_message_id is None, native session_id is still preserved for resume
         let native_no_anchor = AgentNativeSession {
             session_id: "conv-agy-1".into(),
-            last_synced_message_id: None,
+            ..Default::default()
         };
         let (resume_sid2, delta2) =
             resolve_resume_context(Some(&native_no_anchor), &history, Some("m-3"));
@@ -7946,7 +8217,7 @@ mod tests {
 
         // 1. Failed email with matching `会话：` routes directly into existing session
         let failed_match = mail::FailedDispatchEmail {
-            sender: String::new(), references: vec![], supplemented_ids: vec![], quotes: vec![],
+            sender: String::new(), in_reply_to: vec![], uncertain_origin: false, references: vec![], supplemented_ids: vec![], quotes: vec![],
             task_id: "T013".into(),
             subject: "[HARNESS] T013 DISPATCH".into(),
             error: "任务 T013 未解析到任何有效步骤".into(),
@@ -7991,7 +8262,7 @@ mod tests {
 
         // 2. Failed email with unknown/no session creates `<task_id> 派发失败` session
         let failed_orphan = mail::FailedDispatchEmail {
-            sender: String::new(), references: vec![], supplemented_ids: vec![], quotes: vec![],
+            sender: String::new(), in_reply_to: vec![], uncertain_origin: false, references: vec![], supplemented_ids: vec![], quotes: vec![],
             task_id: "T099".into(),
             subject: "[HARNESS] T099 DISPATCH".into(),
             error: "无法解析步骤".into(),
@@ -9271,7 +9542,7 @@ mod tests {
             &subject,
             &body,
             &[],
-            None,
+            None, None,
         )
         .unwrap();
         assert!(skipped.is_empty());

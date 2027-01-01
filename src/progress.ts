@@ -1,4 +1,4 @@
-import type { ActiveLoop, LoopAction, ChatMessage, LiveStepRun, ProcessEvent, Session } from "./types";
+import type { ActiveLoop, AgentKind, LoopAction, ChatMessage, ContextUsageSnapshot, LiveStepRun, ProcessEvent, Session } from "./types";
 
 export function loopActions(loop: ActiveLoop): [LoopAction, string][] {
   if (loop.queued) return [];
@@ -59,22 +59,52 @@ export function systemText(text: string, task?: string | null) {
     .replace(/^(任务编号|任务号)[：:]\s*(?:run_\d+_[0-9a-f]{8}|[TLP]\d+|M\d+(?:-\d+)?)\s*$/gm, "");
 }
 
+export function cleanReply(content: string) {
+  // Display only. Leave user messages, code examples and the stored reply intact.
+  let fence = "";
+  return content.split("\n").map(line => {
+    const marker = line.trimStart().match(/^(?:`{3,}|~~~)/)?.[0];
+    if (marker) fence = fence ? "" : marker;
+    if (fence || marker) return line;
+    const field = line.replace(/^[\s#>*•-]+/, "").replaceAll("**","").trim();
+    if (/^(?:执行信息|执行端信息|模型与推理强度)[：:]?$/.test(field) ||
+        /^(?:(?:本次(?:会话)?)?实际(?:执行)?模型(?:与实际生效档位)?|实际(?:生效)?(?:推理)?(?:档位|强度)|独立性待核实)(?:[：:]|（|$)/.test(field)) return "";
+    return line.replace(/(^|[。！？]\s*)(?:[-*•]\s*)?(?:本次(?:会话)?)?实际(?:执行)?模型(?:与|及|和|、)?(?:实际)?(?:生效)?(?:推理)?(?:档位|强度)?[：:\s]*(?:均为|为)?[“「]?执行端未提供[”」]?[。.]?/g, "$1")
+      .replace(/(^|[。！？]\s*)本次审查回报模型[：:][^。\n]+档位[：:][^。\n]+。?/g, "$1");
+  }).join("\n").trim();
+}
+
+function known(value?: string | null) {
+  const text = value?.trim();
+  return /^(?:unknown|默认|未提供|执行端未提供)$/i.test(text || "") ? "" : text;
+}
+
+// Older ACP streams include the entire audit line in the effort field.
+function reportedLevel(effort?: string | null) {
+  return known(effort?.split("实际档位").pop());
+}
+
+export function replyModel(meta: ChatMessage["turn_meta"], sender: ChatMessage["sender"]) {
+  const usage = meta?.context_usage;
+  const fromProvider = usage && usage.agent === sender && !usage.stale_from_previous_turn &&
+    (usage.accuracy === "ExactOfficial" || usage.accuracy === "UsageOnlyNoLimit") &&
+    ["codex_rollout","codex_app_server","agy_acp_usage_update"].includes(usage.source);
+  return modelLabel(known(meta?.reported_model) || (fromProvider ? usage.model : undefined),
+    reportedLevel(meta?.reported_effort) || meta?.mapped);
+}
+
+export function modelLabel(model?: string | null, effort?: string | null) {
+  const name = known(model)?.replace(/^(gpt|gemini)-(?=\d)/i, "")
+    .replace(/-(astra|neon)\b/gi, (_, word:string) => " " + word[0].toUpperCase() + word.slice(1).toLowerCase());
+  return [name, reportedLevel(effort)].filter(Boolean).join(" · ");
+}
+
 export function messageText(m: ChatMessage) {
   if (m.sender === "Me") return m.content;
-  // The card already renders this decision. Preserve the original in history and logs.
-  const review = m.turn_meta?.review;
-  if ((m.turn_meta?.mode === "Collab" || m.turn_meta?.mode === "Loop") && review && review.verdict !== "未明确") {
-    const body = m.content.trimEnd();
-    const start = body.lastIndexOf("\n") + 1;
-    try {
-      const last = JSON.parse(body.slice(start));
-      if (last?.verdict === review.verdict && last.reason === review.reason) {
-        return body.slice(0, start).trimEnd();
-      }
-    } catch { /* Keep a free-form or legacy reply intact. */ }
-  }
-  return m.sender === "Muse" || m.is_status || m.content.startsWith("任务 " + m.task_id + " 已暂停（等待接手）")
-    ? systemText(m.content, m.task_id) : m.content;
+  if (m.turn_meta?.review && m.turn_meta.review.verdict !== "未明确") return "";
+  const text = cleanReply(m.content);
+  return m.sender === "Muse" || m.is_status || text.startsWith("任务 " + m.task_id + " 已暂停（等待接手）")
+    ? systemText(text, m.task_id) : text;
 }
 
 export function eventLabel(event: ProcessEvent) {
@@ -84,20 +114,101 @@ export function eventLabel(event: ProcessEvent) {
   return source + " · " + event.summary_line;
 }
 
-export type LiveProgress = [string, { elapsed: number } | { event: ProcessEvent }];
+export function foldState(key: string, previous?: {key: string; open: boolean}) {
+  if (previous?.key === key) return previous;
+  try { return {key, open: sessionStorage.getItem(key) === "1"}; }
+  catch { return {key, open: false}; }
+}
+
+export function thoughtSections(events: ProcessEvent[]) {
+  const sections: {id: string; commands: boolean; events: ProcessEvent[]}[] = [];
+  for (const event of events) {
+    const commands = event.kind !== "Thinking" && event.kind !== "Watchdog";
+    const last = sections[sections.length - 1];
+    if (commands && last?.commands) last.events.push(event);
+    else sections.push({id:event.id, commands, events:[event]});
+  }
+  return sections;
+}
+
+export function commandSummary(event: ProcessEvent) {
+  return event.kind === "Command" ? event.title.replace(/^Ran command:?\s*/, "") || "命令" : eventLabel(event);
+}
+
+export function currentCommand(events: ProcessEvent[]) {
+  for (let i=events.length-1; i>=0; i--) {
+    const event = events[i];
+    if (event.status === "Running" && event.kind !== "Thinking" && event.kind !== "Watchdog")
+      return "正在运行 · " + commandSummary(event);
+  }
+}
+
+export function commandGroupLabel(events: ProcessEvent[]) {
+  const plugins = new Set<string>();
+  for (const event of events) {
+    if (event.kind !== "ToolCall") continue;
+    const name = /^Used (?:mcp__)?([^:\s]+?)(?:__|:|\s|$)/.exec(event.title)?.[1];
+    if (name) plugins.add(name);
+  }
+  const prefix = plugins.size ? "已使用 " + [...plugins].join("、") + " 插件" : "";
+  return prefix + "执行了 " + events.length + " 条命令";
+}
+
+export type LiveProgress = [string, { elapsed: number } | { event: ProcessEvent } | { context_usage: ContextUsageSnapshot }];
 
 export function applyProgress(runs: LiveStepRun[], [id, change]: LiveProgress): LiveStepRun[] {
   const index = runs.findIndex(run => run.run_id === id);
-  if (index < 0) return runs;
+  if (index < 0 || !change || typeof change !== "object") return runs;
   const run = runs[index];
   const next = runs.slice();
   if ("elapsed" in change) {
     next[index] = { ...run, elapsed_secs: change.elapsed };
-  } else {
+  } else if ("context_usage" in change) {
+    next[index] = { ...run, context_usage: change.context_usage };
+  } else if ("event" in change && change.event) {
     const events = run.events.slice();
     const pos = events.findIndex(event => event.id === change.event.id);
     events[pos < 0 ? events.length : pos] = change.event;
     next[index] = { ...run, events };
-  }
+  } else return runs;
   return next;
+}
+
+export type ContextEntry = {agent: AgentKind; usage?: ContextUsageSnapshot};
+
+export function contextView(allowed: AgentKind[], session: Session | null, messages: ChatMessage[], runs: LiveStepRun[]): ContextEntry[] {
+  const agents: AgentKind[] = ["Gpt","Gemini"];
+  return agents.filter(agent => allowed.includes(agent)).map(agent => {
+    const active = runs.filter(run => run.agent === agent);
+    if (active.length) return {agent, usage:active.length === 1 ? active[0].context_usage : undefined};
+    // A parallel or review session can have its own window outside the resident map.
+    for (let i=messages.length-1; i>=0; i--) {
+      const m = messages[i];
+      if (m.sender !== agent || m.is_status || m.is_queued || m.turn_meta?.superseded) continue;
+      const usage = m.turn_meta?.context_usage;
+      if (usage?.isolated) return {agent, usage};
+      break;
+    }
+    const usage = session?.context_usage?.[agent];
+    return {agent, usage:usage?.isolated ? undefined : usage};
+  });
+}
+
+function contextK(tokens: number) {
+  if (tokens > 0 && tokens < 100) return "<0.1K";
+  return Math.round(tokens / 100) / 10 + "K";
+}
+
+export function contextDisplay({agent, usage}: ContextEntry) {
+  const unknown = {percent:undefined, detail:"暂无数据"};
+  if (!usage || usage.agent !== agent || usage.stale_from_previous_turn || usage.compacted || usage.reason_code) return unknown;
+  const {accuracy, source, used_tokens:used, limit_tokens:limit} = usage;
+  if (agent === "Gpt" ? !["codex_rollout","codex_app_server"].includes(source) :
+      agent !== "Gemini" || source !== "agy_acp_usage_update") return unknown;
+  if (used == null || !Number.isSafeInteger(used) || used < 0) return unknown;
+  if (accuracy === "UsageOnlyNoLimit") return {percent:undefined, detail:contextK(used) + " / 上限暂无数据"};
+  if (accuracy !== "ExactOfficial" || !limit || !Number.isSafeInteger(limit) || limit < 0) return unknown;
+  const percent = used * 100 / limit;
+  const ratio = percent > 0 && percent < 1 ? "<1%" : Math.floor(percent) + "%";
+  return {percent, detail:ratio + " · " + contextK(used) + " / " + contextK(limit)};
 }

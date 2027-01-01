@@ -7,8 +7,20 @@ import android.os.Looper
 import org.json.JSONObject
 import kotlin.concurrent.thread
 
+// A running plugin owns the remote slot. The periodic job remains available
+// after process death, when there is no plugin to deliver heartbeat metadata.
+internal object HeartbeatAlerts {
+    @Volatile var active = false
+    fun canOpenRemote() = !active
+    fun deliver(foreground: Boolean, allowed: () -> Boolean, sync: () -> Unit) {
+        if (foreground || allowed()) sync()
+    }
+}
+
 // A background check never pairs, unlinks, writes a credential or submits a task.
 class AlertJob : JobService() {
+    private external fun clientHello(): String
+    internal fun backgroundLan(record: JSONObject) = DesktopLink(record, 1, clientHello())
     @Volatile private var active: JobParameters? = null
     @Volatile private var remote: RemotePair? = null
     @Volatile private var lan: DesktopLink? = null
@@ -22,8 +34,9 @@ class AlertJob : JobService() {
                 check(!Vault(this, candidate = true).exists())
                 val record = Vault(this).read()
                 check(active === params)
+                System.loadLibrary("harness_lib")
                 if (record.getInt("v") == 2) {
-                    System.loadLibrary("harness_lib")
+                    if (!HeartbeatAlerts.canOpenRemote()) return@runCatching null
                     val session = RemotePair()
                     remote = session
                     val url = record.getString("relay_url")
@@ -31,16 +44,18 @@ class AlertJob : JobService() {
                     val route = record.getJSONObject("grant").getString("route_ticket")
                     val (client, request) = relay.connection(route, session.receiveBy)
                     val bytes = session.run(client, request, 2, record.toString().toByteArray(),
-                        { active === params }, { _, _ -> }, { error("pairing disabled") },
+                        { active === params && HeartbeatAlerts.canOpenRemote() }, { _, _ -> }, { error("pairing disabled") },
                         { error("activation disabled") })
                     JSONObject(String(requireNotNull(bytes), Charsets.UTF_8))
                 } else {
-                    val link = DesktopLink(record, 1)
+                    val link = backgroundLan(record)
                     lan = link
                     check(active === params)
-                    val token = link.exchange(record)
-                    check(active === params)
-                    link.meta(token)
+                    try {
+                        val token = link.exchange(record)
+                        check(active === params)
+                        link.meta(token)
+                    } finally { link.close() }
                 }
             }
             Handler(Looper.getMainLooper()).post {

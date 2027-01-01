@@ -2,6 +2,37 @@ package com.harness.mobile
 
 import java.io.IOException
 
+// LAN headers time out after 8s. WSS already sends a transport ping every 15s.
+internal fun heartbeatDelay(state: String, retryAfter: Int, lan: Boolean): Long = when {
+    state == "limited" -> (retryAfter.takeIf { it > 0 } ?: 60) * 1000L
+    state != "online" -> 5_000L
+    lan -> 5_000L
+    else -> 20_000L
+}
+
+internal const val LAN_IDLE_SECONDS = 6L
+
+// Workspace chunks can contain writes. The JS bridge retries only commands
+// it knows are read-only, with a fresh operation key.
+internal fun retryableRead(action: String, operation: String?) =
+    action == "refresh" || action == "tasks" && operation in listOf(
+        "", "catalog", "receipt", "accounts", "models", "overview", "file"
+    )
+
+internal fun <T> lanRequest(reused: Boolean, read: Boolean, active: () -> Boolean,
+                           discard: () -> Unit, send: () -> T): T {
+    var retry = reused && read
+    while (true) {
+        try { return send() }
+        catch (e: IOException) {
+            if (e is LinkError) throw e
+            discard()
+            if (!retry || e is javax.net.ssl.SSLException || !active()) throw e
+            retry = false
+        }
+    }
+}
+
 internal class LinkError(val state: String, val retryAfter: Int = 0) : IOException()
 
 // A null result means unlink succeeded. Only an exchange can reject the device credential.

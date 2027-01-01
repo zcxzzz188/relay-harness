@@ -1,4 +1,6 @@
 {
+  "attachments_dir": null,
+  "cache_dir": null,
   "gmail_account": "you@gmail.com",
   "gmail_app_password": "xxxx xxxx xxxx xxxx",
   "deepseek_api_key": "",

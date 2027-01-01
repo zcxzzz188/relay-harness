@@ -90,5 +90,5 @@
     "model": "deepseek-flash"
   },
   "watchdog_enabled": true,
-  "llm_parser_fallback_enabled": true
+  "llm_parser_fallback_enabled": false
 }

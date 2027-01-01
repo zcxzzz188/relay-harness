@@ -92,7 +92,26 @@ async fn check_mobile_update(bridge: tauri::State<'_, Bridge>) -> Result<String,
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum AlertAction { Status, Enable, Disable, Read }
+enum AlertAction { Status, Take, Enable, Disable, Read }
+
+#[derive(Serialize, Deserialize)]
+struct AlertPause {
+    batch: String,
+    step: usize,
+    revision: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AlertTarget {
+    id: String,
+    scope: String,
+    kind: String,
+    token: String,
+    pause: Option<AlertPause>,
+    request: Option<String>,
+    message: Option<String>,
+    legacy: bool,
+}
 
 #[derive(Serialize, Deserialize)]
 struct AlertStatus {
@@ -100,7 +119,8 @@ struct AlertStatus {
     allowed: bool,
     count: usize,
     unread: Vec<String>,
-    target: Option<String>,
+    target: Option<AlertTarget>,
+    more: bool,
     scope: Option<String>,
 }
 
@@ -111,12 +131,19 @@ async fn task_notifications(
     action: AlertAction,
     id: Option<String>,
     scope: Option<String>,
+    kind: Option<String>,
+    token: Option<String>,
+    pause: Option<AlertPause>,
+    request: Option<String>,
+    message: Option<String>,
+    legacy: Option<bool>,
 ) -> Result<AlertStatus, String> {
     if window.label() != "main" {
         return Err("仅限手机主窗口".into());
     }
     bridge.0.run_mobile_plugin_async("notifications", serde_json::json!({
-        "action":action, "id":id, "scope":scope
+        "action":action, "id":id, "scope":scope, "kind":kind, "token":token,
+        "pause":pause, "request":request, "message":message, "legacy":legacy.unwrap_or(false)
     })).await.map_err(|_| "通知不可用".into())
 }
 

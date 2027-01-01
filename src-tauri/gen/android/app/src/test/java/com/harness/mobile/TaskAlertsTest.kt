@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TaskAlertsTest {
+    @Test fun desktopConnectionNoticeChangesOnLossAndReconnect() {
+        DesktopConnectionService.update(true)
+        assertEquals("已连接到桌面端", DesktopConnectionService.noticeTitle)
+        DesktopConnectionService.update(false)
+        assertEquals("请重新连接桌面端", DesktopConnectionService.noticeTitle)
+        DesktopConnectionService.update(true)
+        assertEquals("已连接到桌面端", DesktopConnectionService.noticeTitle)
+        DesktopConnectionService.update(false)
+    }
+
     @Test fun openRetainsRouteAfterReadAndHandlesMissingLegacyTarget() {
         assertNull(openTarget(null, null, "desk", false))
         assertEquals("id", openTarget("id", "desk", "desk", true))
@@ -14,10 +24,10 @@ class TaskAlertsTest {
 
     @Test fun resultTextAndLegacyTitles() {
         val (title, body) = alertText("takeover", "整理账单", "权限不足，请接手")
-        assertEquals("整理账单 · 等待接手", title)
+        assertEquals("整理账单", title)
         assertEquals("权限不足，请接手", body)
         val legacy = alertText("completed", null, null)
-        assertTrue(legacy.first.startsWith("Harness · "))
+        assertEquals("Harness", legacy.first)
         assertTrue(legacy.second.contains("已完成"))
     }
 

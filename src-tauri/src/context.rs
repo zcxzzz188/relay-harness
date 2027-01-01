@@ -206,6 +206,54 @@ pub struct BuiltContext {
     pub missing_critical_items: Vec<String>,
 }
 
+impl BuiltContext {
+    /// Describe only what survived the final history budget, excluding the
+    /// current upload and status messages just as the history builder does.
+    pub(crate) fn continuation_notes(&self, messages: &[ChatMessage], exclude: Option<&str>) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.compacted && self.compacted_count > 0 {
+            notes.push(format!("已开启新线程续接：较早 {} 条历史已按窗口预算压缩为摘要（完整记录仍在上方对话保留）。", self.compacted_count));
+        } else if !self.compacted && self.omitted_older {
+            notes.push("已开启新线程续接：单条历史过长，已省略中间部分。".into());
+        }
+        let mut references = false;
+        let mut omitted = false;
+        let mut checked = HashSet::new();
+        let paths: HashSet<_> = self.history_block
+            .lines().filter_map(|line| line.strip_prefix("- ")).collect();
+        for att in messages.iter().filter(|m| !m.is_status && !m.is_queued && Some(m.id.as_str()) != exclude)
+            .flat_map(|m| &m.attachments)
+        {
+            if !checked.insert(&att.file_path) { continue; }
+            let path = Path::new(&att.file_path);
+            if !path.is_file() {
+                notes.push(format!("历史附件「{}」本地原文件已缺失，仅保留记录引用（无法预览或重传）。", att.file_name));
+            } else if !att.is_image && is_inlineable_text_attachment(att) {
+                let header = format!("[文本附件：{}（路径：{}）]\n", att.file_name, att.file_path);
+                if self.history_block.contains(&header) {
+                    if !read_inline_text_file(path)
+                        .is_some_and(|text| self.history_block.contains(&(header + &text))) {
+                        references = true;
+                    }
+                    continue;
+                }
+            }
+            if !att.file_path.trim().is_empty() && (paths.contains(att.file_path.as_str())
+                || self.history_block.contains(&format_attachment_ref_only(att))) {
+                references = true;
+            } else {
+                omitted = true;
+            }
+        }
+        if omitted {
+            notes.push("部分历史附件未完整传入，路径也可能省略。需要查看原件时请重新附上。".into());
+        } else if references {
+            notes.push("已开启新线程续接：部分历史附件未重传原内容，仅向模型提供了路径引用；需要查看原件时请重新附上。".into());
+        }
+        notes
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AttachmentPromptBundle {
     pub prompt_text: String,
@@ -1301,6 +1349,7 @@ const MAX_SNAPSHOT_SCAN_ENTRIES: usize = 4000;
 /// Directories skipped when scanning project workspaces for newly created images.
 const SKIP_SCAN_DIRS: &[&str] = &[
     ".git",
+    ".work",
     "node_modules",
     "target",
     "dist",
@@ -1971,6 +2020,52 @@ mod tests {
     }
 
     #[test]
+    fn new_thread_distinguishes_full_text_path_missing_and_omitted_history() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut old = mk_msg("old", ChatSender::Me, "只看这些附件", false);
+        old.attachments.push(Attachment {
+            id:"a".into(), file_name:"Cargo.toml".into(), mime_type:"text/plain".into(),
+            file_path:root.join("Cargo.toml").display().to_string(), size_bytes:32,
+            is_image:false, source_paths:vec![],
+        });
+        let notes = |m: &ChatMessage| {
+            let history = std::slice::from_ref(m);
+            build_full_history_context(history, None).continuation_notes(history, None).join(" ")
+        };
+        assert!(notes(&old).is_empty());
+        old.attachments[0].is_image = true;
+        assert!(notes(&old).contains("仅向模型提供了路径引用"));
+        let template = old.attachments.pop().unwrap();
+        for n in 0..61 {
+            old.attachments.push(Attachment {
+                id:n.to_string(), file_name:format!("img-{n}.png"),
+                file_path:root.join(format!("missing-{n}.png")).display().to_string(),
+                ..template.clone()
+            });
+        }
+        let history = [old, mk_msg("new",ChatSender::Me,"新问题",false)];
+        let budget = ContextBudget { max_messages: 1, max_bytes: 32_000, ..Default::default() };
+        let ctx = build_full_history_context_with_budget(&history,None,&budget,&[]);
+        assert!(ctx.compacted && ctx.compacted_count == 1);
+        assert!(ctx.history_block.contains("missing-59.png") && !ctx.history_block.contains("missing-60.png"));
+        let text = ctx.continuation_notes(&history,None).join(" ");
+        assert!(text.contains("路径也可能省略") && !text.contains("仅向模型提供了路径引用"));
+        assert!(text.contains("img-0.png」本地原文件已缺失") && text.contains("较早 1 条"));
+        let current = build_full_history_context(&history,Some("old"));
+        assert!(current.continuation_notes(&history,Some("old")).is_empty());
+    }
+
+    #[test]
+    fn new_thread_single_long_message_does_not_claim_zero_messages_summarized() {
+        let history = [mk_msg("one",ChatSender::Me,&format!("开头{}结尾","字".repeat(6000)),false)];
+        let budget = ContextBudget { max_bytes: 4096, ..Default::default() };
+        let ctx = build_full_history_context_with_budget(&history,None,&budget,&[]);
+        assert!(ctx.history_block.contains("开头") && ctx.history_block.contains("结尾"));
+        let note = ctx.continuation_notes(&history,None).join(" ");
+        assert!(note.contains("单条历史过长，已省略中间部分") && !note.contains("0 条"));
+    }
+
+    #[test]
     fn context_respects_default_100_message_limit_and_compacts_older() {
         let mut msgs = Vec::new();
         for i in 1..=120 {
@@ -2279,6 +2374,9 @@ mod tests {
 
         // During step: a new image appears in subdirectory & another is mentioned only in process event
         let new_sub_img = sub_dir.join("kitten.png");
+        let scratch = proj_dir.join(".work").join("run");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("screen.png"), b"screen").unwrap();
         fs::write(&new_sub_img, b"\x89PNG\r\n\x1a\nkitten_bytes").unwrap();
         let ev_img = std::env::temp_dir().join(format!("harness_ev_cat_{nanos}.webp"));
         fs::write(&ev_img, b"RIFF\x00\x00\x00\x00WEBPfake").unwrap();

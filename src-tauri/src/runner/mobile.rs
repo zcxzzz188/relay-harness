@@ -461,7 +461,7 @@ fn valid_file(root: &Path, file: &str) -> bool {
     }
     false
 }
-fn model_allowed(m: &str) -> bool {
+pub(crate) fn model_allowed(m: &str) -> bool {
     !m.is_empty()
         && m.len() <= 128
         && !m.starts_with('-')
@@ -538,6 +538,8 @@ pub(crate) struct ChatOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) roles: Option<CollabRoles>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) custom_steps: Option<Vec<RoleChoice>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) max_rounds: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) loop_action: Option<loop_mode::Action>,
@@ -585,7 +587,16 @@ pub(super) fn session_participants(session: &Session) -> Vec<AgentKind> {
 }
 
 impl ChatOptions {
+    pub(super) fn custom(&self) -> bool {
+        self.mode == Some(ExecutionMode::Custom) || self.custom_steps.is_some()
+    }
+
     pub(super) fn validate(&mut self, g: &SharedInner, allowed: &[AgentKind], target: &str) -> Result<(), String> {
+        if self.custom() && (self.mode != Some(ExecutionMode::Custom) || target != "All"
+            || self.custom_steps.as_ref().is_none_or(Vec::is_empty)
+            || self.roles.is_some() || self.reverse || self.loop_action.is_some() || self.max_rounds.is_some()) {
+            return Err("自定义需要按顺序选择至少一个步骤".into());
+        }
         if self.reverse && (target != "All" || self.mode != Some(ExecutionMode::Serial) || chat_participants(allowed).len() != 2) {
             return Err("反向串行需要同时准入 GPT 和 Gemini".into());
         }
@@ -598,7 +609,8 @@ impl ChatOptions {
             return Err("所选成员未准入当前会话".into());
         }
         self.selections.retain(|a, _| allowed.contains(a));
-        let slots = self.roles.as_ref().into_iter().flat_map(|r| [&r.execute, &r.review]);
+        let slots = self.roles.as_ref().into_iter().flat_map(|r| [&r.execute, &r.review])
+            .chain(self.custom_steps.iter().flatten());
         if self.mode == Some(ExecutionMode::Loop) && !matches!(self.max_rounds, Some(3..=5)) {
             return Err("循环上限请选择 3、4 或 5 轮".into());
         }
@@ -636,7 +648,8 @@ impl ChatOptions {
     }
 
     pub(super) fn mode(&self, count: usize) -> ExecutionMode {
-        if self.roles.is_some() { self.mode.unwrap_or(ExecutionMode::Collab) }
+        if self.mode == Some(ExecutionMode::Custom) && self.custom_steps.is_some() { ExecutionMode::Custom }
+        else if self.roles.is_some() { self.mode.unwrap_or(ExecutionMode::Collab) }
         else if count > 1 { self.mode.unwrap_or(ExecutionMode::Parallel) } else { ExecutionMode::Serial }
     }
 
@@ -737,6 +750,7 @@ fn prepare_dispatch(
     req: Dispatch,
 ) -> Result<(String, String), String> {
     let mode = req.mode.unwrap_or(ExecutionMode::Serial);
+    if mode == ExecutionMode::Custom { return Err("请在对话里安排自定义步骤".into()); }
     if mode.paired() { return Err("请在对话里选择执行和审查模型".into()); }
     let session = match &req.session {
         Some(id) => Some(
@@ -2753,7 +2767,7 @@ mod tests {
             record.session_id = Some(sid.clone());
             let task = record.paused_state.take().unwrap().task;
             let error = mail_recovery::reserve(&mut g.persisted, &[], record, task, "mail".into(),
-                None, |_| panic!("invalid email persisted")).unwrap_err();
+                None, None, |_| panic!("invalid email persisted")).unwrap_err();
             assert!(error.contains("重新绑定"), "{error}");
             assert_eq!(original, serde_json::to_value(&g.persisted).unwrap());
             assert!(claim_saved(&mut g, &job, true, |_| Ok(())).is_none());
@@ -2830,7 +2844,7 @@ mod tests {
         record.session_id = Some(sid.clone());
         record.status = TaskStatus::Pending;
         let pending = mail_recovery::reserve(&mut g.persisted, &[], record, task,
-            "排队".into(), None, |_| Ok(())).unwrap();
+            "排队".into(), None, None, |_| Ok(())).unwrap();
         assert!(mail_recovery::pending(&g.persisted.tasks[0]).is_some());
         assert_eq!(g.persisted.tasks[0].batches[0].control.root.as_deref(), Some(source));
         let card = crate::mobile_access::tasks::desktop_session_batches(&g, &sid).remove(0);

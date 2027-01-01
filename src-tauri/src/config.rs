@@ -15,10 +15,43 @@ use crate::models::{
 pub const CONFIG_FILE_NAME: &str = "harness.config.json";
 pub const STATE_FILE_NAME: &str = "harness.state.json";
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MailBaseline {
+    pub account: String,
+    pub uid_validity: u32,
+    pub initial_max_uid: u32,
+    pub established_at: String,
+    #[serde(default)]
+    pub incomplete_uids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MailDisposition {
+    DeferredOffline,
+    LegacyUnverified,
+    DeferredTechnical,
+    DeferredQuota,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeferredMail {
+    pub disposition: MailDisposition,
+    pub account: String,
+    pub sender: String,
+    pub subject: String,
+    pub bound_key: String,
+    pub aliases: Vec<String>,
+    pub context_hash: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersistedState {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(crate) operations: HashMap<String, crate::runner::mobile::Receipt>,
+    #[serde(default)]
+    pub mail_baseline: Option<MailBaseline>,
+    #[serde(default)]
+    pub deferred_mail: HashMap<String, DeferredMail>,
     #[serde(default)]
     pub processed_email_ids: HashSet<String>,
     #[serde(default)]
@@ -113,8 +146,34 @@ pub(crate) fn task_writer(path: &Path) -> Result<fs::File, String> {
         })
 }
 
+fn storage_dir(env: &str, configured: Option<String>, default: &str) -> PathBuf {
+    std::env::var(env).ok().filter(|s| !s.trim().is_empty())
+        .or(configured).filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim()))
+        .unwrap_or_else(|| resolve_data_dir().join(default))
+}
+
 pub fn attachments_root_dir() -> PathBuf {
+    storage_dir("HARNESS_ATTACHMENTS_DIR", load_config().attachments_dir, "attachments")
+}
+
+pub fn cache_dir() -> PathBuf {
+    storage_dir("HARNESS_CACHE_DIR", load_config().cache_dir, "cache")
+}
+
+pub(crate) fn legacy_attachments_dir() -> PathBuf {
     resolve_data_dir().join("attachments")
+}
+
+// Check canonical files against the configured or original root, scoped to the
+// same session for mobile reply attachments.
+pub(crate) fn contains_attachment(path: &Path, session: Option<&str>) -> bool {
+    [attachments_root_dir(), legacy_attachments_dir()].into_iter().any(|mut root| {
+        if let Some(sid) = session {
+            root.push(sanitize_path_segment(sid));
+        }
+        root.canonicalize().is_ok_and(|dir| path.starts_with(dir))
+    })
 }
 
 pub fn session_attachments_dir(session_id: &str) -> PathBuf {
@@ -315,9 +374,65 @@ pub fn save_config_to(path: &Path, config: &AppConfig) -> Result<(), String> {
     fs::write(path, json).map_err(|e| format!("写入配置文件失败: {e}"))
 }
 
+impl PersistedState {
+    pub(crate) fn register_done(&mut self, record: DoneSentRecord) {
+        let base = canonical_done_task_id(&record.task_id);
+        // Keep the legacy key readable, and never overwrite a different dispatch.
+        let key = match self.sent_done_tasks.get(&base) {
+            Some(old) if old.dispatch_email_id != record.dispatch_email_id =>
+                format!("{}\0{}", base, record.dispatch_email_id.as_deref().unwrap_or("")),
+            _ => base,
+        };
+        self.sent_done_tasks.entry(key).or_insert(record);
+    }
+}
+
+// Only remove untouched, automatically generated holds. A reused session keeps
+// its user messages, task history and bindings, even when it has the same title.
+pub(crate) fn prune_ordinary_mail(state: &mut PersistedState) -> bool {
+    let ordinary: HashSet<_> = state.deferred_mail.iter()
+        .filter(|(id, m)| m.bound_key == **id
+            && crate::parser::parse_dispatch_subject(&m.subject).is_none()
+            && matches!(m.disposition, MailDisposition::LegacyUnverified | MailDisposition::DeferredOffline)
+            && !state.deferred_mail.iter().any(|(other, r)| other != *id && r.bound_key == **id))
+        .map(|(id, _)| id.clone()).collect();
+    if ordinary.is_empty() { return false; }
+    for session in &mut state.sessions {
+        session.messages.retain(|msg| {
+            msg.sender != crate::models::ChatSender::Muse || msg.task_id.is_some()
+                || !msg.attachments.is_empty() || !msg.process_events.is_empty() || msg.turn_meta.is_some()
+                || !state.mail_notices.iter().any(|n| ordinary.contains(&n.chain_key)
+                    && n.session_id == session.id && n.message_id == msg.id && n.summary == msg.content
+                    && n.summary.starts_with("邮件暂留 · 未执行 · "))
+        });
+    }
+    state.sessions.retain(|s| {
+        !s.messages.is_empty() || s.project_id.is_some() || s.last_execution.is_some()
+            || !s.native_sessions.is_empty() || s.running_count != 0 || s.queued_count != 0
+            || state.tasks.iter().any(|t| t.session_id.as_ref() == Some(&s.id))
+            || state.mail_notices.iter().any(|n| n.session_id == s.id && !ordinary.contains(&n.chain_key))
+            || !state.mail_notices.iter().any(|n| n.session_id == s.id && ordinary.contains(&n.chain_key)
+                && s.title == format!("{} · 待补邮件", n.task_label)
+                && s.mobile_title.as_ref().is_none_or(|title| title == &s.title))
+    });
+    state.mail_notices.retain(|n| !ordinary.contains(&n.chain_key));
+    state.deferred_mail.retain(|id, _| !ordinary.contains(id));
+    true
+}
+
 pub(crate) fn load_state_for_startup(writable: bool) -> (PersistedState, Option<String>) {
     let path = state_path();
-    let (state, changed) = recover_state_from(&path);
+    let (mut state, mut changed) = recover_state_from(&path);
+    if writable { changed |= prune_ordinary_mail(&mut state); }
+    // A successful SMTP receipt can reach disk just before the state save.
+    if let Ok(entries) = fs::read_dir(done_sent_markers_dir()) {
+        for entry in entries.flatten().filter(|e| e.path().extension().is_some_and(|v| v == "json")) {
+            if let Some(sent) = fs::read(entry.path()).ok()
+                .and_then(|bytes| serde_json::from_slice::<DoneSentRecord>(&bytes).ok()) {
+                state.register_done(sent);
+            }
+        }
+    }
     let error = if writable && changed {
         save_state_to(&path, &state).err().map(|e| format!("未能保存重启恢复状态，请核实进度。{e}"))
     } else {
@@ -494,6 +609,8 @@ mod tests {
             context_max_messages: 120,
             context_max_kb: 240,
             context_quota_percent: 35,
+            attachments_dir: Some("D:/attachments".into()),
+            cache_dir: Some("D:/cache".into()),
         };
         save_config_to(&path, &cfg).unwrap();
         let loaded = load_config_from(&path);
@@ -506,6 +623,8 @@ mod tests {
         assert_eq!(loaded.context_max_messages, 120);
         assert_eq!(loaded.context_max_kb, 240);
         assert_eq!(loaded.context_quota_percent, 35);
+        assert_eq!(loaded.attachments_dir, cfg.attachments_dir);
+        assert_eq!(loaded.cache_dir, cfg.cache_dir);
         let _ = fs::remove_file(&path);
     }
 
@@ -518,6 +637,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("harness_state_mig_{nanos}.json"));
 
         let legacy = PersistedState {
+            mail_baseline: None,
+            deferred_mail: HashMap::new(),
             settled_note_chains:HashMap::new(), mail_notices:vec![],
             cancelled_email_ids: Default::default(),
             operations: HashMap::new(),

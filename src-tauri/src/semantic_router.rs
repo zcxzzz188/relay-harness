@@ -253,31 +253,66 @@ impl SemanticOutput {
 
 fn channel_error(detail: &str) -> String {
     let lower = detail.to_lowercase();
-    let reason = if ["quota", "resource_exhausted", "resource exhausted", "usage limit", "rate limit", "429", "额度耗尽", "配额耗尽"]
-        .iter().any(|term| lower.contains(term)) {
+    let reason = if crate::codex_accounts::classify_quota_error(detail, chrono::Utc::now().timestamp()).is_some()
+        || ["quota_exceeded", "quota has been exhausted", "quota limit", "out of quota",
+        "quota is exhausted", "usage limit", "rate limit", "exceeded your quota"]
+        .iter().any(|term| lower.contains(term))
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| s == "429") {
         "额度耗尽或限流，请等待重置"
-    } else if lower.contains("timeout") || lower.contains("timed out") || lower.contains("超时") {
-        "调用超时"
-    } else {
+    } else if ["未找到 agy", "not logged in", "unauthenticated", "authentication required", "login required"]
+        .iter().any(|term| lower.contains(term)) {
         "订阅通道不可用"
+    } else {
+        return format!("Gemini 本次调用失败：{}", truncate_chars(detail, 180));
     };
-    format!("Gemini {reason}，已暂停语义调用。恢复后重新启用邮件语义理解。{}", truncate_chars(detail, 180))
+    format!("Gemini {reason}，已暂停语义调用。恢复后请关闭再开启所用功能（语义路由、执行监督或邮件语义理解）。{}", truncate_chars(detail, 180))
+}
+
+pub(crate) fn paused_error(reason: &str) -> bool {
+    reason.starts_with("Gemini ") && reason.contains("，已暂停语义调用。")
+}
+
+pub(crate) fn retryable(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    !paused_error(reason) && ["timeout", "timed out", "deadline exceeded", "超时", "截断", "unexpected eof", "eof while parsing", "finish_reason=length", "finish_reason=max_tokens"]
+        .iter().any(|term| lower.contains(term))
 }
 
 fn decode_agy(stdout: &str, stderr: &str, success: bool) -> Result<SemanticOutput, String> {
-    let parsed = serde_json::from_str::<serde_json::Value>(stdout).unwrap_or_default();
+    let parsed = serde_json::from_str::<serde_json::Value>(stdout)
+        .map_err(|e| channel_error(&format!("{stderr} {e} {stdout}")))?;
     let v = parsed.get("result").filter(|r| r.is_object()).unwrap_or(&parsed);
-    let status = v["status"].as_str();
+    let status = v["status"].as_str().or_else(|| parsed["status"].as_str());
     let text = v["response"].as_str().unwrap_or_default().trim();
-    if !success || status.is_some_and(|s| !s.eq_ignore_ascii_case("success")) || text.is_empty() {
-        let error = v.get("error").map(ToString::to_string).unwrap_or_default();
-        return Err(channel_error(&format!("{error} {stderr} {}", if text.is_empty() { stdout } else { text })));
+    if !success || !parsed["error"].is_null() || !v["error"].is_null()
+        || [v, &parsed].iter().any(|value| value["status"].as_str().is_some_and(|s| !s.eq_ignore_ascii_case("success"))) {
+        return Err(channel_error(&format!("{} {} {stderr} {stdout}", parsed["error"], v["error"])));
+    }
+    let mut finish = None;
+    for value in [v, &parsed] {
+        if let Some(f) = value["finish_reason"].as_str().or_else(|| value["finishReason"].as_str()) {
+            if !matches!(f.to_lowercase().as_str(), "stop" | "success" | "completed") {
+                return Err(channel_error(&format!("finish_reason={f} {stderr}")));
+            }
+            finish.get_or_insert(f);
+        }
+    }
+    if !text.contains('{') {
+        return Err(channel_error(&format!("{stderr} {text} 响应缺少 JSON")));
+    }
+    // A complete first object does not validate a second, possibly truncated answer.
+    let content = text.strip_prefix("```").and_then(|s| s.split_once('\n'))
+        .and_then(|(_, body)| body.strip_suffix("```")).unwrap_or(text).trim();
+    let json = serde_json::from_str::<serde_json::Value>(content)
+        .map_err(|e| channel_error(&format!("Gemini JSON 无效 {e}")))?;
+    if !json.is_object() {
+        return Err(channel_error("Gemini 响应不是 JSON 对象"));
     }
     let model = v.get("model").or_else(|| v.get("model_id")).and_then(|m| m.as_str());
     Ok(SemanticOutput {
         actual_model: model.map(str::to_owned),
-        finish_reason: v["finish_reason"].as_str().or(status).map(str::to_owned),
-        content: extract_json_object_slice(text).unwrap_or(text).to_owned(),
+        finish_reason: finish.or(status).map(str::to_owned),
+        content: content.to_owned(),
     })
 }
 
@@ -300,10 +335,16 @@ pub(crate) async fn call_gemini(sys: &str, user: &str, seconds: u64) -> Result<S
         let output = cmd.output().await.map_err(|e| channel_error(&format!("启动 agy 失败 {e}")))?;
         decode_agy(&String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr), output.status.success())
     };
-    let result = tokio::time::timeout(Duration::from_secs(seconds), attempt).await
-        .unwrap_or_else(|_| Err(channel_error(&format!("{seconds} 秒超时"))));
+    timed_call(Duration::from_secs(seconds), attempt).await
+}
+
+pub(crate) async fn timed_call(timeout: Duration, attempt: impl std::future::Future<Output=Result<SemanticOutput,String>>) -> Result<SemanticOutput,String> {
+    let result = tokio::time::timeout(timeout, attempt).await
+        .unwrap_or_else(|_| Err(channel_error(&format!("{timeout:?} 超时"))));
     if let Err(reason) = &result {
-        *PAUSED.lock().unwrap() = Some(reason.clone());
+        if paused_error(reason) {
+            *PAUSED.lock().unwrap() = Some(reason.clone());
+        }
     }
     result
 }
@@ -333,13 +374,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quota_and_transport_failure_pause_without_fallback() {
-        for (msg, reason) in [("RESOURCE_EXHAUSTED quota", "等待重置"), ("timeout", "超时"), ("not logged in", "不可用")] {
+    async fn m2_quota_pauses_but_timeout_is_transient() {
+        let error = timed_call(Duration::from_millis(10), std::future::pending()).await.unwrap_err();
+        assert!(retryable(&error) && pause_reason().is_none());
+        assert!(!paused_error(&channel_error("timeout")));
+        assert!(!paused_error(&channel_error("connection reset")));
+        for (msg, reason) in [("RESOURCE_EXHAUSTED quota", "等待重置"), ("You’ve reached your usage limit", "等待重置"),
+            ("quota_exhausted timeout", "等待重置"), ("You exceeded your current quota", "等待重置"),
+            ("not logged in", "不可用")] {
             let err = decode_agy(r#"{"status":"ERROR"}"#, msg, false).unwrap_err();
             assert!(err.contains(reason));
-            *PAUSED.lock().unwrap() = Some(err.clone());
+            assert!(!retryable(&err));
+            timed_call(Duration::from_secs(1), async { Err(err.clone()) }).await.unwrap_err();
             assert_eq!(call_gemini("", "", 1).await.unwrap_err(), err);
+            let mut roles = router::get_roles_config();
+            roles.llm_parser_fallback_enabled = false;
+            let mut next = roles.clone();
+            next.llm_parser_fallback_enabled = true;
+            router::replace_roles(&mut roles, &next);
+            assert!(pause_reason().is_none());
+            timed_call(Duration::from_secs(1), async { Err(err.clone()) }).await.unwrap_err();
+            router::replace_roles(&mut roles, &next);
+            assert_eq!(pause_reason().as_deref(), Some(err.as_str()));
             resume_semantics();
+            for chat in [true, false] {
+                roles.llm_parser_fallback_enabled = false;
+                roles.semantic_router.enabled = false;
+                roles.watchdog_enabled = false;
+                let mut next = roles.clone();
+                next.semantic_router.enabled = chat;
+                next.watchdog_enabled = !chat;
+                timed_call(Duration::from_secs(1), async { Err(err.clone()) }).await.unwrap_err();
+                router::replace_roles(&mut roles, &next);
+                let paused = pause_reason();
+                resume_semantics();
+                assert!(paused.is_none(), "chat={chat}");
+                assert!(!roles.llm_parser_fallback_enabled);
+            }
+            assert!(!err.contains("重新启用邮件语义理解"));
+        }
+    }
+
+    #[test]
+    fn m2_no_partial_or_conflicting_agy_result() {
+        for response in [r#"{"action":"notify"} {"action":"dispatch"}"#, "[{}]", "{} {"] {
+            let raw = serde_json::json!({"status":"success","response":response}).to_string();
+            assert!(decode_agy(&raw,"",true).is_err());
+        }
+        for raw in [r#"{"response":"{"}"#,
+            r#"{"finishReason":"MAX_TOKENS","result":{"response":"{}","finish_reason":"stop"}}"#] {
+            let error = decode_agy(raw,"",true).unwrap_err();
+            assert!(retryable(&error) && !paused_error(&error), "{error}");
         }
     }
 

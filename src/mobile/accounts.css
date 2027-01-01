@@ -1,14 +1,268 @@
+/* Shared by desktop settings, phone settings, and the phone quota overview. */
+.ag-settings-page.settings-page, .mobile-shell {
+  --canvas: var(--bg-canvas);
+  --surface: var(--bg-surface);
+  --soft: var(--bg-subtle);
+  --line: var(--border-subtle);
+  --ink: var(--text-primary);
+  --muted: var(--text-secondary);
+  --highlight: var(--accent);
+  color-scheme: var(--ui-scheme);
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+  font: var(--font-control);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.ag-main .ag-settings-page.settings-page {
+  padding: 0 clamp(16px, 3vw, 40px) var(--space-8);
+  scroll-padding-block: var(--space-4);
+}
+.settings-content { max-width: 720px; margin-inline: auto; }
+.settings-section { padding-block: var(--space-6); }
+.settings-section + .settings-section { border-top: 1px solid var(--border-subtle); }
+.settings-section :is(h2, h3) { margin: 0; font: var(--font-section); }
+.settings-section > h2 { margin-bottom: var(--space-3); }
+.settings-page .settings-section :is(p, .settings-hint) { margin: var(--space-2) 0; font: var(--font-detail); color: var(--text-secondary); }
+.settings-page .settings-section p:empty { margin: 0; }
+.settings-page .settings-section .settings-head p { margin-bottom: 0; }
+.settings-page .settings-section :is(p[role=alert], p.codex-account-error, .model-error),
+.mobile-shell main [role=alert] { color: var(--text-primary); border-inline-start: 3px solid var(--status-danger); padding-inline-start: var(--space-3); }
+.settings-head, .settings-actions, .settings-switch, .phone-row, .model-shortcuts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.settings-head, .settings-switch { justify-content: space-between; }
+.settings-switch { flex-wrap: nowrap; cursor: pointer; }
+.settings-switch .ui-switch { flex: none; }
+.settings-actions, .phone-row, .model-shortcuts { margin-top: var(--space-3); }
+.settings-head > .settings-actions { margin: 0; }
+.settings-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-block: var(--space-3);
+}
+.settings-field label { flex: 1 1 250px; }
+.settings-field input { flex: 1 1 320px; }
+.settings-field input[type=number] { flex: 0 0 100px; text-align: end; }
+.settings-mail summary, .mobile-shell summary {
+  min-height: var(--target-size);
+  padding-block: 10px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+/* Phone tools opt in. Base UI triggers keep their own layout and interaction states. */
+:is(.settings-page, :where(.ag-shell:has(.settings-page)) .ag-modal[aria-labelledby="update-title"]) button:not(.ui-control),
+.mobile-shell :is(button.tool-button, .control button):not(.ui-control) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: var(--target-size);
+  min-height: var(--target-size);
+  max-width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font: var(--font-control);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: none;
+  &:not(.ag-btn-primary, :disabled):hover {
+    background: var(--bg-hover);
+  }
+  &.ag-btn-primary:enabled {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-on-accent);
+  }
+  &.ag-btn-primary:enabled:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+  &:disabled {
+    color: var(--text-secondary);
+    background: var(--bg-subtle);
+    border-color: var(--border-subtle);
+    opacity: 1;
+    cursor: not-allowed;
+  }
+}
+:is(.settings-page, .mobile-shell, :where(.ag-shell:has(.settings-page)) .ag-modal[aria-labelledby="update-title"]) {
+  & :is(button, input, select, textarea, summary):not(.ui-control):focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: -3px;
+  }
+  & button.ag-btn-primary:enabled:focus-visible {
+    outline-color: var(--text-on-accent);
+  }
+}
+:is(.ag-settings-page.settings-page, .mobile-shell) :is(input:not([aria-hidden], [type=checkbox]), select, textarea) {
+  min-width: 0;
+  min-height: var(--target-size);
+  max-width: 100%;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: var(--font-control);
+  &:disabled {
+    color: var(--text-secondary);
+    background: var(--bg-subtle);
+    opacity: 1;
+  }
+}
+:is(.settings-page, .mobile-shell) :is(input, textarea)::placeholder { color: var(--text-secondary); opacity: 1; }
+.settings-page .ui-fold, .accounts .ui-fold { color: var(--accent); }
+.settings-page .ui-fold-panel { overflow-wrap: anywhere; }
+.settings-page .settings-section .phone-row > :is(input, select, .ui-select) { flex: 1 1 230px; }
+.settings-page .settings-section.phone-access fieldset { padding: 0; margin: 0; min-width: 0; border: 0; background: none; }
+.phone-access .phone-qr { margin-top: var(--space-4); text-align: center; }
+.phone-qr canvas { max-width: 100%; height: auto; image-rendering: pixelated; }
+.phone-devices, .phone-device { margin-top: var(--space-4); border-top: 1px solid var(--border-subtle); padding-top: var(--space-2); }
+
+/* Account rows and quota details */
+.account-list { margin: var(--space-4) 0 0; list-style: none; padding: 0; }
+.account-list + h2 { margin-top: var(--space-6); }
+.account-row { border-top: 1px solid var(--border-subtle); padding: var(--space-2) 0 var(--space-4); }
+.settings-page .account-row button.account-heading {
+  width: 100%;
+  justify-content: space-between;
+  text-align: start;
+  padding-inline: 0;
+  border: 0;
+}
+.settings-page .settings-actions button.settings-link {
+  margin-inline-start: auto;
+  padding-inline: var(--space-1);
+  color: var(--accent);
+  border: 0;
+}
+.account-state { flex: none; color: var(--text-secondary); font: var(--font-detail); }
+.account-state[data-status=available] { color: var(--accent); }
+.account-state::before, .tasks .phase::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-inline-end: 6px;
+  vertical-align: 2px;
+  background: currentColor;
+}
+.account-state[data-status=available]::before { background: var(--status-ok); }
+.account-state[data-status=exhausted]::before { background: var(--status-danger); }
+.usage-windows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: var(--space-4) var(--space-8);
+  margin-block: var(--space-2);
+}
+.usage-window { min-width: 0; font: var(--font-detail); }
+.usage-missing { color: var(--text-secondary); font: var(--font-detail); }
+.usage-line { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-3); }
+.usage-line > span { flex: 0 1 auto; }
+.usage-line strong { text-align: right; font-weight: 500; }
+.usage-window[data-tone] strong { font: 600 14px/1.45 var(--font-mono); }
+.usage-window .ui-progress-track { margin-top: var(--space-2); }
+.usage-window[data-tone=good] .ui-progress-fill { background: var(--status-ok); }
+.usage-window[data-tone=low] .ui-progress-fill { background: var(--status-warn); }
+.usage-window[data-tone=empty] .usage-line strong { color: var(--status-danger); }
+.usage-window small, .mobile-shell .usage-window small {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--text-secondary);
+  font: var(--font-label);
+  text-align: end;
+}
+.settings-dialog::backdrop { background: var(--backdrop); }
+.settings-dialog .settings-field { display: grid; grid-template-columns: minmax(0, 1fr); }
+.settings-dialog .account-management { padding-top: var(--space-4); border-top: 1px solid var(--border-subtle); font: var(--font-control); color: var(--text-primary); }
+.settings-dialog .account-management h3 { font: var(--font-section); }
+.settings-dialog .account-management .settings-actions { margin-bottom: var(--space-2); }
+.settings-dialog textarea { display: block; width: 100%; margin-top: var(--space-2); resize: vertical; }
+.ag-shell:has(.settings-page) .ag-modal[aria-labelledby="update-title"] {
+  color-scheme: var(--ui-scheme);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-popup);
+  font: var(--font-control);
+}
+.ag-shell:has(.settings-page) #update-title { font: var(--font-title); color: inherit; }
+.ag-shell:has(.settings-page) .ag-modal[aria-labelledby="update-title"] progress { width: 100%; height: 4px; accent-color: var(--accent); }
+
+/* Global permissions and model settings */
+.settings-page .settings-section button.permission-choice {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  justify-items: start;
+  width: 100%;
+  text-align: start;
+  border: 0;
+  padding-block: var(--space-3);
+}
+.permission-choice span { grid-column: 1; color: var(--text-secondary); font: var(--font-detail); }
+.permission-choice svg { grid-area: 1 / 2 / 3; }
+.settings-page button.permission-choice[aria-pressed=true], .settings-page .model-shortcuts button[aria-pressed=true] {
+  background: var(--accent-tint);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.settings-page :is(.permission-note, .roles-path, .model-loading, .slot-label, .cap-fallback-note, .save-msg) {
+  font: var(--font-detail);
+  color: var(--text-secondary);
+}
+.permission-note { margin-top: var(--space-3); }
+.permission-note ul { padding-inline-start: var(--space-5); margin-bottom: 0; }
+.permission-note code { font-family: var(--font-mono); }
+.settings-model { margin-block: var(--space-4); }
+.settings-model + .settings-model { border-top: 1px solid var(--border-subtle); padding-top: var(--space-5); }
+.model-pair { display: flex; align-items: start; gap: var(--space-3); flex-wrap: wrap; }
+.settings-agent { flex-basis: 80px; font: var(--font-section); padding-block: var(--space-1); }
+.settings-page .model-field, .settings-page .effort-field { flex: 1 1 150px; min-width: 0; max-width: none; }
+.settings-page .model-field { flex-grow: 2; }
+.settings-roles .ag-role-picker {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.settings-page .model-shortcuts button[aria-pressed] { font: var(--font-detail); padding-inline: var(--space-2); }
+.settings-page .router-config-block { border-color: var(--border-subtle); }
+.settings-page .router-config-title { color: var(--text-primary); font: var(--font-section); }
+.settings-page .router-config-head { align-items: center; gap: var(--space-1) var(--space-3); }
+.router-config-head .settings-switch { flex: 1 1 375px; flex-direction: row-reverse; color: var(--text-secondary); font: var(--font-detail); }
+.settings-page .model-warnings { color: var(--text-primary); background: var(--status-warn-tint); border: 0; border-inline-start: 3px solid var(--status-warn); }
+
+@media (max-width: 600px) {
+  .settings-section { padding-block: var(--space-4); }
+  .settings-field:has([type=number]) { flex-wrap: nowrap; }
+  .settings-field input[type=number] { flex-basis: 84px; }
+  .settings-agent { flex-basis: 100%; }
+  .settings-page .router-model-row :is(.model-field, .effort-field) { flex-basis: 100%; }
+  .settings-page .settings-actions button.settings-link { margin-inline-start: 0; }
+  .settings-page .settings-section :is(input:not([aria-hidden]), textarea, select) { font-size: 16px; }
+}
+
+/* Phone quota overview */
+.accounts .accounts-title { margin-top: var(--space-6); }
 .accounts .task-line h2 { margin: 0; }
-.accounts main .task-line button { width: auto; flex-shrink: 0; padding: 0 8px; }
-.accounts .buttons { display: flex; gap: 8px; }
-.accounts .usage { margin: 12px 0 16px; }
-.accounts .usage .task-line { margin: 10px 0 0; font-size: 14px; }
-.accounts .usage strong { display: block; margin-top: 16px; }
-.accounts progress { display: block; width: 100%; accent-color: #23559f; height: 12px; }
-.accounts article small { margin-top: 5px; font-size: 13px; }
-.accounts label { display: block; font-size: 14px; margin: 12px 0; }
-.accounts select { display: block; margin-top: 4px; }
-.accounts article button { width: 100%; }
-.accounts article [role=alert] { color: #9d2944; }
-.accounts article .buttons button:not(:disabled) { background: #e6effe; color: #194f9b; }
-.accounts article [role=alert] + .buttons button:first-child:not(:disabled) { background: #9d2944; color: white; }
+.accounts .task-line .tool-button { flex: none; }
+.accounts .settings-actions .tool-button { flex: 1; }
+.accounts .usage, .accounts .usage-group { margin-top: var(--space-3); }
+.accounts .usage-group + .usage-group { border-top: 1px solid var(--border-subtle); padding-top: var(--space-4); }
+.accounts article label { display: block; font: var(--font-control); margin-block: var(--space-3); }
+.accounts article select { display: block; margin-top: var(--space-1); }
+.accounts article > .tool-button { width: 100%; }

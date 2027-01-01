@@ -1,5 +1,7 @@
+import { ModelPicker } from "../ui/ModelPicker";
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { AlertDialog } from "../ui/primitives";
 import { displayTitle } from "../progress";
 import {
   takeoverLiveEfforts,
@@ -22,6 +24,7 @@ type Catalog = {
   notes?:Record<string,string>;
 };
 type Receipt = {state:string;reason:string;id:string;task:string;session?:string};
+export type CanLeave = (back?: boolean) => Promise<boolean>;
 type Line = {agent:string;model:string;effort:string;instruction:string};
 export type StepConfig = Partial<Line> & {pending?:boolean;requested?:string;supplement?:boolean};
 export type Approval={key:string;step:number;agent:string;tool:string;summary:string;detail:string};
@@ -97,7 +100,7 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
     project:string; session:string; allowed:string[]; title:string; requirements:string;
     attachments:AttachmentUpload[]; submitted:()=>void;
   };
-  canLeave:Ref<(back?:boolean)=>boolean>;
+  canLeave:Ref<CanLeave>;
   submitting?:{current:boolean};
   support:DispatchSupport & {workspace?:boolean;livePause?:boolean};instance:string;scope?:string;enabled:boolean;target?:Target;dispatch:boolean;open:(id:string,meta?:{sessionId?:string;task?:string})=>void;refresh:()=>void;disconnect:(c:Connection)=>void;
 }) {
@@ -158,9 +161,18 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
   function clearInputs(){
     setExpectedReturn("");setSessionName("");setCheckpoints("");setTitle("");setRequirements("");setFiles("");setUploads([]);setLines([empty]);
   }
+  const [discard,setDiscard]=useState(false);
+  const decisionRef=useRef<(ok:boolean)=>void>();
+  function finishDiscard(ok:boolean){
+    decisionRef.current?.(ok);
+    decisionRef.current=undefined;
+    setDiscard(false);
+  }
+  useEffect(()=>()=>decisionRef.current?.(false),[]);
   // Back unwinds the preview and the current operation before leaving the task.
-  useImperativeHandle(canLeave,()=> (back=false)=>{
+  useImperativeHandle(canLeave,()=> async (back=false)=>{
     if(lock.current) return false;
+    if(back && decisionRef.current){finishDiscard(false);return false}
     if(back && preview){setPreview(undefined);return false}
     const edited=lines.some(line=>line.model || line.effort || line.instruction);
     const dirty=dispatch
@@ -169,7 +181,14 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
         sessionName || expectedReturn || checkpoints || title!==initial?.title ||
         requirements!==initial?.requirements || uploads.length || files
       : verb && (edited || decision);
-    if(dirty && !window.confirm("离开会丢弃未提交的内容，确定离开？")) return false;
+    if(dirty){
+      decisionRef.current?.(false);
+      const allowed=await new Promise<boolean>(resolve=>{
+        decisionRef.current=resolve;
+        setDiscard(true);
+      });
+      if(!allowed)return false;
+    }
     if(back && verb){setVerb("");return false}
     return true;
   });
@@ -422,7 +441,7 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
     setInfo("");
     setPreview({operation:current,id,revision:dispatch?"":target?.revision||"",payload:JSON.stringify(body)});
   }
-  async function confirm(){
+  async function submitPreview(){
     if(!preview||blocked||lock.current||document.hidden||Date.now()<delay.current)return;
     if(!dispatch && (preview.id!==target?.id||preview.revision!==target?.revision||!target?.actions?.includes(preview.operation))){
       setInfo("任务已变化，请重新确认。");setPreview(undefined);return;
@@ -462,11 +481,6 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
         return;
       }
       const reply=await sendWhenIdle(()=>send<Receipt>({...preview,key}),{stopped:()=>document.hidden});
-      if (preview.operation === "takeover" && reply.state !== "busy") {
-        const receipt = reply.page?.data;
-        window.alert(receipt ? "接手反馈 · " + receipt.reason :
-          "未收到接手回执，请刷新任务核对状态，避免重复提交。");
-      }
       if(reply.page)handle(key,reply.page.data,true);
       else if(["busy","forbidden","revoked","limited","oversize","unpaired","incompatible"].includes(reply.state)||scope&&reply.state==="unauthorized"){
         if(!retryKey)remember(key);
@@ -476,7 +490,6 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
       }else if(scope)error(reply);
       else setInfo("未收到回执，将查询桌面，请勿重复提交。");
     }catch(err){
-      if(preview.operation==="takeover")window.alert("接手结果待核实，请恢复连接后查看任务回执。");
       if(err instanceof WorkspaceProtocolError){
         if(err.duringUpload&&!retryKey)remember(key);
         return;
@@ -493,6 +506,9 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
   const show=dispatch||!!target;
   const label=(v:string)=>v==="resume"&&target?.original?.pending?"继续接手":verbs[v];
   return <section className="control">
+    {discard && <AlertDialog open title="离开当前操作？" description="离开会丢弃未提交的内容。"
+      confirmLabel="放弃并离开" onConfirm={()=>finishDiscard(true)}
+      onOpenChange={open=>{if(!open)finishDiscard(false)}}/>}
     {info&&(!dispatch||!catalog)&&<div role="status">{info}</div>}
     {Object.keys(pending).length>0&&<p>正在核对 {Object.keys(pending).length} 条回执，不会自动重新提交。</p>}
     {show&&enabled&&!current&&target&&visibleActions(target.mode,target.actions??[],target.original?.pending)
@@ -532,9 +548,9 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
                 <input type="checkbox" disabled={!!existing || agents.length===1 && agents.includes(a)} checked={agents.includes(a)} onChange={e=>setAllowed(e.target.checked?[...allowed,a]:allowed.filter(v=>v!==a))}/>{name}
               </label>)}</div>
             </details>}
-            {extended&&<label>执行方式<select value={mode} onChange={e=>setMode(e.target.value)}>
-              <option value="Serial">串行 · 按步骤顺序执行</option><option value="Parallel">并发 · 独立步骤同时执行</option>
-            </select></label>}
+            {extended&&<label><input type="checkbox" checked={mode==="Parallel"}
+              onChange={e=>setMode(e.target.checked?"Parallel":"Serial")}/>同时执行（并发）</label>}
+            {!canUpload && !!initial?.attachments.length && <small>附件只留在本机草稿中，不会随本次发送上传。</small>}
             {attached.map((file,i)=><small key={i}>随消息发送 · {file.file_name}</small>)}
             <label>任务要求<textarea rows={2} value={requirements} onChange={e=>setRequirements(e.target.value)}/></label>
           </>}
@@ -548,17 +564,12 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
               <select aria-label="执行 Agent" value={agents.includes(line.agent)?line.agent:""} onChange={e=>update(i,{...line,agent:e.target.value,model:"",effort:""})}>
                 <option value="" disabled>选择 Agent</option>{agents.map(a=><option key={a} value={a}>{names[a]}</option>)}
               </select>
-              {dispatch&&dispatchFields ? <><input aria-label="模型" list={"models-"+i} value={line.model} placeholder={model?.model||"输入或选择列表中的模型"}
-                onChange={e=>update(i,{...line,model:e.target.value,effort:""})}/>
-                <datalist id={"models-"+i}>{catalog.models.filter(m=>m.agent===line.agent).map(m=><option key={m.model} value={m.model}/>)}</datalist></> :
-              <select aria-label="模型" value={model?.model||""} onChange={e=>update(i,{...line,model:e.target.value,effort:""})}>
-                {catalog.models.filter(m=>m.agent===line.agent).map(m=><option key={m.model}>{m.model}</option>)}
-              </select>}
+              <ModelPicker label="模型" models={catalog.models.filter(m=>m.agent===line.agent).map(m=>m.model)}
+                model={line.model || model?.model} effort={line.effort} custom={!!(dispatch && dispatchFields)}
+                efforts={value => levels.filter(e=>modelFor({...line,model:value})?.efforts[e])}
+                mapped={(value,level) => modelFor({...line,model:value})?.efforts[level]}
+                onChange={(model,effort) => update(i,{...line, model, effort})}/>
               {!model&&<p role="alert">当前列表中未找到该模型，请刷新模型或重新选择。</p>}
-              <select aria-label="推理档位" disabled={!model} value={line.effort} onChange={e=>update(i,{...line,effort:e.target.value})}>
-                <option value="">按本步难度选择推理档位</option>
-                {levels.filter(e=>model?.efforts[e]).map(e=><option key={e} value={e}>{e}{model?.efforts[e]!==e?" → "+model?.efforts[e]:""}</option>)}
-              </select>
               <textarea aria-label="指令" rows={3} placeholder={dispatch?"步骤指令":"输入要发给 Agent 的内容"} value={line.instruction} onChange={e=>update(i,{...line,instruction:e.target.value})}/>
               {!preview&&lines.length>1&&<button className="back" onClick={()=>setLines(lines.filter((_,j)=>i!==j))}>删除本步</button>}
             </div>
@@ -584,25 +595,16 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
               <select aria-label="执行 Agent" value={agents.includes(line.agent)?line.agent:""} onChange={e=>update(i,{...line,agent:e.target.value,model:"",effort:""})}>
                 <option value="" disabled>选择 Agent</option>{agents.map(a=><option key={a} value={a}>{names[a]}</option>)}
               </select>
-              <select aria-label="模型" value={line.model} onChange={e=>update(i,{...line,model:e.target.value,effort:""})}>
-                <option value="">沿用原模型或新 Agent 默认值{origModel||defaultModel?`（${origModel||defaultModel}）`:""}</option>
-                {origModel&&!liveModels.includes(origModel)&&<option value={origModel}>{origModel}（原配置）</option>}
-                {line.model&&line.model!==origModel&&!liveModels.includes(line.model)&&<option value={line.model}>{line.model}</option>}
-                {liveModels.map(m=><option key={m} value={m}>{m}</option>)}
-                {takeoverQuery.status!=="loading"&&liveModels.length===0&&<option value="__takeover_empty__" disabled>暂未查到实时可用模型，请点击刷新</option>}
-              </select>
-              <select aria-label="推理档位" value={line.effort} onChange={e=>update(i,{...line,effort:e.target.value})}>
-                <option value="">沿用原档位或默认值</option>
-                {line.effort&&!liveEfforts.includes(line.effort)&&<option value={line.effort}>{line.effort}（原配置）</option>}
-                {liveEfforts.map(e=><option key={e} value={e}>{e}</option>)}
-              </select>
+              <ModelPicker label="接手模型" models={liveModels} model={line.model} effort={line.effort}
+                defaultModel={origModel || defaultModel} efforts={value=>takeoverLiveEfforts(cap,value)}
+                onChange={(model,effort) => update(i,{...line,model,effort})}/>
               {takeoverQuery.status!=="loading"&&liveModels.length>0&&effectiveModel&&liveEfforts.length===0&&
                 <p className="takeover-status" role="status">未查到模型 {effectiveModel} 的可用推理强度，请在上方选择实时模型或刷新。</p>}
               <textarea aria-label="指令" rows={3} placeholder="补充指令（可选）" value={line.instruction} onChange={e=>update(i,{...line,instruction:e.target.value})}/>
             </div>
           })}
           {dispatch&&<>
-            {!preview&&<button onClick={()=>setLines([...lines,{...empty,agent:agents[0]||"Gpt"}])}>添加{mode==="Parallel"?"并发":"串行"}步骤</button>}
+            {!preview&&<button onClick={()=>setLines([...lines,{...empty,agent:agents[0]||"Gpt"}])}>添加步骤</button>}
             <details>
               <summary>标题、附件与返回选项</summary>
               <label>标题<input value={title} placeholder="默认取任务要求首行前 20 字" maxLength={120} onChange={e=>setTitle(e.target.value)}/></label>
@@ -619,13 +621,13 @@ export function Control({support,instance,scope,enabled,target,detailId,dispatch
         {current==="pause"&&<p>{target?.status==="running"?target.mode==="并发"?"暂停未完成的并发步骤，继续时将从这些步骤重新执行。":pauseLive?"暂停当前步骤并保留进度，接手时从这一步继续。":"当前步骤继续执行。若已是末步，将按实际结果结束。":target?.status==="quota"?"停止自动恢复，保留原步骤。":"停止排队，继续时重新入队。"}</p>}
         {target&&(current==="resume"||current==="takeover")&&<p>{target.original?.pending?"待接手配置":"原配置"} · {protocolLabel(names,target.original?.agent||"")} {target.original?.model} {target.original?.requested&&target.original.requested+" → "}{target.original?.effort}{target.original?.supplement&&" · 含补充指令"}。{target.original?.pending&&current==="takeover"&&"重新接手将替换这份配置和补充指令。"}请先核对已产生的操作，重试可能重复产生影响。</p>}
         {preview&&<><p>请核对以上内容，确认后将由桌面执行。</p>
-          {dispatch&&<pre>{[mode==="Parallel"?"并发":"串行",existing?.name||dispatchFields&&sessionName||dispatchTitle,agents.join(" / "),dispatchTitle,requirements,...(dispatchFields?[checkpoints,expectedReturn]:[]),...lines.map((l,i)=>(i+1)+". "+names[l.agent]+" · "+selectedModel(l)+" · "+l.effort+" → "+(selectedModel(l)===modelFor(l)?.model?modelFor(l)?.efforts[l.effort]:"按桌面能力映射")+"\n"+l.instruction),...attached.map(f=>f.file_name),...uploads.map(f=>f.name),files].join("\n")}</pre>}
+          {dispatch&&<pre>{[mode==="Parallel"?"同时执行":"按顺序执行",existing?.name||dispatchFields&&sessionName||dispatchTitle,agents.join(" / "),dispatchTitle,requirements,...(dispatchFields?[checkpoints,expectedReturn]:[]),...lines.map((l,i)=>(i+1)+". "+names[l.agent]+" · "+selectedModel(l)+" · "+l.effort+" → "+(selectedModel(l)===modelFor(l)?.model?modelFor(l)?.efforts[l.effort]:"按桌面能力映射")+"\n"+l.instruction),...attached.map(f=>f.file_name),...uploads.map(f=>f.name),files].join("\n")}</pre>}
         </>}
         {dispatch&&info&&<div role="status">{info}</div>}
         <div className="control-actions" ref={actionsRef}>
           {!preview&&current==="resume"&&target&&canReplaceTakeover(target.mode,target.actions??[],target.original?.pending)&&
             <button className="back" disabled={blocked} onClick={()=>{setInfo("");setVerb("takeover")}}>修改接手配置</button>}
-          {preview?<><button disabled={blocked} onClick={confirm}>确认{label(current)}</button>
+          {preview?<><button disabled={blocked} onClick={submitPreview}>确认{label(current)}</button>
           <button className="back" disabled={busy} onClick={()=>setPreview(undefined)}>返回修改</button></>:
           <button disabled={blocked||(compose&&refreshCatalog)} onClick={review}>预览{label(current)}</button>}
         {!dispatch&&!busy&&<button className="back" onClick={()=>{setVerb("");setPreview(undefined)}}>取消</button>}

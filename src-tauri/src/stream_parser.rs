@@ -5,7 +5,324 @@ use std::time::Instant;
 use chrono::Local;
 use serde_json::Value;
 
-use crate::models::{ProcessEvent, ProcessEventKind, ProcessEventStatus, ThoughtSource};
+use crate::models::{
+    AgentKind, ContextUsageAccuracy, ContextUsageBreakdown, ContextUsageSnapshot, ProcessEvent,
+    ProcessEventKind, ProcessEventStatus, ThoughtSource,
+};
+
+// Official readings keep their own window limit. Local estimates never become official.
+enum WindowSource {
+    RealVerified(u64),
+    EstimatedOfficial(u64),
+    Unknown(&'static str),
+}
+
+impl ContextUsageSnapshot {
+    pub(crate) fn unknown(agent: AgentKind, reason: &'static str) -> Self {
+        Self::reading(agent, "unavailable", WindowSource::Unknown(reason), None)
+    }
+
+    pub(crate) fn estimate(agent: AgentKind, text: &str, model: Option<String>) -> Self {
+        let mut reading = Self::unknown(agent, "pending");
+        let tokens = crate::context::estimate_tokens(text);
+        if tokens > 0 {
+            reading.source = "prompt_events".into();
+            reading.accuracy = ContextUsageAccuracy::EstimatedLocal;
+            reading.reason_code = None;
+            reading.used_tokens = Some(tokens as u64);
+            reading.model = model;
+        }
+        reading
+    }
+
+    // Only called for a notification already bound to the active thread and turn.
+    // A cumulative total or a zero-filled post-compaction value is not a sample.
+    pub(crate) fn app_window(thread: &str, update: &Value) -> Option<Self> {
+        let last = &update["last"];
+        let input = last["inputTokens"].as_u64()?;
+        let output = last["outputTokens"].as_u64()?;
+        let used = last["totalTokens"].as_u64()?;
+        let cached = last["cachedInputTokens"].as_u64()?;
+        let reasoning = last["reasoningOutputTokens"].as_u64()?;
+        let limit = update["modelContextWindow"].as_u64().filter(|&n| n > 0);
+        if thread.is_empty() || input == 0 || input.checked_add(output)? != used || cached > input
+            || reasoning > output || limit.is_some_and(|n| update["total"]["totalTokens"] == n)
+        {
+            return None;
+        }
+        let mut reading = Self::reading(AgentKind::Gpt, "codex_app_server", WindowSource::RealVerified(used), limit);
+        reading.native_session_id = Some(thread.into());
+        reading.breakdown = Some(ContextUsageBreakdown {
+            input_tokens: Some(input), cached_input_tokens: Some(cached),
+            output_tokens: Some(output), reasoning_tokens: Some(reasoning),
+            ..Default::default()
+        });
+        Some(reading)
+    }
+
+    fn reading(agent: AgentKind, source: &str, value: WindowSource, limit: Option<u64>) -> Self {
+        use ContextUsageAccuracy::*;
+        let limit = limit.filter(|&n| n > 0);
+        let (accuracy, used_tokens, limit_tokens, reason_code) = match value {
+            WindowSource::Unknown(reason) => (Unknown, None, None, Some(reason.to_owned())),
+            WindowSource::EstimatedOfficial(n) => (EstimatedOfficial, Some(n), limit, None),
+            WindowSource::RealVerified(n) => (
+                if limit.is_some() { ExactOfficial } else { UsageOnlyNoLimit }, Some(n), limit, None,
+            ),
+        };
+        Self {
+            compacted: accuracy == EstimatedOfficial || reason_code.as_deref() == Some("compacting"),
+            agent, accuracy, used_tokens, limit_tokens, reason_code, source: source.into(),
+            isolated: false, stale_from_previous_turn: false,
+            model: None, native_session_id: None, breakdown: None,
+            updated_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        }
+    }
+}
+
+// Only the pending prompt may feed this window. End-turn adds spending details.
+#[derive(Default)]
+pub(crate) struct AcpWindow(Option<(u64, Option<u64>)>);
+
+impl AcpWindow {
+    pub(crate) fn update(&mut self, update: &Value) {
+        self.0 = update["used"].as_u64().map(|used| (used, update["size"].as_u64()));
+    }
+
+    pub(crate) fn finish(&self, sid: &str, response: &Value) -> ContextUsageSnapshot {
+        let result = &response["result"];
+        if sid.trim().is_empty() || response["id"] != 4 || response.get("error").is_some()
+            || response.get("method").is_some() || result["stopReason"] != "end_turn"
+            || result.get("sessionId").is_some_and(|id| id != sid)
+        {
+            return ContextUsageSnapshot::unknown(AgentKind::Gemini, "incomplete");
+        }
+        let mut reading = self.current(sid);
+        let usage = &result["usage"];
+        if usage.is_object() {
+            reading.breakdown = Some(ContextUsageBreakdown {
+                reference_label: Some("本轮消耗".into()),
+                reference_total_tokens: usage["totalTokens"].as_u64(),
+                input_tokens: usage["inputTokens"].as_u64(),
+                cached_input_tokens: usage["cachedReadTokens"].as_u64(),
+                cache_write_input_tokens: usage["cachedWriteTokens"].as_u64(),
+                output_tokens: usage["outputTokens"].as_u64(),
+                reasoning_tokens: usage["thoughtTokens"].as_u64(),
+            });
+        }
+        reading
+    }
+
+    pub(crate) fn current(&self, sid: &str) -> ContextUsageSnapshot {
+        let mut reading = match self.0 {
+            Some((used, limit)) => ContextUsageSnapshot::reading(
+                AgentKind::Gemini, "agy_acp_usage_update", WindowSource::RealVerified(used), limit,
+            ),
+            None => ContextUsageSnapshot::unknown(AgentKind::Gemini, "unverified_source"),
+        };
+        reading.native_session_id = Some(sid.into());
+        reading
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct CodexTokens {
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    #[serde(default)]
+    cache_write_input_tokens: u64,
+    output_tokens: u64,
+    reasoning_output_tokens: u64,
+    total_tokens: u64,
+}
+
+impl CodexTokens {
+    fn parse(value: &Value) -> Option<Self> {
+        serde::Deserialize::deserialize(value).ok()
+    }
+
+    fn breakdown(&self) -> ContextUsageBreakdown {
+        ContextUsageBreakdown {
+            input_tokens: Some(self.input_tokens), cached_input_tokens: Some(self.cached_input_tokens),
+            cache_write_input_tokens: Some(self.cache_write_input_tokens), output_tokens: Some(self.output_tokens),
+            reasoning_tokens: Some(self.reasoning_output_tokens), ..Default::default()
+        }
+    }
+}
+
+pub(crate) fn window_exceeded(error: &Value) -> bool {
+    ["codexErrorInfo", "codex_error_info", "code", "type"].iter().any(|key| {
+        matches!(error[*key].as_str(), Some("contextWindowExceeded" | "context_window_exceeded" | "ContextWindowExceeded"))
+    }) || error["message"].as_str().is_some_and(|s| {
+        let s = s.to_ascii_lowercase();
+        s.contains("context window") && (s.contains("exceed") || s.contains("ran out of room"))
+    })
+}
+
+// One instance per invocation, bound to the account's newly appended rollout bytes by the caller.
+// Raw completion, ordinary sampling attribution and the corresponding window count are independent.
+pub(crate) struct CodexWindow {
+    thread: String,
+    turn: String,
+    model: Option<String>,
+    seen: std::collections::HashSet<String>,
+    completed: Option<(String, CodexTokens)>,
+    sampled: Option<CodexTokens>,
+    last: Option<CodexTokens>,
+    resumed: bool,
+    compacting: bool,
+    recomputing: bool,
+    invalid: bool,
+    pub(crate) reading: ContextUsageSnapshot,
+}
+
+impl CodexWindow {
+    pub(crate) fn new(thread: &str, turn: &str, model: Option<String>, resumed: bool) -> Self {
+        Self {
+            thread: thread.into(), turn: turn.into(), model, seen: Default::default(),
+            completed: None, sampled: None, last: None, resumed, compacting: false, recomputing: false, invalid: false,
+            reading: ContextUsageSnapshot::unknown(AgentKind::Gpt,
+                if resumed { "resumed_replay" } else { "unverified_source" }),
+        }
+    }
+
+    fn clear(&mut self, reason: &'static str) {
+        self.completed = None;
+        self.sampled = None;
+        self.recomputing = false;
+        self.reading = ContextUsageSnapshot::unknown(AgentKind::Gpt, reason);
+    }
+
+    pub(crate) fn observe(&mut self, line: &Value) {
+        if self.invalid { return; }
+        let p = &line["payload"];
+        let kind = if line["type"] == "event_msg" { &p["type"] } else { &line["type"] };
+        // Guardian completions can be interleaved at any point in the main
+        // response, including between its attributed sample and token count.
+        if kind == "raw_response_completed" && !p["guardian"].is_null() { return; }
+        if p.get("turn_id").is_some_and(|v| v != &self.turn)
+            || p.get("thread_id").is_some_and(|v| v != &self.thread)
+        {
+            self.clear("unverified_source");
+            self.invalid = true;
+            return;
+        }
+        let compaction_item = matches!(p["item"]["type"].as_str(), Some("context_compaction" | "contextCompaction"));
+        match kind.as_str().unwrap_or_default() {
+            "error" if window_exceeded(p) => {
+                self.clear("context_window_exceeded");
+                self.invalid = true;
+            }
+            "turn_aborted" | "error" | "task_started" | "turn_started" => {
+                self.clear("incomplete");
+                self.invalid = true;
+            }
+            "item_started" if compaction_item => {
+                self.clear("compacting");
+                self.compacting = true;
+            }
+            "item_completed" if compaction_item => self.compacting = false,
+            "context_compacted" => self.compacting = false,
+            "compacted" => {
+                self.clear("compacting");
+                self.recomputing = true;
+            }
+            "raw_response_completed" => {
+                self.completed = None;
+                self.sampled = None;
+                self.recomputing = false;
+                if let Some(id) = p["response_id"].as_str().filter(|s| !s.trim().is_empty()) {
+                    if self.seen.insert(id.to_owned()) && !self.compacting && Self::ordinary_response(p)
+                    {
+                        self.completed = CodexTokens::parse(&p["token_usage"]).map(|u| (id.into(), u));
+                    }
+                }
+            }
+            "token_usage_record" | "token_usage" => {
+                let completion = self.completed.take();
+                self.sampled = None;
+                self.recomputing = false;
+                let id = p["response_id"].as_str().unwrap_or_default();
+                let new_record = self.seen.insert(id.into());
+                // Recent rollouts omit raw_response_completed. Require a fresh response
+                // tied to this turn AND a matching subsequent window, never thread totals.
+                if !id.trim().is_empty() && !self.compacting && Self::ordinary_response(p)
+                    && p["thread_id"] == self.thread && p["turn_id"] == self.turn
+                    && p["model"].as_str().is_some_and(|m| !m.is_empty()
+                        && self.model.as_deref().is_none_or(|expected| m == expected))
+                {
+                    let tokens = CodexTokens::parse(&p["usage"]);
+                    let confirmed = match completion {
+                        Some((done, raw)) => done == id && Some(&raw) == tokens.as_ref(),
+                        None => new_record && p["guardian"].is_null()
+                            // A child thread can share its parent's session id.
+                            && p["session_id"].as_str().is_some_and(|id| !id.is_empty())
+                            && tokens.as_ref().is_some_and(|u| u.input_tokens > 0
+                                && u.input_tokens.checked_add(u.output_tokens) == Some(u.total_tokens)),
+                    };
+                    if confirmed { self.sampled = tokens; }
+                }
+                if self.sampled.is_none() && (new_record || !Self::ordinary_response(p)) && matches!(self.reading.accuracy,
+                    ContextUsageAccuracy::ExactOfficial | ContextUsageAccuracy::UsageOnlyNoLimit)
+                {
+                    self.clear("unverified_source");
+                }
+            }
+            "token_count" => self.count(&p["info"]),
+            _ => {}
+        }
+    }
+
+    fn ordinary_response(p: &Value) -> bool {
+        p["error"].is_null() && p["incomplete_details"].is_null()
+            && p.get("status").is_none_or(|v| v == "completed")
+            && p.get("context").is_none_or(|v| v == "window" || v == "Window")
+    }
+
+    fn count(&mut self, info: &Value) {
+        self.completed = None;
+        let sample = self.sampled.take();
+        let recomputing = std::mem::take(&mut self.recomputing);
+        let Some(last) = CodexTokens::parse(&info["last_token_usage"]) else { return };
+        // A synthetic fill can even equal the previous window. Check it before deduplication.
+        let includes_reasoning = info["last_usage_includes_reasoning"].as_bool();
+        if includes_reasoning.is_none() && info["model_context_window"].as_u64().is_some()
+            && info["total_token_usage"]["total_tokens"] == info["model_context_window"]
+        {
+            self.clear("unverified_source");
+            return;
+        }
+        // A limit refresh or SpendingOnly can repeat the previous window verbatim.
+        if self.last.as_ref() == Some(&last) { return; }
+        let had_baseline = self.last.is_some() || !self.resumed;
+        self.last = Some(last.clone());
+        let (value, mut details) = if recomputing && includes_reasoning == Some(true)
+            && last.input_tokens == 0 && last.cached_input_tokens == 0 && last.cache_write_input_tokens == 0
+            && last.output_tokens == 0 && last.reasoning_output_tokens == 0
+        {
+            (WindowSource::EstimatedOfficial(last.total_tokens), ContextUsageBreakdown::default())
+        } else if sample.as_ref() == Some(&last) && includes_reasoning.is_some() {
+            (WindowSource::RealVerified(last.total_tokens), last.breakdown())
+        } else if !had_baseline {
+            return;
+        } else {
+            (WindowSource::Unknown("unverified_source"), ContextUsageBreakdown::default())
+        };
+        let mut reading = ContextUsageSnapshot::reading(
+            AgentKind::Gpt, "codex_rollout", value, info["model_context_window"].as_u64(),
+        );
+        if let Some(total) = info["total_token_usage"]["total_tokens"].as_u64() {
+            details.reference_total_tokens = Some(total);
+            details.reference_label = Some("线程累计消耗".into());
+        }
+        if details != ContextUsageBreakdown::default() { reading.breakdown = Some(details); }
+        if matches!(reading.accuracy, ContextUsageAccuracy::ExactOfficial | ContextUsageAccuracy::UsageOnlyNoLimit) {
+            reading.model.clone_from(&self.model);
+        }
+        reading.native_session_id = Some(self.thread.clone());
+        self.reading = reading;
+    }
+}
 
 /// Collects and deduplicates live process events during a single agent attempt.
 pub struct ProcessEventCollector {
@@ -126,16 +443,25 @@ impl ProcessEventCollector {
             }
         }
         if let Some(out) = output_summary.filter(|s| !s.trim().is_empty()) {
-            let trimmed = truncate_chars(out.trim(), 1200);
-            match existing.detail {
-                Some(ref mut prev) if !prev.contains(&trimmed) => {
+            let command = existing.kind == ProcessEventKind::Command;
+            let result = if command {
+                out
+            } else {
+                truncate_chars(out.trim(), 1200)
+            };
+            if let Some(prev) = &mut existing.detail {
+                // A command such as "echo hi" contains its own output. Compare only output lines.
+                let repeated = if command {
+                    prev.strip_suffix(&result).is_some_and(|prefix| prefix.ends_with('\n'))
+                } else {
+                    prev.contains(&result)
+                };
+                if !repeated {
                     prev.push_str("\n---\n");
-                    prev.push_str(&trimmed);
+                    prev.push_str(&result);
                 }
-                None => {
-                    existing.detail = Some(trimmed);
-                }
-                _ => {}
+            } else {
+                existing.detail = Some(result);
             }
         }
         Some(existing.clone())
@@ -505,7 +831,7 @@ pub fn build_tool_process_event(
             detail_parts.push(format!("$ {clean_cmd}"));
         }
         if let Some(out) = output_summary.filter(|s| !s.trim().is_empty()) {
-            detail_parts.push(truncate_chars(out.trim(), 1000));
+            detail_parts.push(out);
         }
         return ProcessEvent {
             seq: None, thought_source: None, summary_line: None,
@@ -944,8 +1270,7 @@ pub fn handle_codex_exec_json_line<F>(
             let out = item
                 .get("aggregated_output")
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.trim().is_empty());
             let exit_code = item.get("exit_code").and_then(|v| v.as_i64());
             let mut detail_lines = Vec::new();
             if !clean_cmd.is_empty() {
@@ -955,7 +1280,7 @@ pub fn handle_codex_exec_json_line<F>(
                 detail_lines.push(format!("exit code: {code}"));
             }
             if let Some(o) = out {
-                detail_lines.push(truncate_chars(&o, 1000));
+                detail_lines.push(o.to_owned());
             }
             let ev = ProcessEvent {
                 seq: None, thought_source: None, summary_line: None,
@@ -1019,7 +1344,9 @@ pub fn handle_codex_exec_json_line<F>(
                 .and_then(|v| v.as_str())
                 .unwrap_or(item_type);
             let query = item.get("query").and_then(|v| v.as_str());
-            let title = if let Some(q) = query {
+            let title = if let Some(server) = item.get("server").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                format!("Used {server}: {name}")
+            } else if let Some(q) = query {
                 format!("Searched: {}", truncate_chars(q, 80))
             } else {
                 format!("Used {name}")
@@ -1445,6 +1772,224 @@ pub fn ensure_non_empty_process_events(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use serde_json::json;
+
+    fn tokens(n: u64) -> Value {
+        json!({"total_tokens":n, "input_tokens":0, "cached_input_tokens":0, "cache_write_input_tokens":0,
+            "output_tokens":0, "reasoning_output_tokens":0})
+    }
+
+    fn count(last: &Value, limit: Option<u64>) -> Value {
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "last_token_usage":last,"model_context_window":limit,"last_usage_includes_reasoning":true,
+            "total_token_usage":{"total_tokens":60000}}}})
+    }
+
+    fn record(id: &str, usage: &Value) -> Value {
+        json!({"type":"token_usage_record","payload":{"thread_id":"thread","turn_id":"turn",
+            "response_id":id,"model":"model","usage":usage}})
+    }
+
+    fn response(id: &str, n: u64) -> [Value;3] {
+        let mut usage = tokens(n);
+        usage["input_tokens"] = json!(n - 7);
+        usage["output_tokens"] = json!(7);
+        [json!({"type":"event_msg","payload":{"type":"raw_response_completed","guardian":null,
+            "response_id":id,"token_usage":usage}}),record(id,&usage),count(&usage,Some(100000))]
+    }
+
+    fn window(resumed: bool) -> CodexWindow {
+        CodexWindow::new("thread","turn",Some("model".into()),resumed)
+    }
+
+    #[test]
+    fn guardian_does_not_discard_main_completion_sample_or_compaction() {
+        let mut w = window(false);
+        let guardian = json!({"type":"event_msg","payload":{"type":"raw_response_completed",
+            "response_id":"review","guardian":{"type":"auto_review"},"token_usage":tokens(115)}});
+        for line in response("main", 13700) {
+            w.observe(&guardian);
+            w.observe(&line);
+        }
+        assert_eq!(w.reading.accuracy, ContextUsageAccuracy::ExactOfficial);
+        assert_eq!(w.reading.used_tokens, Some(13700));
+        w.observe(&json!({"type":"compacted","payload":{}}));
+        w.observe(&guardian);
+        w.observe(&count(&tokens(1234),Some(100000)));
+        assert_eq!(w.reading.accuracy, ContextUsageAccuracy::EstimatedOfficial);
+        assert_eq!(w.reading.used_tokens,Some(1234));
+    }
+
+    #[test]
+    fn app_window_uses_only_complete_last_sample_and_never_synthetic_fill() {
+        let mut update = json!({"last":{"inputTokens":16000,"cachedInputTokens":5000,
+            "outputTokens":700,"reasoningOutputTokens":100,"totalTokens":16700},
+            "total":{"totalTokens":91000},"modelContextWindow":100000});
+        let read = |value: &Value| ContextUsageSnapshot::app_window("thread", value);
+        let usage = read(&update).unwrap();
+        assert_eq!(usage.used_tokens, Some(16700));
+        assert_eq!(usage.limit_tokens, Some(100000));
+        assert_eq!(usage.source, "codex_app_server");
+        assert!(ContextUsageSnapshot::app_window("", &update).is_none());
+        update["total"]["totalTokens"] = json!(100000);
+        assert!(read(&update).is_none());
+        update["modelContextWindow"] = Value::Null;
+        assert_eq!(read(&update).unwrap().accuracy, ContextUsageAccuracy::UsageOnlyNoLimit);
+        update["last"]["inputTokens"] = json!(0);
+        assert!(read(&update).is_none());
+    }
+
+    #[test]
+    fn live_record_without_raw_requires_matching_turn_and_last_count() {
+        let mut w = window(true);
+        for (id, n) in [("a", 12345), ("b", 25000)] {
+            let [_, mut usage, count] = response(id, n);
+            usage["payload"]["session_id"] = json!("parent-session");
+            w.observe(&usage);
+            assert_ne!(w.reading.used_tokens, Some(n));
+            w.observe(&count);
+            assert_eq!(w.reading.used_tokens, Some(n));
+            assert_eq!(w.reading.accuracy, ContextUsageAccuracy::ExactOfficial);
+        }
+        for key in ["turn_id","model","thread_id","context","guardian"] {
+            let mut w = window(false);
+            let [_, mut usage, count] = response("c", 25000);
+            usage["payload"]["session_id"] = json!("thread");
+            usage["payload"][key] = json!("other");
+            w.observe(&usage);
+            w.observe(&count);
+            assert_eq!(w.reading.used_tokens, None, "{key}");
+        }
+    }
+
+    #[test]
+    fn spending_only_after_resume_never_confirms_old_30_percent_even_for_equal_usage() {
+        let mut w = window(true);
+        let initial = w.reading.clone();
+        let replay = count(&tokens(30000),Some(100000));
+        for line in [&replay, &record("incomplete",&tokens(30000)), &replay,
+            &record("incomplete2",&tokens(12345)), &replay] {
+            w.observe(line);
+            assert_eq!(w.reading.accuracy, ContextUsageAccuracy::Unknown);
+            assert_eq!(w.reading.used_tokens,None);
+            assert_eq!(w.reading,initial);
+        }
+        let mut w = window(false);
+        w.observe(&json!({"type":"compacted","payload":{}}));
+        w.observe(&replay);
+        let estimate = w.reading.clone();
+        w.observe(&record("incomplete",&tokens(30000)));
+        w.observe(&replay);
+        assert_eq!(w.reading,estimate);
+        assert_eq!(estimate.accuracy,ContextUsageAccuracy::EstimatedOfficial);
+    }
+
+    #[test]
+    fn compaction_clears_immediately_recomputes_before_completion_and_requires_new_proof() {
+        use ContextUsageAccuracy::*;
+        for limit in [Some(100000), None, Some(0)] {
+            let mut w = window(false);
+            for line in response("a",55000) { w.observe(&line); }
+            assert_eq!(w.reading.accuracy,ExactOfficial);
+            assert_eq!(w.reading.used_tokens,Some(55000));
+            let previous = w.reading.clone();
+            w.observe(&response("a",55000)[2]);
+            assert_eq!(w.reading,previous);
+            w.observe(&json!({"type":"event_msg","payload":{"type":"item_started","item":{"type":"context_compaction"}}}));
+            assert_eq!(w.reading.accuracy,Unknown);
+            assert!(w.reading.compacted);
+            for line in response("during",35000) { w.observe(&line); }
+            assert_eq!(w.reading.accuracy,Unknown);
+            w.observe(&json!({"type":"compacted","payload":{}}));
+            let update = count(&tokens(30000),limit);
+            w.observe(&update);
+            assert_eq!(w.reading.accuracy,EstimatedOfficial);
+            assert_eq!(w.reading.limit_tokens,limit.filter(|&n| n>0));
+            let estimate = w.reading.clone();
+            w.observe(&json!({"type":"event_msg","payload":{"type":"context_compacted"}}));
+            w.observe(&update);
+            assert_eq!(w.reading,estimate);
+            let mut fresh = response("b",32000);
+            fresh[2]["payload"]["info"]["model_context_window"] = json!(limit);
+            for line in fresh { w.observe(&line); }
+            assert_eq!(w.reading.accuracy, if limit == Some(100000) { ExactOfficial } else { UsageOnlyNoLimit });
+            assert_eq!(w.reading.used_tokens,Some(32000));
+        }
+    }
+
+    #[test]
+    fn rejected_or_spending_only_records_and_identical_overflow_cannot_confirm_usage() {
+        for (index,field,reason) in [(0,"status","incomplete"),(1,"context","SpendingOnly"),
+            (1,"error","expired"),(0,"incomplete_details","cancelled")] {
+            let mut w = window(false);
+            let mut lines = response("rejected",40000);
+            lines[index]["payload"][field] = json!(reason);
+            for line in lines { w.observe(&line); }
+            assert_eq!(w.reading.accuracy,ContextUsageAccuracy::Unknown);
+        }
+        let mut w = window(false);
+        let lines = response("complete",40000);
+        for line in &lines { w.observe(line); }
+        let mut fill = lines[2].clone();
+        fill["payload"]["info"]["last_usage_includes_reasoning"] = Value::Null;
+        fill["payload"]["info"]["total_token_usage"]["total_tokens"] = json!(100000);
+        w.observe(&fill);
+        assert_eq!(w.reading.used_tokens,None);
+    }
+
+    #[test]
+    fn over_limit_fill_never_publishes_40_percent_even_before_error() {
+        let mut w = window(false);
+        for line in response("a",55000) { w.observe(&line); }
+        let mut fill = count(&tokens(40000),Some(100000));
+        fill["payload"]["info"]["last_usage_includes_reasoning"] = Value::Null;
+        fill["payload"]["info"]["total_token_usage"]["total_tokens"] = json!(100000);
+        w.observe(&fill);
+        assert_eq!(w.reading.used_tokens,None);
+        w.observe(&json!({"type":"event_msg","payload":{"type":"error","codex_error_info":"context_window_exceeded"}}));
+        w.observe(&fill);
+        assert_eq!(w.reading.reason_code.as_deref(),Some("context_window_exceeded"));
+        assert_eq!(w.reading.accuracy,ContextUsageAccuracy::Unknown);
+        assert!(window_exceeded(&json!({"codexErrorInfo":"contextWindowExceeded"})));
+    }
+
+    #[test]
+    fn unbound_notifications_mismatched_fields_and_reused_completion_ids_cannot_certify_a_window() {
+        for path in ["/0/payload/guardian","/0/payload/response_id","/1/payload/turn_id","/1/payload/thread_id",
+            "/1/payload/model","/1/payload/usage/input_tokens","/2/payload/info/last_token_usage/output_tokens"] {
+            let mut w = window(false);
+            let mut lines = json!(response("a",42000));
+            *lines.pointer_mut(path).unwrap_or_else(|| panic!("{path}")) = json!(777);
+            for line in lines.as_array().unwrap() { w.observe(line); }
+            assert_eq!(w.reading.accuracy,ContextUsageAccuracy::Unknown,"{path}");
+        }
+        let mut w = window(false);
+        w.observe(&json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"totalTokens":30000}}}}));
+        assert_eq!(w.reading.accuracy,ContextUsageAccuracy::Unknown);
+        for line in response("a",45000) { w.observe(&line); }
+        for line in response("a",46000) { w.observe(&line); }
+        assert_eq!(w.reading.accuracy,ContextUsageAccuracy::Unknown);
+    }
+
+    #[test]
+    fn acp_window_is_verified_only_on_matching_normal_completion_and_keeps_final_usage_separate() {
+        let mut window = AcpWindow::default();
+        let mut end = json!({"id":4,"result":{"stopReason":"end_turn","usage":{"totalTokens":90000}}});
+        assert_eq!(window.finish("s",&end).accuracy,ContextUsageAccuracy::Unknown);
+        window.update(&json!({"used":20000,"size":100000}));
+        let reading = window.finish("s",&end);
+        assert_eq!((reading.used_tokens,reading.limit_tokens),(Some(20000),Some(100000)));
+        assert_eq!(reading.breakdown.unwrap().reference_total_tokens,Some(90000));
+        end["result"]["sessionId"] = json!("other");
+        assert_eq!(window.finish("s",&end).accuracy,ContextUsageAccuracy::Unknown);
+        end["result"]["sessionId"] = json!("s");
+        window.update(&json!({"used":20000,"size":0}));
+        assert_eq!(window.finish("s",&end).accuracy,ContextUsageAccuracy::UsageOnlyNoLimit);
+        for stop in ["cancelled","max_tokens","refusal"] {
+            end["result"]["stopReason"] = json!(stop);
+            assert_eq!(window.finish("s",&end).accuracy,ContextUsageAccuracy::Unknown);
+        }
+    }
 
     #[test]
     fn codex_keeps_complete_body_separate_from_official_summary_and_streams_tail() {
@@ -1556,6 +2101,26 @@ mod tests {
     }
 
     #[test]
+    fn command_window_retains_long_output_for_inline_and_deferred_results() {
+        let wd = PathBuf::new();
+        let output = format!("  {}\n末行\n", "长输出".repeat(800));
+        let mut collector = ProcessEventCollector::new();
+        let item = serde_json::json!({"type":"item.completed","item":{"id":"cmd","type":"command_execution",
+            "status":"completed","command":"echo test","aggregated_output":output,"exit_code":0}});
+        handle_codex_exec_json_line(&item, &wd, &mut collector, &mut StreamParseState::default(), &mut |_| {});
+        assert_eq!(collector.snapshot()[0].detail.as_ref().unwrap(), &format!("$ echo test\nexit code: 0\n{output}"));
+        let params = serde_json::json!({"command":"echo test"});
+        let inline = build_tool_process_event("tool".into(), "run_command", &params, &wd,
+            ProcessEventStatus::Done, None, Some(output.clone()));
+        assert_eq!(inline.detail.unwrap(), format!("$ echo test\n{output}"));
+        collector.upsert(build_tool_process_event("shell".into(), "bash", &params, &wd,
+            ProcessEventStatus::Running, None, None));
+        let result = collector.finish_tool_result("shell", Some(output.clone()), false, false).unwrap();
+        assert_eq!(result.detail.as_ref().unwrap(), &format!("$ echo test\n---\n{output}"));
+        assert_eq!(collector.finish_tool_result("shell", Some(output), false, false).unwrap().detail, result.detail);
+    }
+
+    #[test]
     fn parses_codex_exec_jsonl_events() {
         let wd = PathBuf::from(r"D:\myproj");
         let mut collector = ProcessEventCollector::new();
@@ -1568,6 +2133,7 @@ mod tests {
             r#"{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"python hello.py\"","status":"in_progress"}}"#,
             r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command \"python hello.py\"","aggregated_output":"hi\n","exit_code":0,"status":"completed"}}"#,
             r#"{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":"D:\\myproj\\hello.py","kind":"add"}]}}"#,
+            r#"{"type":"item.completed","item":{"id":"p1","type":"mcp_tool_call","server":"files","tool":"list"}}"#,
             r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Done: hi"}}"#,
         ];
 
@@ -1581,7 +2147,7 @@ mod tests {
         assert_eq!(state.native_session_id.as_deref(), Some("t-123"));
         assert_eq!(state.last_assistant_text.as_deref(), Some("Done: hi"));
         let final_events = collector.into_events();
-        assert_eq!(final_events.len(), 3);
+        assert_eq!(final_events.len(), 4);
         assert_eq!(final_events[0].kind, ProcessEventKind::Thinking);
         assert!(final_events[0].title.contains("First check hello.py"));
         assert_eq!(final_events[1].kind, ProcessEventKind::Command);
@@ -1590,6 +2156,7 @@ mod tests {
         assert_eq!(final_events[1].status, ProcessEventStatus::Done);
         assert_eq!(final_events[2].kind, ProcessEventKind::FileOp);
         assert_eq!(final_events[2].title, "Edited file hello.py");
+        assert_eq!(final_events[3].title, "Used files: list");
     }
 
     #[test]

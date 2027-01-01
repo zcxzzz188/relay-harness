@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  effortLabel, friendlyModel, modelRows,
   buildEditableSelections,
   changedModelSelections,
   pickTakeoverDefaultEffort,
@@ -10,6 +11,17 @@ import {
   takeoverOtherAgentsNotice,
   takeoverQueryNotice,
 } from "./modelSettings.ts";
+
+test("双端选择器合并默认模型，保留原始模型名与档位顺序", () => {
+  const models = ["gpt-6.3-astra","gpt-6.2-sol","gpt-6.1-terra","gpt-6-luna","gpt-5.5"];
+  const rows = modelRows([...models," gpt-6.3-astra "], models[0], models[0]);
+  assert.deepEqual(rows.current.map(friendlyModel), ["6.3 Astra","6.2 Sol","6.1 Terra","6 Luna"]);
+  assert.deepEqual(rows.legacy, ["gpt-5.5"]);
+  assert.equal(friendlyModel("gemini-4-neon"), "4 Neon");
+  assert.deepEqual(modelRows(["gemini-4-neon","gemini-3.8-flash"], "gemini-4-neon").legacy, ["gemini-3.8-flash"]);
+  assert.equal(effortLabel("xhigh"), "极高");
+  assert.equal(effortLabel("high"), "高");
+});
 
 const model = "gemini-4-neon";
 const levels = ["low", "medium", "high", "xhigh", "max"];

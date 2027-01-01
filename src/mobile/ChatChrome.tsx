@@ -1,7 +1,12 @@
 import type { invoke } from "@tauri-apps/api/core";
+import {
+  ArrowUp, ChartPie, ChevronDown, ChevronLeft, Ellipsis, Folder, ListChecks, Menu,
+  MessageCircle, Mic, Monitor, Plus, Search, SlidersHorizontal, Square, SquarePen, Workflow, X,
+} from "lucide-react";
 import { useLayoutEffect, useRef } from "react";
 import { flushSync } from "react-dom";
 import type { BatchReport, DispatchTarget, mobileCapabilities } from "./protocol";
+import type { ActiveJump, NotificationClickTarget } from "../taskAlerts";
 
 export type Phone = ReturnType<typeof mobileCapabilities> & {
   invoke: typeof invoke;
@@ -12,7 +17,7 @@ export type Phone = ReturnType<typeof mobileCapabilities> & {
   receiptScope?: string;
   onControlDisconnect?: (state: { state: string; paired: boolean; retry_after?: number }) => void;
   open: (page: "tasks" | "accounts" | "connection" | BatchReport) => void;
-  unread: string[]; target?: string; consumed: () => void; read: (id: string) => void;
+  unread: string[]; target?: ActiveJump; consumed: (seq:number) => void; read: (target:NotificationClickTarget) => void;
   alerts: boolean; notify: (on: boolean) => void;
   dispatched: (info: Pick<DispatchTarget,"id"|"sessionId"|"task">) => void;
   dispatchTarget?: DispatchTarget;
@@ -21,26 +26,18 @@ export type Phone = ReturnType<typeof mobileCapabilities> & {
   onSyncLoss?: () => void;
 };
 
-const paths = {
-  chat: "M21 11.5a9 8.5 0 0 1-9 8.5 10 10 0 0 1-4-.9L3 21l1.6-4.6A8 8 0 0 1 3 11.5a9 8.5 0 0 1 18 0Z",
-  menu: "M3 7h18M3 16h12",
-  back: "m15 18-6-6 6-6",
-  more: "M6 12h.01M12 12h.01M18 12h.01",
-  search: "M21 21l-4.3-4.3M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Z",
-  new: "M13 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-7M10 14l.8-3.5L19 2.3a1.9 1.9 0 0 1 2.7 2.7l-8.2 8.2L10 14Z",
-  down: "m6 9 6 6 6-6",
-  close: "m6 6 12 12M6 18 18 6",
-  add: "M12 4v16M4 12h16",
-  send: "M12 20V4m-7 7 7-7 7 7",
-  mic: "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0V5ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3",
-  stop: "M6 6h12v12H6z",
-  tasks: "M4 4h16v16H4zM8 9h8m-8 5h5",
-  steps: "M3 5h5v5H3zM16 14h5v5h-5zM5.5 10v4a2.5 2.5 0 0 0 2.5 2.5h8",
-  quota: "M21 13a9 9 0 1 1-10-10v10h10ZM15 3a8 8 0 0 1 6 6h-6z",
-  settings: "M3 7h4m4 0h10M3 17h10m4 0h4M7 7a2 2 0 1 0 4 0 2 2 0 0 0-4 0M13 17a2 2 0 1 0 4 0 2 2 0 0 0-4 0",
-  desktop: "M3 4h18v13H3zM12 17v4m-4 0h8",
-  folder: "M2.5 6a2 2 0 0 1 2-2H9l2 2h8.5a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2z",
+const icons = {
+  chat: MessageCircle, menu: Menu, back: ChevronLeft, more: Ellipsis, search: Search,
+  new: SquarePen, down: ChevronDown, close: X, add: Plus, send: ArrowUp, mic: Mic,
+  stop: Square, tasks: ListChecks, steps: Workflow, quota: ChartPie, settings: SlidersHorizontal,
+  desktop: Monitor, folder: Folder,
 };
+
+// Base UI handles the innermost popup before the window's bubbling listener.
+export function isLayerEscape(event: KeyboardEvent) {
+  return event.key === "Escape" && !event.defaultPrevented && !event.isComposing &&
+    event.keyCode !== 229 && !event.repeat && !document.querySelector(".ui-portal .ui-popup[data-open]");
+}
 
 export function PhoneNav({canView, onQuota, onChat}: {
   canView: boolean; onQuota: () => void; onChat?: () => void;
@@ -71,16 +68,21 @@ function syncHistory() {
 export function usePhoneNavigation() {
   useLayoutEffect(()=>{
     history.scrollRestoration="manual";
+    const goBack = () => {
+      const close = document.querySelector<HTMLButtonElement>(".ui-popup[data-open]:has(.model-options) .ui-close");
+      if (close) { close.click(); return true; }
+      return backAction?.();
+    };
     const pop = () => {
       if (removingEntry) removingEntry=false;
-      else if (!history.state?.harnessPanel) flushSync(()=>{backAction?.()});
+      else if (!history.state?.harnessPanel) flushSync(()=>{goBack()});
       syncHistory();
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key==="Escape" && !e.defaultPrevented && !e.isComposing && backAction?.()) e.preventDefault();
+      if (isLayerEscape(e) && backAction?.()) e.preventDefault();
     };
     const nativeBack = (event: Event) => {
-      if (backAction?.()) event.preventDefault();
+      if (goBack()) event.preventDefault();
     };
     window.addEventListener("harness-back",nativeBack);
     window.addEventListener("popstate",pop);
@@ -101,7 +103,7 @@ export function useDrawerSwipe(enabled: boolean, open: boolean, toggle: () => vo
     onTouchStart(e: React.TouchEvent) {
       const point=e.touches[0];
       const target=e.target as Element;
-      const interactive=target.closest("input,select,textarea,a,pre,table,[contenteditable],dialog,.ag-pending-strip") ||
+      const interactive=target.closest("input,select,textarea,a,pre,table,[contenteditable],dialog,.ui-portal,.ag-pending-strip,.ui-tab-list,.ag-md-table-wrap") ||
         (!open && target.closest("button"));
       start.current=e.touches.length===1 && (open || point.clientX<=64) && !interactive ? point : null;
     },
@@ -139,11 +141,9 @@ export function usePhoneBack(handler:()=>boolean, enabled=true) {
   },[enabled]);
 }
 
-export function Icon({ name }: {name: keyof typeof paths}) {
-  return <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-    strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d={paths[name]} />
-  </svg>;
+export function Icon({ name, size = 18 }: { name: keyof typeof icons; size?: number }) {
+  const Glyph = icons[name];
+  return <Glyph size={size} strokeWidth={1.75} aria-hidden />;
 }
 
 export function PhoneBar({phone, title, expanded, settings, menu, toggle, create}:{

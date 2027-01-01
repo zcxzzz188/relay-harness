@@ -80,6 +80,73 @@ class RemotePairTest {
     }
 
     @Test
+    fun networkHandoffCarriesOnlyThePreviousReadyChannelForThisTicketAndHost() {
+        val events = mutableListOf<String>()
+        val request = fakeRequest()
+        val ready = ByteBuffer.allocate(24).put(2).put(3).put(ByteArray(16) { it.toByte() })
+            .putInt(2).put(123).put(125).array()
+        val session = RemotePair(stepOverride = { op, _ ->
+            when (op) { 2 -> packet(1,1); 4 -> packet(5); else -> byteArrayOf() }
+        }, openOverride = { _, req, listener ->
+            FakeWebSocket("old",req,listener,events,onSendFrame = { ws, _ ->
+                listener.onMessage(ws,ByteString.of(*ready)); true
+            }, closeHandshakeDelayMs=2000)
+        })
+        session.run(OkHttpClient(),request,2,byteArrayOf(),{true},{_,_->},{},{},keep=true)
+        val handoff = RelayHandoff()
+        handoff.remember(request,"a",requireNotNull(session.channel))
+        val start = System.nanoTime()
+        session.networkChanged()
+        session.close()
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start)<1000)
+        assertTrue(events.contains("old.close(1000,closed)"))
+        val header="Relay-Previous-Channel"
+        assertEquals("000102030405060708090a0b0c0d0e0f",handoff.upgrade(request,"a").header(header))
+        assertEquals(null,handoff.upgrade(request,"b").header(header))
+        val other=request.newBuilder().url("https://other.example.com/relay/v2").build()
+        assertEquals(null,handoff.upgrade(other,"a").header(header))
+    }
+
+    @Test
+    fun authenticatedHeartbeatsAndSnapshotsReuseOneSocketAcrossBackgroundIntervals() {
+        for (seconds in listOf(60, 300, 900)) {
+            val events = mutableListOf<String>()
+            var opens = 0
+            var replies = 0
+            var op = 0
+            val pair = RemotePair(stepOverride = { next, _ ->
+                when (next) {
+                    2, 8, 7 -> { op = next; packet(1, 1) }
+                    4 -> {
+                        replies++
+                        packet(if (op == 7) 7 else 5, payload = replies.toString().toByteArray())
+                    }
+                    6 -> byteArrayOf()
+                    else -> error("unexpected $next")
+                }
+            }, openOverride = { _, req, listener ->
+                opens++
+                FakeWebSocket("session", req, listener, events, onSendFrame = { ws, _ ->
+                    listener.onMessage(ws, ByteString.of(*ByteArray(22)))
+                    true
+                })
+            })
+            pair.run(OkHttpClient(), fakeRequest(), 2, byteArrayOf(), { true }, { _, _ -> },
+                { error("pair") }, { error("activate") }, keep = true)
+            val beats = seconds * 1000L / heartbeatDelay("online", 0, false)
+            repeat(beats.toInt()) {
+                assertTrue(pair.available)
+                pair.call(8, byteArrayOf(), current = { true })
+            }
+            val result = pair.call(7, byteArrayOf(), "workspace") { true }
+            assertEquals((beats + 2).toString(), String(requireNotNull(result)))
+            assertEquals(1, opens)
+            assertTrue(events.none { it.contains("close") || it.contains("cancel") })
+            pair.close()
+        }
+    }
+
+    @Test
     fun backgroundDuringPendingSnapshotUsesGracefulCloseWithoutCancel() {
         val events = Collections.synchronizedList(mutableListOf<String>())
         val snapshotSent = CountDownLatch(1)

@@ -474,18 +474,27 @@ async fn exercise_collaboration(c: &mut Client, app: &tauri::AppHandle, sid: &st
     let collab=turn("协作核对原始文件", json!({"mode":"Collab",
         "roles":{"execute":{"agent":"Gpt","effort":"high"},"review":{"agent":"Gpt","effort":"max"}}}));
     for _ in 0..2 {assert_eq!(workspace_value(c,collab.clone()).await["session_id"],sid);}
-    timeout(Duration::from_secs(5), async {
-        while !controller.initial_snapshot().tasks.iter().any(|r|r.paused_state.task.description=="协作核对原始文件") {
+    let tid = timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = controller.initial_snapshot();
+            if snapshot.sessions.iter().any(|s| s.id == sid && s.review_status.as_deref() == Some("已完成（审查不通过）")) {
+                let g = controller.inner.lock().unwrap();
+                let r = g.persisted.tasks.iter().find(|r| r.description=="协作核对原始文件").unwrap();
+                assert_eq!(r.status, TaskStatus::Completed);
+                assert_eq!(r.current_step, "已完成（审查不通过）");
+                assert!(r.paused_state.is_none() && !snapshot.tasks.iter().any(|t| t.task_id == r.task_id));
+                assert_eq!(r.logs.iter().filter(|s| s.contains("dispatch-smoke-start")).count(), 2);
+                break r.task_id.clone();
+            }
             sleep(Duration::from_millis(10)).await;
         }
     }).await.unwrap();
-    let card = controller.initial_snapshot().tasks.into_iter().find(|r|r.paused_state.task.description=="协作核对原始文件").unwrap();
-    assert_eq!(card.target.step,1);
-    assert!(card.paused_state.completed_outputs.is_empty());
-    assert!(card.paused_state.task.steps[0].instruction.contains("补测负值"));
+    let snap = workspace_value(c, json!({"cmd":"get_snapshot"})).await;
+    assert!(snap["sessions"].as_array().unwrap().iter()
+        .any(|s| s["id"] == sid && s["review_status"] == "已完成（审查不通过）"));
     let messages = json!({"cmd":"get_session_messages","sessionId":sid});
     let history=workspace_value(c,messages.clone()).await;
-    let replies:Vec<_>=history.as_array().unwrap().iter().filter(|m|m["task_id"]==card.task_id).collect();
+    let replies:Vec<_>=history.as_array().unwrap().iter().filter(|m|m["task_id"]==tid).collect();
     assert_eq!(replies.len(),2);
     assert!(replies[0]["turn_meta"]["review"].is_null());
     let decision=&replies[1]["turn_meta"]["review"];
@@ -494,19 +503,9 @@ async fn exercise_collaboration(c: &mut Client, app: &tauri::AppHandle, sid: &st
     assert!(decision["independence"].as_str().unwrap().contains("待核实"));
     let mut restored=crate::config::load_state();
     crate::runner::mobile::on_restart(&mut restored);
-    let original=restored.sessions.iter().find(|s|s.id==sid).unwrap().messages.iter()
-        .find(|m|m.id==card.paused_state.muse_msg_id).unwrap();
-    assert!(!original.is_queued);
-    let checkpoint=restored.tasks.iter().find(|r|r.task_id==card.task_id).unwrap();
-    assert_eq!(checkpoint.status,TaskStatus::Paused);
-    assert_eq!(checkpoint.paused_state.as_ref().unwrap().task.steps[0].instruction,
-        card.paused_state.task.steps[0].instruction);
-    let tid=card.task_id;
-    controller.takeover_paused_task(sid.into(), tid.clone(), card.target, AgentKind::Gpt, None,None,Some("按意见修正".into())).unwrap();
-    let done=wait_status(tid.clone(),TaskStatus::Completed).await;
-    assert_eq!(done.logs.iter().filter(|s|s.contains("dispatch-smoke-start")).count(),4);
-    let history=workspace_value(c,messages.clone()).await;
-    assert_eq!(history.as_array().unwrap().last().unwrap()["turn_meta"]["review"]["verdict"],"通过");
+    let done=restored.tasks.iter().find(|r|r.task_id==tid).unwrap();
+    assert_eq!(done.status, TaskStatus::Completed);
+    assert!(done.paused_state.is_none());
     // A missing final answer never accepts the executor's claim. Only retry the reviewer.
     let reverse=turn("审查未返回答复",json!({"mode":"Collab",
         "roles":{"execute":{"agent":"Gemini"},"review":{"agent":"Gpt"}}}));
@@ -529,6 +528,8 @@ async fn exercise_collaboration(c: &mut Client, app: &tauri::AppHandle, sid: &st
     controller.takeover_paused_task(sid.into(),tid.clone(),card.target,AgentKind::Gpt,
         None,None,Some("重新核对原件".into())).unwrap();
     let done=wait_status(tid,TaskStatus::Completed).await;
+    assert_eq!(done.current_step,"已完成（审查通过）");
+    assert!(done.paused_state.is_none());
     assert_eq!(done.logs.iter().filter(|s|s.ends_with("dispatch-smoke-start 1")).count(),1);
     assert_eq!(done.logs.iter().filter(|s|s.ends_with("dispatch-smoke-start 2")).count(),2);
     for phone_first in [true,false] {

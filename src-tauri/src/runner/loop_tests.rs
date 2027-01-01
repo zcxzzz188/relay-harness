@@ -51,6 +51,26 @@ fn proceed(g: &mut SharedInner, key: &str, kind: &str) {
     let job = act(g, key, kind).unwrap().unwrap();
     mobile::claim_saved(g, &job, true, |_| Ok(())).unwrap();
 }
+#[test]
+fn loop_controls_after_failed_save_use_committed_revision() {
+    for kind in ["redo", "pause", "end"] {
+        let mut g = start(3).unwrap();
+        let sid = g.persisted.sessions[0].id.clone();
+        let tid = g.persisted.tasks[0].task_id.clone();
+        g.execution_notice(&sid, &tid, "替换状态文件失败".into());
+        assert_eq!(g.notice_view().tasks[0].status, TaskStatus::Interrupted);
+        let snapshot = AppController::state_snapshot(&g, false, |_| 0);
+        let target = &snapshot.sessions[0].active_loop.as_ref().unwrap().target;
+        let data = json!({"sessionId":sid,"content":"","chatOptions":{"loop_action":{"target":target,"kind":kind}}});
+        let turn = serde_json::from_value(data.clone()).unwrap();
+        assert!(turn::accept(&mut g, Some(("phone", kind)), turn, |_| Err("写盘失败".into())).is_err());
+        assert!(g.execution_notices.contains_key(&tid));
+        let job = accept(&mut g, kind, data).unwrap();
+        assert!(!g.execution_notices.contains_key(&tid));
+        assert_eq!(job.is_some(), kind == "redo");
+        assert_eq!(active(&g.persisted.tasks[0]), kind != "end");
+    }
+}
 fn amend_once(g: &mut SharedInner, text: &str) {
     let count = g.persisted.sessions[0].messages.len();
     let data =
@@ -559,5 +579,59 @@ fn quota_retry_is_bound_to_the_attempt_and_retries_only_the_interrupted_step() {
         } else {
             assert_eq!(execution::remaining(&p), [2, 3]);
         }
+    }
+}
+
+#[tokio::test]
+async fn m1_mail_claim_pause_and_three_terminal_paths_preserve_the_same_outbox() {
+    for path in ["auto", "end", "restart", "limit"] {
+        let mut g = SharedInner::default();
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let sample = json!({"subject":"核对清单","body":format!(
+            "模式：循环 3轮 GPT(high) -> Gemini(max)\n返回文件：{}\n\n改正遗漏",file.display())});
+        let trace = correspondence::evaluation::deliver(&mut g, 1, &sample, "disabled","").await;
+        assert_eq!(trace["mail_claim_count"],1,"{trace}");
+        let p = checkpoint(&g);
+        assert_eq!(p.review_step_indices,[2]);
+        assert!(current(&g.persisted.tasks[0],&p));
+        assert!(!agent::build_raw_prompt(&p.task,&p.task.steps[0],&[],false).contains("任务编号"));
+        if path == "end" {
+            act(&mut g,"stop","pause").unwrap();
+            assert!(g.persisted.tasks[0].pending_done.is_none());
+            act(&mut g,"finish","end").unwrap();
+        } else {
+            run_round(&mut g,NO);
+            assert_eq!(state(&g).current_round,2);
+            assert!(g.persisted.tasks[0].pending_done.is_none());
+            if path == "limit" {
+                run_round(&mut g,NO);
+                run_round(&mut g,NO);
+            } else {
+                send(&mut g,"已修改");
+                send(&mut g,YES);
+                assert!(g.persisted.tasks[0].pending_done.is_none());
+                if path == "restart" {restart(&mut g);} else {judge(&mut g);}
+            }
+        }
+        assert_eq!(state(&g).phase,LoopPhase::Completed);
+        let r = &g.persisted.tasks[0];
+        assert!(r.paused_state.is_none());
+        let mail = r.pending_done.clone().unwrap();
+        assert_eq!(mail.dispatch_email_id.as_deref(),Some("<eval1>"));
+        assert_eq!(mail.reply_to,"owner@example.org");
+        assert_eq!(mail.subject,"[HARNESS] M8-1 核对清单 DONE");
+        assert_eq!(mail.message_id,Some(dispatch_done_message_id(&p.task)));
+        assert_eq!(mail.message_id,r.batches[0].done_message_id);
+        assert_eq!(json!(r.batches[0])["delivery"],"sending");
+        assert_eq!(mail.attachments.len(),1);
+        assert!(Path::new(&mail.attachments[0].file_path).is_file());
+        assert!(mail.body.contains("Cargo.toml") && mail.body.contains("轮"));
+        restart(&mut g);
+        assert_eq!(json!(g.persisted.tasks[0].pending_done),json!(mail));
+        let r = &mut g.persisted.tasks[0];
+        apply_done_receipt(r,&mail,"sent",finish_marked_done);
+        restart(&mut g);
+        assert!(g.persisted.tasks[0].pending_done.is_none());
+        println!("M1 loop {path} one outbox, attachment verified");
     }
 }

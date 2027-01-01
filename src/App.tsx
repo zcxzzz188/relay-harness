@@ -1,4 +1,7 @@
-import { loopActions, applyProgress, displayTitle, eventLabel, matchesSession, messageText, systemText, type LiveProgress } from "./progress";
+import { loopActions, applyProgress, contextView, modelLabel, replyModel, displayTitle, matchesSession, messageText, systemText, type LiveProgress } from "./progress";
+import { ProcessTimeline, knownProcessEvent } from "./ProcessTimeline";
+import { ModelPicker } from "./ui/ModelPicker";
+import { ContextMeter } from "./ui/ContextMeter";
 import {
   buildEditableSelections,
   changedModelSelections,
@@ -16,14 +19,17 @@ import { invoke as native } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Update } from "@tauri-apps/plugin-updater";
 import { TurnStream, TurnDetails } from './TurnStream';
+import { AlertDialog, Collapsible, Dialog, Popover, Select, Sheet, Switch } from "./ui/primitives";
+import { Check, ChevronRight, FileText, Pencil, Trash2 } from "lucide-react";
 import { MarkdownView, normalizeLocalPathKey } from "./MarkdownView";
 import { CodexAccountsSettings } from "./CodexAccountsSettings";
-import { MobileAccessSettings } from "./MobileAccessSettings";
+import { MobileAccessSettings, SettingsSelect } from "./MobileAccessSettings";
 import { useTaskAlerts } from "./useTaskAlerts";
-import { revealAlert, titles as alertTitles, type TaskAlert } from "./taskAlerts";
-import { Icon, PhoneBar, PhoneLinks, PhoneNav, useDrawerSwipe, usePhoneBack, type Phone } from "./mobile/ChatChrome";
-import { GrantHelp, MessageModels, RolePicker, phoneAgents, type ChatMode, type Overrides } from "./mobile/ChatOptions";
-import { Control, runBatchAction } from "./mobile/Control";
+import { complete, identity, jumpReady, shareSnapshot, matchesAlert, resolveAlertClick, revealAlert, sameTarget, seekVisible, waitForJumpSync, titles as alertTitles,
+  type ActiveJump, type AlertLookup, type JumpResult, type TaskAlert } from "./taskAlerts";
+import { Icon, PhoneBar, PhoneLinks, PhoneNav, isLayerEscape, useDrawerSwipe, usePhoneBack, type Phone } from "./mobile/ChatChrome";
+import { CustomSteps, GrantHelp, MessageModels, RolePicker, phoneAgents, type ChatMode, type Overrides } from "./mobile/ChatOptions";
+import { Control, runBatchAction, type CanLeave } from "./mobile/Control";
 import { runSerialized } from "./mobile/workspace";
 import {
   batchAction,
@@ -47,6 +53,7 @@ import type {
   AgentKind,
   AgentModelSelection,
   RoleChoices,
+  StepChoice,
   AppConfig,
   AppSnapshot,
   Attachment,
@@ -59,9 +66,6 @@ import type {
   ModelSettingsPayload,
   PausedTaskState,
   PermissionMode,
-  ProcessEvent,
-  ProcessEventKind,
-  ProcessEventStatus,
   Project,
   SaveModelResult,
   SemanticRouterConfig,
@@ -70,24 +74,50 @@ import type {
   TaskRecord,
 } from "./types";
 
-interface MemberMeta {
-  name: string;
-  badge: string;
-  color: string;
-  tint: string;
-}
-
-const MEMBER_META: Record<ChatSender, MemberMeta> = {
-  Muse: { name: "Muse", badge: "M", color: "#7c3aed", tint: "#f3e8ff" },
-  Gemini: { name: "Gemini", badge: "Ge", color: "#2563eb", tint: "#eff6ff" },
-  Gpt: { name: "GPT", badge: "GP", color: "#059669", tint: "#ecfdf5" },
-  DeepSeek: { name: "DeepSeek", badge: "DS", color: "#d97706", tint: "#fffbeb" },
-  Me: { name: "我", badge: "我", color: "#111827", tint: "#f3f4f6" },
+const memberNames: Record<ChatSender, string> = {
+  Muse: "Muse", Gemini: "Gemini", Gpt: "GPT", DeepSeek: "DeepSeek", Me: "我",
 };
 
+function Avatar({sender}: {sender:ChatSender}) {
+  return <span className={"ag-avatar ag-avatar-"+sender} role="img" aria-label={memberNames[sender]}>
+    {sender === "Gemini" ? "Ge" : sender === "Gpt" ? "GPT" : memberNames[sender][0]}
+  </span>;
+}
+
+function MemberDot({sender}: {sender: ChatSender}) {
+  return <span className={"ag-member-dot ag-member-" + sender} aria-hidden />;
+}
+
+type ComposerMode = ChatMode | DispatchTarget | "" | "unavailable";
+type PickerItem<T> = {value: T; label: string; disabled?: boolean};
+type ChatPanel = "options" | "project" | "mode" | "history" | "context" | `project-${string}`;
+type ChatPicker = "logs" | "rounds";
+
+function ComposerPicker<T extends string>({mobile, label, value, items, icon, onChange, ...props}: {
+  mobile: boolean; label: string; value: T; items: PickerItem<T>[]; icon?: React.ReactNode;
+  open: boolean; onOpenChange: (open: boolean) => void; disabled?: boolean; onChange: (value: T) => void;
+}) {
+  if (!mobile) return <Select<T> label={label} items={items} value={value} {...props}
+    onValueChange={next => { if (next !== null) onChange(next); }} />;
+  const current = items.find(item => item.value === value)?.label ?? label;
+  return <Sheet {...props} title={label} triggerLabel={label + "，" + current}
+    trigger={<>{icon}<span>{current}</span>{!icon && <Icon name="down" size={14} />}</>}>
+    <div className="ag-choice-list">
+      {items.map(item => (
+        <button key={item.value} disabled={item.disabled} type="button" aria-pressed={item.value === value}
+          onClick={() => { onChange(item.value); props.onOpenChange(false); }}>
+          {item.label}{item.value === value && <Check size={16} aria-hidden />}
+        </button>
+      ))}
+    </div>
+  </Sheet>;
+}
+
 const NO_MESSAGES: ChatMessage[] = [];
+const legacyHint = "这台电脑不支持自定义、循环或协作。正文、附件和步骤都已保留。改用旧版派发后，请重新安排步骤。";
+const keptDraftHint = "原草稿已保留。连接支持此方式的电脑后可以继续编辑。";
 const ALL_AGENTS: AgentKind[] = ["Gemini", "Gpt"];
-const CUSTOM_MODEL_SENTINEL = "__CUSTOM_MODEL__";
+
 function sessionAgents(session: Session) {
   // An explicit list containing only future agents must not expand to everyone.
   return session.allowed_agents?.length
@@ -115,69 +145,10 @@ function takeoverDefault(paused: PausedTaskState, agent: AgentKind, selections: 
   return (role && saved?.role_defaults?.[role]?.model) || saved?.model?.trim() || "";
 }
 
-function agentShortBadge(agent: AgentKind): string {
-  if (agent === "Gemini") return "Ge";
-  if (agent === "Gpt") return "GP";
-  return "DS";
-}
-
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function formatDurationMs(ms?: number | null): string {
-  if (ms === undefined || ms === null) return "";
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
-
-function processKindIcon(kind: ProcessEventKind): string {
-  switch (kind) {
-    case "Thinking":
-      return "💭";
-    case "Command":
-      return "⌘";
-    case "FileOp":
-      return "📄";
-    case "ToolCall":
-      return "⚙";
-    case "Watchdog":
-      return "👁";
-  }
-}
-
-function processKindLabel(kind: ProcessEventKind): string {
-  switch (kind) {
-    case "Thinking":
-      return "思考";
-    case "Command":
-      return "命令";
-    case "FileOp":
-      return "文件";
-    case "ToolCall":
-      return "工具";
-    case "Watchdog":
-      return "Watchdog";
-  }
-}
-
-function processStatusLabel(status: ProcessEventStatus): string {
-  switch (status) {
-    case "Running":
-      return "进行中";
-    case "Done":
-      return "完成";
-    case "Error":
-      return "失败";
-    case "Denied":
-      return "已拒绝";
-  }
-}
-
-function knownProcessEvent(event: ProcessEvent) {
-  return event && processKindLabel(event.kind) && processStatusLabel(event.status);
 }
 
 function formatShortTime(ts: string): string {
@@ -288,16 +259,9 @@ function readFileAsBase64(file: File): Promise<{ base64: string; dataUrl: string
   });
 }
 
-function formatEffortLabel(agentName: string, effort: string): string {
-  if (agentName === "DeepSeek" && effort === "none") {
-    return "none（关闭思考）";
-  }
-  return effort;
-}
-
 function ProjectSessions({ sessions, renderItem }: {
   sessions: Session[];
-  renderItem: (session: Session, nested: boolean) => React.ReactNode;
+  renderItem: (session: Session) => React.ReactNode;
 }) {
   const [visibleCount, setVisibleCount] = useState(5);
   const hasMore = visibleCount < sessions.length;
@@ -306,7 +270,7 @@ function ProjectSessions({ sessions, renderItem }: {
     <div className="ag-project-sessions">
       {sessions.length === 0 ? (
         <div className="ag-project-sessions-empty">暂无会话</div>
-      ) : sessions.slice(0, visibleCount).map((session) => renderItem(session, true))}
+      ) : sessions.slice(0, visibleCount).map((session) => renderItem(session))}
       {hasMore && (
         <button type="button" className="ag-section-add-btn"
           onClick={() => setVisibleCount((count) => Math.min(count + 5, sessions.length))}>
@@ -321,15 +285,36 @@ export default function App({phone}:{phone?:Phone}) {
   const invoke=phone?.invoke??native;
   const [sidebar,setSidebar]=useState(false);
   const [editingSteps,setEditingSteps]=useState(false);
-  const stepControlCanLeave=useRef<(back?:boolean)=>boolean>(null);
+  const stepControlCanLeave=useRef<CanLeave>(null);
   const [sessionMenu,setSessionMenu]=useState<Session | null>(null);
   const [search, setSearch] = useState("");
   const [readingHistory, setReadingHistory] = useState(false);
-  const [options,setOptions]=useState(false);
+  const [panel, setPanel] = useState<ChatPanel | null>(null);
+  const [picker, setPicker] = useState<ChatPicker | null>(null);
+  const [takeoverFeedback, setTakeoverFeedback] = useState("");
+  const [leaveChat, setLeaveChat] = useState<(() => void) | null>(null);
+  const options = panel === "options";
+  const ChatDialog = phone ? Sheet : Dialog;
+  const panelProps = (name: ChatPanel) => ({
+    open: panel === name && !phone?.paused,
+    onOpenChange: (open: boolean) => setPanel(prev => open ? name : prev === name ? null : prev),
+  });
+  const pickerProps = (name: ChatPicker) => ({
+    open: picker === name && !phone?.paused,
+    onOpenChange: (open: boolean) => setPicker(prev => open ? name : prev === name ? null : prev),
+  });
+  function closeChatMenus() {
+    setPanel(null);
+    setPicker(null);
+  }
   const edited = useRef(new Set<keyof AppConfig>());
   const [mobileAlerts,setMobileAlerts] = useState<TaskAlert[]>([]);
-  const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
+  type WorkspaceSnapshot = AppSnapshot & {alerts?:TaskAlert[]; alert_lookup?:boolean; history?:{id:string;messages:ChatMessage[]}};
+  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const phoneSnapshot = useMemo(()=>shareSnapshot(args=>
+    invoke<WorkspaceSnapshot>("get_snapshot",args)),[invoke]);
   const [liveRuns, setLiveRuns] = useState<LiveStepRun[]>([]);
+  const [selectedBranches, setSelectedBranches] = useState<Record<string,number>>({});
   const [showSettings, setShowSettings] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
   const [updateMessage, setUpdateMessage] = useState("");
@@ -448,8 +433,6 @@ export default function App({phone}:{phone?:Phone}) {
   const [moveSessionModal, setMoveSessionModal] = useState<Session | null>(null);
   const [projectError, setProjectError] = useState<string | null>(null);
 
-  // Expandable thinking/process panels for completed messages & live event details
-  const [expandedLiveDetails, setExpandedLiveDetails] = useState<Record<string, boolean>>({});
   const [submittingApprovalId, setSubmittingApprovalId] = useState<string | null>(null);
 
   // Basic settings + global permission mode
@@ -471,9 +454,6 @@ export default function App({phone}:{phone?:Phone}) {
   const [selectionsDraft, setSelectionsDraft] = useState<
     Record<string, AgentModelSelection>
   >({});
-  const [customInputAgents, setCustomInputAgents] = useState<
-    Record<string, boolean>
-  >({});
   const [semanticRouterDraft, setSemanticRouterDraft] =
     useState<SemanticRouterConfig>({
       enabled: true,
@@ -481,8 +461,7 @@ export default function App({phone}:{phone?:Phone}) {
       model: "deepseek-flash",
     });
   const [watchdogEnabledDraft, setWatchdogEnabledDraft] = useState(true);
-  const [llmParserFallbackDraft, setLlmParserFallbackDraft] = useState(true);
-  const [customRouterModel, setCustomRouterModel] = useState(false);
+  const [llmParserFallbackDraft, setLlmParserFallbackDraft] = useState(false);
   const [rolesFilePath, setRolesFilePath] = useState("");
   const [loadingCaps, setLoadingCaps] = useState(false);
   const [modelSaveMsg, setModelSaveMsg] = useState<string | null>(null);
@@ -492,7 +471,7 @@ export default function App({phone}:{phone?:Phone}) {
   // Composer & attachments
   // A notification can open another chat before a file read or send finishes.
   const composerRevision = useRef(0);
-  type Draft = { text: string; sent?: boolean[]; files: PendingAttachment[] };
+  type Draft = { text: string; sent?: boolean[]; files: PendingAttachment[]; steps?: StepChoice[] };
   const [drafts, setDrafts] = useState(() => new Map<string, Draft>());
   // The composer project can change without switching the draft opened from the drawer.
   const draftKey = isDraftNew ? "new:" + (draftOrigin ?? "") : "session:" + activeSessionId;
@@ -509,7 +488,7 @@ export default function App({phone}:{phone?:Phone}) {
       const next = new Map(prev);
       const value = edit(prev.get(source) ?? {text:"", files:[]});
       next.delete(source);
-      if (value.text || value.files.length) next.set(target, value);
+      if (value.text || value.files.length || value.steps) next.set(target, value);
       return next;
     });
   }
@@ -590,7 +569,9 @@ export default function App({phone}:{phone?:Phone}) {
   const wasStreamVisibleRef = useRef(false);
   const dragDepthRef = useRef(0);
   const activeHistoryIdRef = useRef<string | undefined>(undefined);
-  const [jump, setJump] = useState<TaskAlert | null>(null);
+  type Jump = TaskAlert & {seq:number; verifiedHistory?:ChatMessage[]; lookedUp?:boolean};
+  const [jump, setJump] = useState<Jump | null>(null);
+  const [waitingJump, setWaitingJump] = useState<number>();
   const [historyRetry, setHistoryRetry] = useState(0);
   const [dispatchRetry, setDispatchRetry] = useState(0);
   const snapshotRef = useRef<AppSnapshot | null>(null);
@@ -608,15 +589,16 @@ export default function App({phone}:{phone?:Phone}) {
 
   // Reapply desktop events that arrive while an initial or manual snapshot is in flight.
   const snapshotEvents = useRef<(() => void)[] | null>(null);
-  async function readSnapshot() {
+  async function readSnapshot(current:()=>boolean = ()=>true) {
     const pending: (() => void)[] = [];
     snapshotEvents.current = pending;
     try {
-      const next = await invoke<AppSnapshot>("get_snapshot");
-      if (snapshotEvents.current !== pending) return;
+      const next = await (phone ? phoneSnapshot() : invoke<WorkspaceSnapshot>("get_snapshot"));
+      if (snapshotEvents.current !== pending || !current()) return;
       setSnapshot(next);
       setLiveRuns(next.live_runs);
       syncSettings(next);
+      setWaitingJump(undefined);
       phone?.onHealthy?.();
       return next;
     } finally {
@@ -668,8 +650,9 @@ export default function App({phone}:{phone?:Phone}) {
       .catch(err => {
         if (disposed) return;
         if (phone && (err instanceof WorkspacePaused || document.hidden)) return;
-        if (phone) phone.onSyncLoss?.();
-        else console.error("get_snapshot failed:", err);
+        if (phone && jumpRef.current && deferJump(jumpRef.current.seq, err)) return;
+        if (!phone) console.error("get_snapshot failed:", err);
+        else if (err?.connectionLoss) phone.onSyncLoss?.();
       });
 
     return () => {
@@ -698,36 +681,58 @@ export default function App({phone}:{phone?:Phone}) {
   const fastPoll = !showSettings && liveRuns.some(run => run.session_id === activeSessionId);
   useEffect(()=>{
     if(!phone?.ready || phone.paused) return;
-    let ended=false, timer=0, resumeTimer=0, generation=0;
+    let ended=false, timer=0, generation=0;
     if(showSettings && phone.accounts) void loadModelSettings(true);
     async function sync(){
       const ticket=++generation;
       if(!document.hidden) {
         try {
-          const next=await invoke<AppSnapshot>("get_snapshot");
-          if(!ended && ticket===generation){
-            syncSettings(next);
-            setSnapshot(next);
-            setLiveRuns(next.live_runs);
+          const id = activeHistoryIdRef.current;
+          const previous = historyRef.current;
+          const known = previous?.id === id && !previous?.error ? previous : null;
+          const next=await phoneSnapshot(
+            id ? {sessionId:id, count:known?.count, edits:known?.edits, loopRevision:known?.loopRevision} : {});
+          if(!ended && ticket===generation && !document.hidden){
+            const {history:incoming, ...state} = next;
+            syncSettings(state);
+            setSnapshot(state);
+            setLiveRuns(state.live_runs);
+            setWaitingJump(undefined);
             phone?.onHealthy?.();
-            if (shouldReloadHistory(historyRef.current, activeHistoryIdRef.current)) {
+            const session = state.sessions.find(s=>s.id===id);
+            if (id && id===activeHistoryIdRef.current && session && incoming?.id===id && Array.isArray(incoming.messages)) {
+              const messages = incoming.messages.filter(msg => msg &&
+                Object.prototype.hasOwnProperty.call(memberNames,msg.sender) && typeof msg.content==="string");
+              setHistory({id,messages,count:session.message_count,edits:session.message_edits,
+                loopRevision:session.active_loop?.target.revision});
+            } else if (id && id===activeHistoryIdRef.current && shouldReloadHistory(historyRef.current, id, session)) {
               setHistoryRetry((n) => n + 1);
             }
           }
-        }catch(e){if(!ended && ticket===generation && !document.hidden && !(e instanceof WorkspacePaused))phone?.onSyncLoss?.()}
+        }catch(e){
+          if(!ended && ticket===generation && !document.hidden && (e as {connectionLoss?:boolean})?.connectionLoss)
+            phone?.onSyncLoss?.();
+        }
       }
       if(!ended && ticket===generation)timer=window.setTimeout(sync,fastPoll?1000:4500);
     }
     const resume=()=>{
       generation++;
       clearTimeout(timer);
-      clearTimeout(resumeTimer);
-      if(!document.hidden) resumeTimer=window.setTimeout(()=>void sync(),150);
+      if(!document.hidden) void sync();
     };
     document.addEventListener("visibilitychange",resume);
+    window.addEventListener("online",resume);
+    window.addEventListener("harness-network",resume);
     timer=window.setTimeout(sync,showSettings?0:fastPoll?1000:4500);
-    return ()=>{ended=true;clearTimeout(timer);clearTimeout(resumeTimer);document.removeEventListener("visibilitychange",resume)};
-  },[showSettings,phone?.ready,phone?.paused,phone?.accounts,fastPoll]);
+    return ()=>{
+      ended=true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange",resume);
+      window.removeEventListener("online",resume);
+      window.removeEventListener("harness-network",resume);
+    };
+  },[showSettings,phone?.ready,phone?.paused,phone?.accounts,fastPoll,phoneSnapshot]);
 
   const canInterrupt=!phone || phone.tasks && phone.canAct("interrupt");
   const canTakeover=!phone || phone.tasks && phone.canAct("takeover");
@@ -738,7 +743,7 @@ export default function App({phone}:{phone?:Phone}) {
   },[phone?.tasks,phone?.paused,chatOptions,options,chatMode]);
   useEffect(()=>{
     if (!phone) return;
-    setOptions(false);
+    closeChatMenus();
     if (!canInterrupt) setStopRequest(undefined);
     if (!canTakeover) closeTakeoverModal();
     if (!phone.tasks) {
@@ -749,6 +754,7 @@ export default function App({phone}:{phone?:Phone}) {
       setMoveSessionModal(null);
     }
     if (!phone.canDispatch || phone.workspace) setEditingSteps(false);
+    if (phone.workspace) setSendError(error => error === legacyHint || error === keptDraftHint ? null : error);
     if (!phone.ready || !phone.files) setLightboxAtt(null);
     if (!phone.accounts) setShowSettings(false);
   },[phone?.ready,phone?.tasks,phone?.accounts,phone?.files,phone?.canControl,phone?.canDispatch,canInterrupt,canTakeover]);
@@ -802,7 +808,9 @@ export default function App({phone}:{phone?:Phone}) {
   // If the currently selected session was deleted externally, fall back cleanly
   useEffect(() => {
     if (snapshot && activeSessionId && !activeSession) {
-      if (jump) showAlertList(); else handleStartNewDraft(null, true);
+      if (jump) finishJump(jump.seq,"deleted");
+      else if (jumpRef.current) setActiveSessionId(null);
+      else handleStartNewDraft(null, true);
     }
   }, [snapshot, activeSessionId, activeSession]);
 
@@ -816,11 +824,14 @@ export default function App({phone}:{phone?:Phone}) {
   const loopMode = chatOptions && submitTurn && (!phone || phone.loopMode);
   const activeLoop = activeSession?.active_loop;
   const collab = chatOptions && (!phone || phone.collab);
+  const customSteps = chatOptions && (!phone || phone.customSteps);
+  const steps = draft?.steps?.map(s => participants.includes(s.agent) ? s : {agent:participants[0]}) ??
+    [{agent:participants[0]}, {agent:participants[1] ?? participants[0]}];
   const reverseSerial = !phone || phone.reverseSerial;
   const multiMode = activeLoop ? null : chatMode === "Loop" ? (loopMode && participants.length ? chatMode : null) :
     chatMode === "Collab" ? (collab && participants.length ? chatMode : null) :
-    chatOptions && participants.length===2 &&
-      (chatMode!=="ReverseSerial" || reverseSerial) ? chatMode : null;
+    chatMode === "Custom" ? (customSteps && participants.length ? chatMode : null) :
+    chatOptions && participants.length===2 ? chatMode : null;
   const paired = multiMode==="Loop" || multiMode==="Collab";
   const choices: RoleChoices = {
     execute: roles.execute && participants.includes(roles.execute.agent) ? roles.execute : {agent:participants[0]},
@@ -846,6 +857,9 @@ export default function App({phone}:{phone?:Phone}) {
   const [history, setHistory] = useState<{
     id: string;
     messages: ChatMessage[];
+    count?: number;
+    edits?: number;
+    loopRevision?: string;
     error?: string;
   } | null>(null);
   const historyRef = useRef(history);
@@ -881,18 +895,23 @@ export default function App({phone}:{phone?:Phone}) {
     let generation = 0;
     const readHistory = () => {
       const ticket=++generation;
-      if (phone && (document.hidden || phone.paused)) return;
+      const seq=jumpRef.current?.seq;
+      const outdated=()=>ticket!==generation || (seq!==undefined && jumpRef.current?.seq!==seq);
+      if (phone && (document.hidden || activeHistoryIdRef.current !== historyId)) return;
       invoke<ChatMessage[]>("get_session_messages", { sessionId: historyId })
         .then(items => {
-          if (ticket!==generation) return;
+          if (outdated()) return;
           // Ignore unknown chat records before rendering or fetching their attachments.
           const messages = phone ? items.filter(msg =>
-            msg && Object.prototype.hasOwnProperty.call(MEMBER_META, msg.sender) && typeof msg.content === "string"
+            msg && Object.prototype.hasOwnProperty.call(memberNames, msg.sender) && typeof msg.content === "string"
           ) : items;
-          setHistory({ id: historyId, messages });
+          setHistory({ id: historyId, messages, count:activeSession?.message_count, edits:activeSession?.message_edits,
+            loopRevision:activeLoop?.target.revision });
         })
         .catch(err => {
-          if (ticket!==generation || err instanceof WorkspacePaused) return;
+          if (outdated()) return;
+          if (jump && jump.seq===seq && jump.session===historyId && deferJump(seq,err)) return;
+          if (err instanceof WorkspacePaused || (phone && err?.connectionLoss)) return;
           setHistory(prev => ({
             id: historyId,
             messages: prev?.id === historyId ? prev.messages : NO_MESSAGES,
@@ -900,18 +919,15 @@ export default function App({phone}:{phone?:Phone}) {
           }));
         });
     };
-    const onOnline = () => {
-      if (shouldReloadHistory(historyRef.current, historyId)) readHistory();
-    };
-    readHistory();
-    if (phone) {
-      document.addEventListener("visibilitychange", readHistory);
-      window.addEventListener("online", onOnline);
-    }
+    // The foreground snapshot checks the message version after authentication.
+    // Invalidate an interrupted read without racing that handshake from a hidden chat.
+    const onVisibility = () => { if (document.hidden) generation++; };
+    if (!phone || !historyRef.current || historyRef.current.error ||
+        shouldReloadHistory(historyRef.current, historyId, activeSession ?? undefined)) readHistory();
+    if (phone) document.addEventListener("visibilitychange", onVisibility);
     return () => {
       generation++;
-      document.removeEventListener("visibilitychange", readHistory);
-      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [historyId, activeSession?.message_count, activeSession?.message_edits, activeLoop?.target.revision, phone && showSettings, historyRetry]);
 
@@ -919,6 +935,10 @@ export default function App({phone}:{phone?:Phone}) {
     if (isDraftNew || !activeSessionId) return [];
     return liveRuns.filter((r) => r.session_id === activeSessionId);
   }, [liveRuns, activeSessionId, isDraftNew]);
+
+  const context = useMemo(() => contextView(effectiveAllowedAgents, isDraftNew ? null : activeSession,
+    isDraftNew ? [] : messages, activeLiveRuns), [effectiveAllowedAgents, activeSession, messages, activeLiveRuns, isDraftNew]);
+  const meter = <ContextMeter view={context} {...panelProps("context")} />;
 
   const activePausedTasks = useMemo(() => {
     if (isDraftNew || !activeSessionId || !snapshot) return [];
@@ -931,7 +951,7 @@ export default function App({phone}:{phone?:Phone}) {
   }, [snapshot, activeSessionId, isDraftNew]);
 
   useEffect(() => {
-    if ((phone && (!phone.ready || phone.paused || !phoneInChat)) || !activeSession?.id || isDraftNew || showSettings) {
+    if ((phone && (!phone.ready || phone.paused || phone.offline || document.hidden || !phoneInChat)) || !activeSession?.id || isDraftNew || showSettings) {
       return;
     }
     const sid = activeSession.id;
@@ -951,7 +971,7 @@ export default function App({phone}:{phone?:Phone}) {
         });
       })
       .catch((err) => {
-        if (cancelled || err instanceof WorkspacePaused) return;
+        if (cancelled || err instanceof WorkspacePaused || (phone && (document.hidden || err?.connectionLoss))) return;
         setSessionBatches((prev) => ({
           sessionId: sid,
           items: prev.sessionId === sid ? prev.items : [],
@@ -1067,6 +1087,10 @@ export default function App({phone}:{phone?:Phone}) {
 
   useEffect(() => {
     if (!streamVisible || readingHistory || jump) return;
+    // Expanding a timeline increases scrollHeight without firing a scroll event.
+    const stream = streamRef.current;
+    if (stream && stream.scrollHeight - stream.scrollTop - stream.clientHeight > 64 &&
+        stream.querySelector(".ag-step-list")) return;
     messagesEndRef.current?.scrollIntoView({ behavior: phone ? "instant" : "smooth", block: "end" });
   }, [
     streamVisible,
@@ -1097,11 +1121,27 @@ export default function App({phone}:{phone?:Phone}) {
     }
   }, [messages, imageUrls, canOpenFiles]);
 
-  const modalOpen=!!(logBatch !== null || lightboxAtt || confirmInterruptModal || takeoverModal || sessionMenu || confirmDeleteSession ||
+  const logItems = currentBatches.filter(item => item.batch);
+  // A controlled Select can unmount without firing onOpenChange(false).
+  const pickerMounted = picker === "rounds" ? !showSettings && (!phone || phone.composer) && multiMode === "Loop" && !!selectedAgent
+    : picker === "logs" ? logBatch !== null && !!activeSession && logItems.length > 0
+    : !!takeoverModal;
+  if (picker && (phone?.paused || !pickerMounted)) setPicker(null);
+
+  useEffect(() => {
+    if (!takeoverFeedback) return;
+    const timer = window.setTimeout(() => setTakeoverFeedback(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [takeoverFeedback]);
+  useEffect(() => setTakeoverFeedback(""), [activeSessionId]);
+
+  const modalOpen=!!(leaveChat || logBatch !== null || lightboxAtt || confirmInterruptModal || takeoverModal || sessionMenu || confirmDeleteSession ||
     confirmDeleteProject || addProjectModal || renameProjectModal || moveSessionModal);
   function closeLayer() {
     const dialog=document.querySelector<HTMLDialogElement>(".phone-workspace dialog[open]");
-    if (dialog) dialog.close();
+    if (picker) setPicker(null);
+    else if (dialog) dialog.close();
+    else if (leaveChat) { setLeaveChat(null); cancelJump(); }
     else if (lightboxAtt) setLightboxAtt(null);
     else if (logBatch !== null) setLogBatch(null);
     else if (confirmInterruptModal) { if(!interrupting) setStopRequest(undefined); }
@@ -1113,45 +1153,48 @@ export default function App({phone}:{phone?:Phone}) {
     else if (renameProjectModal) setRenameProjectModal(null);
     else if (moveSessionModal) setMoveSessionModal(null);
     else if (editingSteps) closeSteps();
+    else if (panel) setPanel(null);
     else if (sidebar && search) setSearch("");
     else if (sidebar) setSidebar(false);
-    else if (options) setOptions(false);
     else if (phone && showSettings) setShowSettings(false);
     else if (phone && !isDraftNew) handleStartNewDraft();
     else return false;
     return true;
   }
-  usePhoneBack(closeLayer, !!phone && !phone.paused && (modalOpen || sidebar || options || editingSteps || showSettings || !isDraftNew));
+  usePhoneBack(closeLayer, !!phone && !phone.paused && (modalOpen || sidebar || !!panel || !!picker || editingSteps || showSettings || !isDraftNew));
   function openDrawer() {
-    setOptions(false);
+    closeChatMenus();
     setSearch("");
     setSidebar(true);
   }
-  const swipe=useDrawerSwipe(!!phone && !phone.paused && !modalOpen && !options && !editingSteps && (!showSettings || sidebar),
+  const swipe=useDrawerSwipe(!!phone && !phone.paused && !modalOpen && !panel && !picker && !editingSteps && (!showSettings || sidebar),
     sidebar, ()=>sidebar ? setSidebar(false) : openDrawer());
 
-  function openSteps() {
-    if (chatMode === "Loop" || chatMode === "Collab") {
-      setSendError("当前桌面不支持此方式，草稿已保留，请重新选择执行方式。");
+  function openSteps(overrideMode?: ChatMode | null) {
+    const mode = overrideMode !== undefined ? overrideMode : chatMode;
+    if (mode === "Loop" || mode === "Collab" || mode === "Custom") {
+      setSendError(legacyHint);
       return;
     }
     phone?.clearDispatchTarget?.();
-    setOptions(false);
+    closeChatMenus();
     setEditingSteps(true);
   }
-  function closeSteps() {
-    if (stepControlCanLeave.current?.(true) !== false) setEditingSteps(false);
+  async function closeSteps() {
+    if (await stepControlCanLeave.current?.(true) !== false) setEditingSteps(false);
   }
 
   useEffect(() => {
-    if (phone || (!modalOpen && !options)) return;
+    if (phone || (!modalOpen && !panel && !picker)) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeLayer();
+      if (isLayerEscape(e) && closeLayer()) e.preventDefault();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [
-    options,
+    panel,
+    picker,
+    leaveChat,
     lightboxAtt,
     logBatch,
     confirmInterruptModal,
@@ -1175,12 +1218,6 @@ export default function App({phone}:{phone?:Phone}) {
     );
     setLoadedSelections(built);
     setSelectionsDraft(built);
-    const customFlags: Record<string, boolean> = {};
-    for (const cap of payload.capabilities) {
-      const m = built[cap.name]?.model ?? "";
-      customFlags[cap.name] = Boolean(m && !cap.models.includes(m));
-    }
-    setCustomInputAgents(customFlags);
     const sr = payload.semantic_router ?? {
       enabled: true,
       agent: "DeepSeek",
@@ -1188,11 +1225,7 @@ export default function App({phone}:{phone?:Phone}) {
     };
     setSemanticRouterDraft(sr);
     setWatchdogEnabledDraft(payload.watchdog_enabled ?? true);
-    setLlmParserFallbackDraft(payload.llm_parser_fallback_enabled ?? true);
-    const srCap = payload.capabilities.find((c) => c.name === sr.agent);
-    setCustomRouterModel(
-      Boolean(sr.model && srCap && !srCap.models.includes(sr.model))
-    );
+    setLlmParserFallbackDraft(payload.llm_parser_fallback_enabled ?? false);
     setRolesFilePath(payload.roles_file_path);
   };
 
@@ -1213,8 +1246,9 @@ export default function App({phone}:{phone?:Phone}) {
 
   const handleToggleSettings = () => {
     if(phone && !phone.accounts) return;
+    cancelJump();
     setSidebar(false);
-    setOptions(false);
+    closeChatMenus();
     setShowSettings((prev) => {
       const next = !prev;
       if (next) {
@@ -1228,22 +1262,20 @@ export default function App({phone}:{phone?:Phone}) {
     });
   };
 
-  function canLeaveChat() {
-    if (!phone) return true;
-    if (listening || takeoverModal?.extra)
-      return window.confirm("离开当前对话会放弃语音输入或未提交的接手说明，确定继续？");
-    return true;
-  }
+  const hasUnsubmittedInput = phone && (listening || takeoverModal?.extra);
 
-  const handleStartNewDraft = (projectId: string | null = null, sessionDeleted = false) => {
-    if (!sessionDeleted && (!isDraftNew || projectId!==draftOrigin) && !canLeaveChat()) return;
-    if (phone?.target) phone.consumed();
+  const handleStartNewDraft = (projectId: string | null = null, discard = false) => {
+    if (!discard && (!isDraftNew || projectId!==draftOrigin) && hasUnsubmittedInput) {
+      setLeaveChat(() => () => handleStartNewDraft(projectId, true));
+      return;
+    }
+    cancelJump();
     if (phone?.dispatchTarget) phone.clearDispatchTarget?.();
     setSidebar(false);
     setMissingAlert("");
     setLogBatch(null);
     setJump(null);
-    setOptions(false);
+    closeChatMenus();
     setSelectedAgent("Auto");
     composerRevision.current++;
     setOverrides({});
@@ -1264,52 +1296,99 @@ export default function App({phone}:{phone?:Phone}) {
     if (!phone && isDraftNew) editDraft(() => ({ text: "", files: [] }));
   };
 
-  function showAlertList() {
-    setJump(null);
-    setShowSettings(false);
-    setOptions(false);
-    setLogBatch(null);
-    setSearch("");
-    setSidebar(true);
-    setActiveSessionId(null);
-    setMissingAlert("通知对应的内容已删除，或旧通知缺少定位信息。已返回对话列表。");
-    phone?.consumed();
-  }
-
-  const desktopAlerts = useTaskAlerts(phone ? undefined : snapshot?.sessions, liveRuns.map(r => r.pending_approval?.request_id).join(","), target => {
-    if (!target?.session) showAlertList();
-    else handleSelectSession(target.session, target);
-  }, !!phone);
+  const desktopAlerts = useTaskAlerts(phone ? undefined : snapshot?.sessions,
+    liveRuns.map(r => r.pending_approval?.request_id).join(","), !!phone);
   const alerts = phone ? {
     ...desktopAlerts,
     unread:mobileAlerts.filter(a=>phone.unread.includes(a.id)),
-    readAlert:(a:TaskAlert)=>phone.read(a.id),
-    readSession:(id:string)=>mobileAlerts.filter(a=>a.session===id&&phone.unread.includes(a.id)).forEach(a=>phone.read(a.id))
+    readAlert:phone.read,
+    readSession:(id:string)=>mobileAlerts.filter(a=>a.session===id&&phone.unread.includes(a.id)&&complete(a))
+      .forEach(a=>phone.read(identity(a,phone.instanceId)))
   } : desktopAlerts;
-  useEffect(()=>{
-    const id = phone?.target;
-    if (!id || !phone?.ready || phone.paused || phone.offline || editingSteps) return;
-    let cancelled = false;
-    let retry = 0;
-    async function openTarget() {
-      try {
-        const fresh = await invoke<AppSnapshot & {alerts?:TaskAlert[]; alert_lookup?:boolean}>("get_snapshot");
-        if (cancelled) return;
-        const target = fresh.alerts?.find(a=>a.id===id) ??
-          (fresh.alert_lookup && id !== "legacy" ? await invoke<TaskAlert | null>("get_task_alert", {id}) : null);
-        if (cancelled) return;
-        syncSettings(fresh);
-        setSnapshot(fresh);
-        setLiveRuns(fresh.live_runs);
-        if (!target?.session || !fresh.sessions.some(s=>s.id===target.session)) showAlertList();
-        else handleSelectSession(target.session, target);
-      } catch {
-        if (!cancelled) retry = window.setTimeout(openTarget, 1500);
-      }
+  const activeJump = phone ? phone.target : desktopAlerts.activeJump;
+  const jumpRef=useRef(activeJump);
+  jumpRef.current=activeJump;
+  function finishJump(seq:number, result?:JumpResult, deleted:"会话" | "内容"="会话") {
+    const active=jumpRef.current;
+    if (!active || active.seq!==seq) return;
+    jumpRef.current=undefined;
+    if (result==="matched") {
+      lastRestoredKeyRef.current = [streamMountGenRef.current, activeSessionId, 1, messages.length > 0 ? 1 : 0].join(":");
+      const stream = streamRef.current;
+      setReadingHistory(!!stream && stream.scrollHeight - stream.scrollTop - stream.clientHeight > 64);
+      alerts.readAlert(active.target);
+    } else if (result) {
+      setShowSettings(false);
+      closeChatMenus();
+      setLogBatch(null);
+      setSearch("");
+      setSidebar(true);
+      if (result==="deleted") setActiveSessionId(null);
+      setMissingAlert(result==="deleted" ? `通知对应的${deleted}已删除，已返回对话列表。` :
+        result==="unlocatable" ? "定位证据不足，请在对话中查看。" :
+        complete(active.target) ? "该通知对应的状态已更新，请查看最新进展。" :
+        "旧通知缺少定位版本信息，请查看最新对话状态。");
     }
-    void openTarget();
-    return ()=>{cancelled = true; clearTimeout(retry);};
-  },[phone?.target,phone?.paused,phone?.ready,phone?.offline,editingSteps,invoke]);
+    setJump(null);
+    setWaitingJump(undefined);
+    if (phone) phone.consumed(seq);
+    else desktopAlerts.finishJump(seq);
+  }
+  function cancelJump() {
+    if (jumpRef.current) finishJump(jumpRef.current.seq);
+  }
+  // Keep the active FIFO ticket until a successful snapshot, even if this is
+  // the first failed request and the connection still reads as online.
+  function deferJump(seq:number, error:unknown) {
+    if (!phone || jumpRef.current?.seq!==seq || !waitForJumpSync(error,phone.onSyncLoss)) return false;
+    setWaitingJump(seq);
+    setJump(null);
+    return true;
+  }
+  function lookupFailed(seq:number, error:unknown) {
+    if (!deferJump(seq,error)) finishJump(seq,"unlocatable");
+  }
+  async function lookupClick(active:ActiveJump,current:()=>boolean,session?:string) {
+    const {seq,target:clicked}=active;
+    if (!complete(clicked) || clicked.scope!==phone?.instanceId) {
+      finishJump(seq,"stale");
+      return;
+    }
+    // A cold-start snapshot may already include the exact target. Recheck it
+    // directly, and always recheck after history loads (even for equal tokens).
+    const targeted=phone && snapshot?.alert_lookup && (session || snapshot.alerts?.some(
+      row=>matchesAlert(clicked,row.session,row,phone.instanceId)));
+    const fresh=targeted ? snapshot : await readSnapshot(current);
+    if (!current()) return;
+    if (!fresh) return finishJump(seq,"unlocatable");
+    const rows=phone ? fresh.alerts : await desktopAlerts.refreshAlerts(current);
+    if (!current()) return;
+    const listed=rows?.find(a=>a.id===clicked.id);
+    const result=(!targeted && listed) || (!phone || fresh.alert_lookup
+      ? await invoke<AlertLookup>("get_task_alert",{id:clicked.id,
+          rejectedMessage:clicked.kind==="rejected" ? clicked.message : undefined}) : null);
+    if (!current()) return;
+    const row=resolveAlertClick(clicked,fresh.sessions,result,phone?.instanceId,session);
+    if (typeof row==="string") return finishJump(seq,row);
+    return {...row,lookedUp:!listed};
+  }
+  const jumpWaiting=!!activeJump && (!jumpReady(!!snapshot,phone) || waitingJump===activeJump.seq);
+  useEffect(()=>{
+    if (!activeJump) { setJump(null); return; }
+    if (jumpWaiting) return;
+    const timer=window.setTimeout(()=>finishJump(activeJump.seq,"unlocatable"),60000);
+    return ()=>clearTimeout(timer);
+  },[activeJump,jumpWaiting]);
+  useEffect(()=>{
+    if (!activeJump || jump || jumpWaiting || (phone && editingSteps)) return;
+    const {seq}=activeJump;
+    let cancelled=false;
+    const current=()=>!cancelled && jumpRef.current?.seq===seq;
+    void lookupClick(activeJump,current).then(row=>{
+      if (row && current()) handleSelectSession(row.session,{...row,seq});
+    }).catch(err=>{ if(current()) lookupFailed(seq,err); });
+    return ()=>{cancelled=true};
+  },[activeJump,Boolean(snapshot),jump,jumpWaiting,phone?.paused,phone?.ready,editingSteps,invoke]);
   useEffect(() => {
     const dt = phone?.dispatchTarget;
     if (!phone?.ready || phone.paused || !dt || !snapshot) return;
@@ -1367,26 +1446,71 @@ export default function App({phone}:{phone?:Phone}) {
       if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
   }, [phone?.dispatchTarget?.seq, phone?.ready, phone?.paused, dispatchRetry]);
+  // A snapshot can change the history while the second lookup is in flight.
+  // Wait for the matching load and only reveal against the array we checked.
+  const loadedForJump = history?.id===historyId && history?.count===activeSession?.message_count &&
+    history?.edits===activeSession?.message_edits && !history?.error;
+  const verifiedJump = loadedForJump && jump?.verifiedHistory===messages ? jump : null;
   useEffect(() => {
-    // A history response may arrive while a tool covers the mounted chat.
-    if (phone?.paused || !jump || jump.session !== historyId || history?.id !== historyId || history.error) return;
-    const nodes = document.querySelectorAll<HTMLElement>("[data-alert-message],[data-alert-request],[data-alert-paused]");
-    if (revealAlert(jump, Array.from(nodes))) {
-      lastRestoredKeyRef.current = [streamMountGenRef.current, activeSessionId, 1, messages.length > 0 ? 1 : 0].join(":");
-      setReadingHistory(true);
-      alerts.readAlert(jump);
-      setJump(null);
-    } else {
-      showAlertList();
+    if (!activeJump || !jump || jump.seq!==activeJump.seq || phone?.paused || jumpWaiting) return;
+    const {seq}=activeJump;
+    if (jump.session!==historyId || showSettings) return finishJump(seq);
+    if (!history || history.id!==historyId) return;
+    if (history.error) return finishJump(seq,"unlocatable");
+    if (loadedForJump && !verifiedJump) {
+      // Requery after loading history. A quota check may have replaced the
+      // checkpoint without changing the popup token.
+      let cancelled=false;
+      const current=()=>!cancelled && jumpRef.current?.seq===seq;
+      void lookupClick(activeJump,current,jump.session).then(row=>{
+        if (row && current()) setJump({...row,seq,verifiedHistory:messages});
+      }).catch(err=>{ if(current()) lookupFailed(seq,err); });
+      return ()=>{cancelled=true};
     }
-  }, [jump, history, historyId, activeLiveRuns, activePausedTasks, phone?.paused]);
+  }, [activeJump,jump,jumpWaiting,history,historyId,loadedForJump,verifiedJump,phone?.paused,showSettings,invoke]);
+  // Unrelated progress updates must neither extend the frame budget nor leave
+  // the final check looking at a superseded card or alert.
+  const rendered = {activePausedTasks,activeLiveRuns,mobileAlerts};
+  const latestRender = useRef(rendered);
+  React.useLayoutEffect(()=>{latestRender.current=rendered;});
+  React.useLayoutEffect(() => {
+    const jump=verifiedJump;
+    if (!activeJump || !jump || jump.seq!==activeJump.seq || phone?.paused || jumpWaiting ||
+      history?.id!==jump.session || showSettings) return;
+    const {seq,target}=activeJump;
+    return seekVisible(()=>{
+      if (jumpRef.current?.seq!==seq || activeHistoryIdRef.current!==jump.session) return "stale";
+      if (document.hidden || !streamRef.current) return;
+      const {activePausedTasks,activeLiveRuns,mobileAlerts}=latestRender.current;
+      const latest=phone ? mobileAlerts.find(t=>t.id===target.id) : desktopAlerts.currentAlert(target.id);
+      // A full phone window may exclude an older result. In that case lookupClick
+      // already checked it separately with get_task_alert.
+      if (!matchesAlert(target,jump.session,latest ?? (jump.lookedUp ? jump : undefined),phone?.instanceId))
+        return "stale";
+      if (target.kind==="takeover") {
+        if (!activePausedTasks.some(t=>t.task_id===jump.task && sameTarget(target,{...target,pause:t.target}))) return "stale";
+      } else if (target.kind==="approval") {
+        if (!activeLiveRuns.some(r=>r.task_id===jump.task && r.pending_approval?.request_id===target.request)) return "stale";
+      } else if (!messages.some(m=>m.id===target.message)) {
+        return messages.length===activeSession?.message_count ? "deleted" : "unlocatable";
+      }
+      const nodes=streamRef.current.querySelectorAll<HTMLElement>("[data-alert-message],[data-alert-request],[data-alert-paused]");
+      if (revealAlert(jump,Array.from(nodes))) return "matched";
+    },result=>finishJump(seq,result,"内容"));
+  }, [activeJump,verifiedJump,jumpWaiting,historyId,phone?.paused,phone?.instanceId,showSettings]);
 
-  function handleSelectSession(sessionId: string, notification?: TaskAlert, fromDispatch = false) {
-    if (phone?.target) phone.consumed();
+  function handleSelectSession(sessionId: string, notification?: Jump, fromDispatch = false, discard = false) {
+    if (!discard && activeSessionId !== sessionId && hasUnsubmittedInput) {
+      setLeaveChat(() => () => {
+        if (!notification || jumpRef.current?.seq === notification.seq)
+          handleSelectSession(sessionId, notification, fromDispatch, true);
+      });
+      return;
+    }
+    if (!notification) cancelJump();
     if (!fromDispatch && phone?.dispatchTarget) phone.clearDispatchTarget?.();
-    if (activeSessionId !== sessionId && !canLeaveChat()) return;
     setSidebar(false);
-    setOptions(false);
+    closeChatMenus();
     setSessionMenu(null);
     if (activeSessionId !== sessionId) {
       composerRevision.current++;
@@ -1444,12 +1568,11 @@ export default function App({phone}:{phone?:Phone}) {
     return readSnapshot().catch(() => undefined);
   };
 
-  const logItems = currentBatches.filter(item => item.batch);
   const batchName = (item: SessionBatchItem) => [displayTitle(item.title || activeSession?.title || item.session, item.task),
     item.steps?.map(step=>step.agent).join(" → ")].filter(Boolean).join(" · ");
   const report = phone && batchReport(logItems.find(item=>item.batch===logBatch),phone);
   const openLogs = (id = logItems[0]?.batch) => {
-    setOptions(false);
+    closeChatMenus();
     setLogBatch(id || "");
     if (id) void handleLoadBatchLogs(id);
   };
@@ -1465,7 +1588,7 @@ export default function App({phone}:{phone?:Phone}) {
   };
 
   const handleToggleDraftAgent = (agent: AgentKind) => {
-    if (chatMode !== "Collab" && chatMode !== "Loop") setChatMode(null);
+    if (chatMode === "Parallel") setChatMode(null);
     setDraftAllowed((prev) => {
       if (prev.includes(agent)) {
         if (prev.length <= 1) return prev;
@@ -1684,82 +1807,16 @@ export default function App({phone}:{phone?:Phone}) {
     void persistConfig(mode, "perm");
   };
 
-  const handleModelChange = (
-    cap: AgentCapability,
-    newModel: string,
-    isCustomMode: boolean
-  ) => {
-    const available = settingsEfforts(cap, newModel);
-    setCustomInputAgents((prev) => ({ ...prev, [cap.name]: isCustomMode }));
-    setSelectionsDraft((prev) => {
-      const current = prev[cap.name];
-      let nextEffort = current?.effort ?? "";
-      if (!nextEffort || !available.includes(nextEffort)) {
-        nextEffort =
-          available.find((e) => e === "medium" || e === "high") ||
-          available[0] ||
-          "high";
-      }
-      return {
-        ...prev,
-        [cap.name]: {
-          ...current,
-          model: newModel,
-          effort: nextEffort,
-          available_efforts: available,
-        },
-      };
-    });
-  };
-
-  const handleModelSelectChange = (cap: AgentCapability, value: string) => {
-    if (value === CUSTOM_MODEL_SENTINEL) {
-      setCustomInputAgents((prev) => ({ ...prev, [cap.name]: true }));
-      return;
-    }
-    handleModelChange(cap, value, false);
-  };
-
-  const handleEffortChange = (cap: AgentCapability, newEffort: string) => {
-    setSelectionsDraft((prev) => {
-      const current = prev[cap.name];
-      const model = current?.model ?? cap.models[0] ?? "";
-      const available = settingsEfforts(cap, model);
-      return {
-        ...prev,
-        [cap.name]: {
-          ...current,
-          model,
-          effort: newEffort,
-          available_efforts: available,
-        },
-      };
-    });
-  };
-
   const handleRouterAgentChange = (newAgent: string) => {
     const cap = capabilities.find((c) => c.name === newAgent);
     const defaultModel =
       newAgent === "DeepSeek" && (!cap || cap.models.includes("deepseek-flash"))
         ? "deepseek-flash"
         : cap?.models[0] || "";
-    setCustomRouterModel(false);
     setSemanticRouterDraft((prev) => ({
       ...prev,
       agent: newAgent,
       model: defaultModel,
-    }));
-  };
-
-  const handleRouterModelSelectChange = (value: string) => {
-    if (value === CUSTOM_MODEL_SENTINEL) {
-      setCustomRouterModel(true);
-      return;
-    }
-    setCustomRouterModel(false);
-    setSemanticRouterDraft((prev) => ({
-      ...prev,
-      model: value,
     }));
   };
 
@@ -1968,7 +2025,7 @@ export default function App({phone}:{phone?:Phone}) {
       return;
     }
     if (phone && !phone.tasks) {
-      if (phone.ready && phone.canControl) setOptions(true);
+      if (phone.ready && phone.canControl) setPanel("options");
       else if (phone.canDispatch) openSteps();
       else phone.open("connection");
       return;
@@ -2006,13 +2063,14 @@ export default function App({phone}:{phone?:Phone}) {
       if (multiMode==="Loop" && composer===composerRevision.current) setChatMode(null);
       const createdHere = isDraftNew && composer === composerRevision.current;
       editDraft(d => ({
+        steps: d.steps,
         text: Array.from(d.text).filter((_,i)=>!d.sent?.[i]).join(""),
         files: d.files.filter(file => !pendingFiles.includes(file)),
       }), createdHere ? "session:" + result.session_id : undefined);
       // Write receipts omit live_runs. Keep other cards until get_snapshot refreshes them.
       if (createdHere) {
         setActiveSessionId(result.session_id);
-        setOptions(false);
+        closeChatMenus();
         if (draftProjectId) {
           setCollapsedProjects((prev) => ({ ...prev, [draftProjectId]: false }));
         }
@@ -2020,7 +2078,7 @@ export default function App({phone}:{phone?:Phone}) {
     };
     const key = submitTurn ? Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,"0")).join("") : "legacy";
     try {
-      const request = chatRequest({submitTurn,chatOptions,reverseSerial,collab,loopMode}, activeLoop ? null : chatMode, {
+      const request = chatRequest({submitTurn,chatOptions,reverseSerial,collab,loopMode,customSteps}, activeLoop ? null : chatMode, {
         sessionId: activeSessionId,
         newSessionTitle: null,
         newSessionAllowedAgents: isDraftNew ? effectiveAllowedAgents : null,
@@ -2029,11 +2087,11 @@ export default function App({phone}:{phone?:Phone}) {
         selectedAgent: selectedAgent === null ? null : multiMode ? "All" : selectedAgent,
         ...(chatOptions && selectedAgent && {
           chatOptions: {
-            mode: multiMode==="ReverseSerial" ? "Serial" : multiMode ?? undefined,
-            reverse: multiMode==="ReverseSerial" || undefined,
+            mode: multiMode ?? undefined,
+            ...(multiMode==="Custom" && {custom_steps:steps}),
             ...(paired && {roles:choices}),
             ...(multiMode==="Loop" && {max_rounds:maxRounds}),
-            selections: paired || activeLoop ? {} : Object.fromEntries(effectiveAllowedAgents.filter(a=>overrides[a] &&
+            selections: paired || multiMode==="Custom" || activeLoop ? {} : Object.fromEntries(effectiveAllowedAgents.filter(a=>overrides[a] &&
               (multiMode ? phoneAgents.includes(a) : selectedAgent==="Auto" || selectedAgent===a))
               .map(a=>[a,overrides[a]])),
           },
@@ -2133,7 +2191,6 @@ export default function App({phone}:{phone?:Phone}) {
 
   const stopQuotaRecovery = async (task: TaskRecord, cancel: boolean) => {
     if (!task.session_id) { setSendError("缺少会话信息，请刷新对话后再试。"); return; }
-    if (cancel && !window.confirm("取消这项任务？取消后将无法继续已暂停的步骤。")) return;
     setSendError(null);
     try {
       const updated = await invoke<AppSnapshot>("stop_quota_recovery", {
@@ -2216,7 +2273,7 @@ export default function App({phone}:{phone?:Phone}) {
     const step = paused.task.steps[paused.failed_step_pos];
     const originalAgent = step?.agent ?? paused.failed_agent;
     const preferredAgent = effectiveAllowedAgents.includes(originalAgent) ? originalAgent : effectiveAllowedAgents[0];
-    if (!preferredAgent) { window.alert("本会话没有可用的接手成员。"); return; }
+    if (!preferredAgent) { setTakeoverFeedback("本会话没有可用的接手成员。"); return; }
     setSendError(null);
     const cap = capabilities.find((c) => c.agent === preferredAgent);
     const liveModels = takeoverLiveModels(cap);
@@ -2321,10 +2378,9 @@ export default function App({phone}:{phone?:Phone}) {
         setSnapshot(updated);
       }
       closeTakeoverModal();
-      window.alert("已提交接手请求，请在本对话查看执行进度。");
+      setTakeoverFeedback("已提交接手请求，请在本对话查看执行进度。");
     } catch (err) {
-      window.alert("接手失败，请核对任务状态和接手配置。\n" + String(err));
-      setSendError(`接手失败: ${String(err)}`);
+      setSendError(`接手失败，请核对任务状态和接手配置。\n${String(err)}`);
     } finally {
       setSubmittingTakeover(false);
     }
@@ -2342,170 +2398,49 @@ export default function App({phone}:{phone?:Phone}) {
     !snapshot.poller_status.includes("失败") &&
     !snapshot.poller_status.includes("未配置");
 
-  const renderSessionItem = (sess: Session, nested: boolean) => {
+  const renderSessionItem = (sess: Session) => {
     const unread = alerts.unread.filter(t => t.session === sess.id).length;
-    const isSelected = !showSettings && !isDraftNew && activeSessionId === sess.id;
-    const hasPendingApproval = liveRuns.some(
-      (r) => r.session_id === sess.id && Boolean(r.pending_approval)
-    );
+    const hasPendingApproval = liveRuns.some(r => r.session_id === sess.id && r.pending_approval);
+    const project = matches && sess.project_id && projectById[sess.project_id];
+    const members = sessionAgents(sess).map(agentDisplayName).join("、");
     return (
-      <div
-        key={sess.id}
-        className={`ag-session-item ${nested ? "ag-session-item-nested" : ""} ${
-          isSelected ? "ag-session-item-active" : ""
-        }`}
-        onClick={() => handleSelectSession(sess.id)}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            handleSelectSession(sess.id);
-          }
-        }}
-      >
-        {matches && sess.project_id && projectById[sess.project_id] &&
-          <small className="ag-project-name">{projectById[sess.project_id].name}</small>}
-        <div className="ag-session-row1">
-          {unread > 0 && <span className="ag-approval-dot-tag">{unread} 未读</span>}
-          <span className="ag-session-title" title={sess.title}>
-            {sess.title}
+      <div key={sess.id} className="ag-session-item">
+        <button className="ag-session-open" type="button" onClick={() => handleSelectSession(sess.id)}
+          title={members ? sess.title + " · " + members : sess.title}
+          aria-current={!showSettings && activeSessionId === sess.id ? "true" : undefined}>
+          {project && <small>{project.name}</small>}
+          <span className="ag-session-line">
+            <span className="ag-session-title">{sess.title}</span>
+            <time className="ag-session-time">{formatShortTime(sess.updated_at)}</time>
           </span>
-          <span className="ag-session-time">
-            {formatShortTime(sess.updated_at)}
-          </span>
-        </div>
-        <div className="ag-session-row2">
-          <div className="ag-session-agents">
-            {sessionAgents(sess).map(
-              (a) => (
-                <span
-                  key={a}
-                  className="ag-mini-pill"
-                  style={{
-                    color: MEMBER_META[a].color,
-                    backgroundColor: MEMBER_META[a].tint,
-                  }}
-                >
-                  {agentShortBadge(a)}
-                </span>
-              )
-            )}
-            {hasPendingApproval ? (
-              <span className="ag-approval-dot-tag">待批准</span>
-            ) : (
-              sess.running_count > 0 && (
-                <span className="ag-running-tag">
-                  <span className="ag-running-dot" />
-                  运行中{sess.running_count > 1 ? ` (${sess.running_count})` : ""}
-                </span>
-              )
-            )}
-            {(sess.queued_count ?? 0) > 0 && (
-              <span className="ag-queued-tag">
-                排队中 ({sess.queued_count})
+          <span className="ag-session-meta">
+            {unread > 0 && <span>{unread} 未读</span>}
+            {hasPendingApproval ? <span>待批准</span> : sess.running_count > 0 && (
+              <span className="ag-running-tag"><span className="ag-running-dot" />
+                运行中{sess.running_count > 1 && ` (${sess.running_count})`}
               </span>
             )}
-            {pausedSessionIds.has(sess.id) && (
-              <span className="ag-paused-tag">{pausedSessionIds.get(sess.id)}</span>
-            )}
-          </div>
-          <div className="ag-session-item-actions">
-            <button
-              type="button"
-              className="ag-session-icon-btn"
-              title="更改所属项目"
-              onClick={(e) => {
-                e.stopPropagation();
-                setMoveSessionModal(sess);
-              }}
-            >
-              {phone ? <Icon name="folder"/> : "📁"}
-            </button>
-            <button
-              type="button"
-              className="ag-session-delete"
-              title="删除会话"
-              onClick={(e) => {
-                e.stopPropagation();
-                setConfirmDeleteSession(sess);
-              }}
-            >
-              ×
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  };
-
-  const renderProcessEventRow = (ev: ProcessEvent, keyPrefix: string, alwaysShowDetail: boolean) => {
-    const detailKey = `${keyPrefix}-${ev.id}`;
-    if (ev.thought_source === "Commentary" && ev.detail) {
-      return <div key={detailKey} className="ag-commentary"><MarkdownView content={ev.detail} compact /></div>;
-    }
-    const hasDetail = Boolean(ev.detail);
-    const expanded = alwaysShowDetail || Boolean(expandedLiveDetails[detailKey]);
-    const durText = formatDurationMs(ev.duration_ms);
-
-    return (
-      <div key={detailKey} className="ag-step-item">
-        <button type="button" disabled={!hasDetail} aria-expanded={hasDetail ? expanded : undefined}
-          className={`ag-step-row ${hasDetail && !alwaysShowDetail ? "ag-step-row-clickable" : ""}`}
-          onClick={() => {
-            if (hasDetail && !alwaysShowDetail) {
-              setExpandedLiveDetails((prev) => ({
-                ...prev,
-                [detailKey]: !prev[detailKey],
-              }));
-            }
-          }}
-        >
-          <span className={`ag-step-icon ag-step-icon-${ev.kind.toLowerCase()}`}>
-            {processKindIcon(ev.kind)}
-          </span>
-          <span className="ag-step-title" title={eventLabel(ev)}>
-            {hasDetail && (expanded ? "▾ " : "▸ ")}{eventLabel(ev)}
-          </span>
-          <span className="ag-step-meta">
-            {durText && <span className="ag-step-dur">{durText}</span>}
-            {ev.status === "Running" ? (
-              <span className="ag-step-spinner" title="进行中" />
-            ) : ev.status === "Done" ? (
-              <span className="ag-step-ok" title="完成">✓</span>
-            ) : ev.status === "Denied" ? (
-              <span className="ag-step-denied" title="已拒绝">已拒绝</span>
-            ) : (
-              <span className="ag-step-err" title="出错">!</span>
-            )}
+            {sess.review_status && <span>{sess.review_status.replace(/^已完成（审查(.+)）$/, "审查 $1")}</span>}
+            {!!sess.queued_count && <span>排队中 ({sess.queued_count})</span>}
+            {pausedSessionIds.has(sess.id) && <span>{pausedSessionIds.get(sess.id)}</span>}
           </span>
         </button>
-        {hasDetail && expanded &&
-          (ev.kind === "Thinking" ? (
-            <div className="ag-step-detail ag-step-detail-thinking">
-              <MarkdownView content={ev.detail ?? ""} compact />
-            </div>
-          ) : (
-            <pre className="ag-step-detail">{ev.detail}</pre>
-          ))}
+        <div className="ag-session-item-actions">
+          <button type="button" title="更改所属项目" aria-label={"更改所属项目 " + sess.title}
+            onClick={() => setMoveSessionModal(sess)}><Icon name="folder" size={16} /></button>
+          <button type="button" title="删除会话" aria-label={"删除会话 " + sess.title}
+            onClick={() => setConfirmDeleteSession(sess)}><Trash2 size={16} aria-hidden /></button>
+        </div>
       </div>
     );
   };
 
   const historyRows = useMemo(() => showSettings ? null : messages.map((msg) => {
-      const meta = MEMBER_META[msg.sender] ?? MEMBER_META.Muse;
-      if (msg.is_status && !msg.turn_meta && !msg.process_events?.length) {
+      const name = memberNames[msg.sender];
+      if (msg.is_status && !msg.turn_meta && !msg.process_events?.length && msg.process_duration_secs == null) {
         return (
           <div key={msg.id} data-alert-message={msg.id} className="ag-status-line">
-            <span
-              className="ag-status-badge"
-              style={{
-                color: meta.color,
-                backgroundColor: meta.tint,
-              }}
-            >
-              {meta.name}
-            </span>
+            <span className="ag-status-badge"><MemberDot sender={msg.sender} />{name}</span>
             <span className="ag-status-content">{messageText(msg)}</span>
             <span className="ag-status-time">
               {formatShortTime(msg.timestamp)}
@@ -2515,12 +2450,13 @@ export default function App({phone}:{phone?:Phone}) {
       }
 
       const isMe = msg.sender === "Me";
+      const meta = msg.turn_meta;
+      const model = replyModel(meta,msg.sender);
       const atts = msg.attachments ?? [];
       const imgAtts = atts.filter((a) => a.is_image);
       const fileAtts = atts.filter((a) => !a.is_image);
       const hiddenImageKeys = collectHiddenImageKeys(atts);
       const displayContent = formatDisplayMessageContent(messageText(msg), hiddenImageKeys);
-      const procEvents = msg.process_events?.filter(knownProcessEvent) ?? [];
 
       return (
         <div
@@ -2528,40 +2464,16 @@ export default function App({phone}:{phone?:Phone}) {
           data-alert-message={msg.id}
           className={`ag-msg-row ${isMe ? "ag-msg-row-me" : ""}`}
         >
-          {!isMe && (
-            <div
-              className="ag-avatar"
-              style={{
-                color: meta.color,
-                backgroundColor: meta.tint,
-                borderColor: `${meta.color}33`,
-              }}
-              title={meta.name}
-            >
-              {meta.badge}
-            </div>
-          )}
-          <div className={`ag-msg-col ${isMe ? "ag-msg-col-me" : ""}`}>
-            <div
-              className={`ag-msg-head ${isMe ? "ag-msg-head-me" : ""}`}
-            >
-              {phone && !isMe && (
-                <span
-                  className="phone-sender-dot"
-                  style={{ backgroundColor: meta.color }}
-                  aria-hidden="true"
-                />
-              )}
-              <span className="ag-msg-sender">{meta.name}</span>
-              {msg.is_queued && (
-                <span className="ag-queued-pill">[排队中]</span>
-              )}
-              <span className="ag-msg-time" title={msg.timestamp}>{phone ? formatShortTime(msg.timestamp) : msg.timestamp}</span>
-            </div>
-            {msg.turn_meta?.mode && <TurnDetails meta={msg.turn_meta}/>}
-            {procEvents.length > 0 && <div className="ag-step-list ag-history-timeline">
-              {procEvents.map((ev, i) => renderProcessEventRow(ev, msg.id + "-" + (ev.seq ?? i), false))}
+          <Avatar sender={msg.sender}/>
+          <div className={isMe ? "ag-msg-col ag-msg-col-me" : "ag-msg-col"}>
+            {(model || msg.is_queued) && <div className="ag-msg-head">
+              {model && <span className="ag-msg-sender">{model}</span>}
+              {msg.is_queued && <span className="ag-queued-pill">排队中</span>}
             </div>}
+            <ProcessTimeline events={msg.process_events?.filter(knownProcessEvent) ?? []}
+              scope={[activeSessionId,msg.task_id,msg.sender,meta?.step,msg.process_events?.[0]?.timestamp,msg.process_events?.[0]?.id ?? msg.id].join(":")}
+              status={meta?.status} duration={msg.process_duration_secs} />
+            {meta && <TurnDetails meta={meta} />}
             {displayContent && (
               <div
                 className={`ag-bubble ${
@@ -2622,7 +2534,7 @@ export default function App({phone}:{phone?:Phone}) {
                     title={`点击打开：${att.file_path}`}
                     onClick={() => void handleOpenFile(att.file_path)}
                   >
-                    <span className="ag-file-icon">📄</span>
+                    <FileText size={18} aria-hidden />
                     <span className="ag-file-meta">
                       <span className="ag-file-name">
                         {att.file_name}
@@ -2639,7 +2551,7 @@ export default function App({phone}:{phone?:Phone}) {
           </div>
         </div>
       );
-    }), [showSettings, messages, expandedLiveDetails, imageUrls, handleOpenFile, canOpenFiles, phone]);
+    }), [showSettings, messages, imageUrls, handleOpenFile, canOpenFiles, activeSessionId]);
 
   const takeoverCap = capabilities.find((c) => c.agent === takeoverModal?.agent);
   const takeoverModels = takeoverLiveModels(takeoverCap);
@@ -2677,20 +2589,12 @@ export default function App({phone}:{phone?:Phone}) {
           <button key={agent} type="button" aria-pressed={checked}
             className={`ag-agent-toggle ${checked ? "ag-agent-toggle-on" : ""}`}
             onClick={() => handleToggleDraftAgent(agent)}>
-            {checked ? "✓ " : ""}{agentDisplayName(agent)}
+            {checked && <Check size={14} aria-hidden />}{agentDisplayName(agent)}
           </button>
         );
       })}
     </div>
   );
-  const executionBadge = activeSession && (
-    <span className="ag-header-agent-pill" aria-live="polite" title="当前执行请求配置，实际模型以 CLI 审计结果为准">
-      {activeLiveRuns.length > 0
-        ? activeLiveRuns.map((r) => `${agentDisplayName(r.agent)} / ${r.model || "CLI 默认模型"} / ${r.effort || "默认强度"}`).join(" · ")
-        : activeSession.last_execution || "未执行"}
-    </span>
-  );
-
   const drawerSessions = matches ?? sessions;
   const renderPhoneSessionItem = (sess: Session, showProjectTag = false) => {
     const unreadCount = alerts.unread.filter((t) => t.session === sess.id).length;
@@ -2733,6 +2637,7 @@ export default function App({phone}:{phone?:Phone}) {
                 </span>
               )
             )}
+            {sess.review_status && <span className="phone-pill">{sess.review_status.replace(/^已完成（审查(.+)）$/, "审查 $1")}</span>}
             {(sess.queued_count ?? 0) > 0 && (
               <span className="phone-pill">排队中 ({sess.queued_count})</span>
             )}
@@ -2758,16 +2663,95 @@ export default function App({phone}:{phone?:Phone}) {
     );
   };
 
+  const projectList = <>
+    {projectError && <div className="ag-project-err">{projectError}</div>}
+    {!projects.length && <div className="ag-projects-empty">尚未添加项目文件夹</div>}
+    {projects.map(project => {
+      const expanded = !(collapsedProjects[project.id] ?? !!phone);
+      const items = sessionsByProject[project.id] ?? [];
+      const actions = <>
+        <button type="button" aria-label={"在 " + project.name + " 新建对话"} title="新建对话" onClick={() => {
+          setCollapsedProjects(prev => ({...prev, [project.id]: false}));
+          handleStartNewDraft(project.id);
+        }}><Icon name="add" size={16} />{!phone && "新建对话"}</button>
+        <button type="button" aria-label={"重命名 " + project.name} title="重命名项目"
+          onClick={() => { setPanel(null); setRenameProjectModal({project, name: project.name}); }}>
+          <Pencil size={16} aria-hidden />{!phone && "重命名项目"}
+        </button>
+        <button type="button" aria-label={"移除 " + project.name} title="从列表移除项目（不删除磁盘文件）"
+          onClick={() => { setPanel(null); setConfirmDeleteProject(project); }}>
+          <Icon name="close" size={16} />{!phone && "移除项目"}
+        </button>
+      </>;
+      return <div key={project.id} className="ag-project-group">
+        <Collapsible className="ag-project-section" open={expanded}
+          onOpenChange={open => setCollapsedProjects(prev => ({ ...prev, [project.id]: !open }))}
+          trigger={<span className="ag-project-row" title={project.path}>
+            <Icon name="folder" size={16} /><span>{project.name}</span><small>{items.length}</small>
+          </span>}>
+          <ProjectSessions sessions={items} renderItem={phone ? session => renderPhoneSessionItem(session) : renderSessionItem} />
+        </Collapsible>
+        {(!phone || phone.tasks) && <div className="ag-project-actions">
+          {phone ? actions : (
+            <Popover label={project.name + " 项目操作"} trigger={<Icon name="more" size={16} />}
+              {...panelProps(`project-${project.id}`)}>
+              <div className="ag-choice-list">{actions}</div>
+            </Popover>
+          )}
+        </div>}
+      </div>;
+    })}
+  </>;
+
+  const activeHeader = activeSession && (
+    <div className="ag-active-header">
+      <h1 className="ag-topbar-title" title={activeSession.title}>{activeSession.title}</h1>
+      <div className="ag-header-badges">
+        {effectiveAllowedAgents.map(agent => (
+          <span key={agent}><MemberDot sender={agent} />{agentDisplayName(agent)}</span>
+        ))}
+        {activeSession.running_count > 0 && <span className="ag-running-tag">
+          <span className="ag-running-dot" />运行中{activeSession.running_count > 1 && ` (${activeSession.running_count})`}
+        </span>}
+        {!!activeSession.queued_count && <span>排队中 ({activeSession.queued_count})</span>}
+      </div>
+    </div>
+  );
+  const sendOptions = <div className="ag-send-options">
+    {(!phone || phone.canAct("message")) && <label>
+      仅记录，不派发
+      <Switch label="仅记录，不派发" checked={selectedAgent === null}
+        disabled={!phone && !effectiveAllowedAgents.length}
+        onCheckedChange={checked => { setChatMode(null); setSelectedAgent(checked ? null : "Auto"); }} />
+    </label>}
+    {draftAdmission}
+    {chatOptions && selectedAgent && !multiMode && !activeLoop && <MessageModels
+      agents={selectedAgent === "Auto" ? effectiveAllowedAgents : [selectedAgent]}
+      capabilities={capabilities} defaults={loadedSelections} overrides={overrides} change={setOverrides}
+      loading={loadingCaps} error={modelSaveError} reload={() => void loadModelSettings(true)} />}
+  </div>;
+
+  const modeItems: PickerItem<ComposerMode>[] = [];
+  if (chatMode && !multiMode) modeItems.push({value: "unavailable", label: "请重新选择方式", disabled: true});
+  if (selectedAgent === null) modeItems.push({value: "", label: "仅记录", disabled: true});
+  modeItems.push({value: "Auto", label: "单次 · 自动"}, ...participants.map(value => ({value, label: agentDisplayName(value)})));
+  if (collab) modeItems.push({value: "Collab", label: "协作 · 先做再审"});
+  if (chatOptions && participants.length === 2) {
+    modeItems.push({value: "Parallel", label: "并行 · 同时做"});
+  }
+  if (loopMode) modeItems.push({value: "Loop", label: "循环 · 执行与审查"});
+  if (customSteps && participants.length) modeItems.push({value:"Custom", label:"自定义 · 自己排步骤"});
+
   return (
     <div {...swipe} className={phone?"ag-shell phone-workspace"+(!phone.tasks?" view-only":"")+(sidebar?" show-projects":"")+(phoneInChat?" phone-in-chat":""):"ag-shell"}>
       {phone && <PhoneBar phone={phone} settings={showSettings} expanded={options}
         title={isDraftNew ? "新对话" : activeSession?.title || "Harness"}
         menu={openDrawer}
-        toggle={()=>showSettings ? handleToggleSettings() : phone.ready && (phone.canControl || activeSession) ? setOptions(!options) : phone.open("connection")}
+        toggle={()=>showSettings ? handleToggleSettings() : phone.ready && (phone.canControl || activeSession) ? setPanel(options ? null : "options") : phone.open("connection")}
         create={()=>handleStartNewDraft()} />}
       {phone?.offline && (
         <div className="phone-conn-wrap">
-          <button type="button" className="phone-conn-pill" onClick={()=>{setShowSettings(false);setOptions(false);phone.open("connection")}}>
+          <button type="button" className="phone-conn-pill" onClick={()=>{setShowSettings(false);setPanel(null);phone.open("connection")}}>
             <span className="phone-conn-dot" aria-hidden="true" />
             <span>{phone.status}</span>
           </button>
@@ -2778,7 +2762,6 @@ export default function App({phone}:{phone?:Phone}) {
       {(!phone || sidebar)&&<aside className="ag-sidebar" aria-label={phone?"侧边栏":undefined}>
         <div className="ag-sidebar-top">
           <div className="ag-brand">
-            <span className="ag-brand-mark">H</span>
             <span className="ag-brand-name">Harness</span>
             {phone && <button autoFocus className="phone-close" aria-label="关闭菜单" onClick={()=>setSidebar(false)}><Icon name="close"/></button>}
             {permissionMode === "AskApproval" && (
@@ -2797,98 +2780,29 @@ export default function App({phone}:{phone?:Phone}) {
             }`}
             onClick={() => handleStartNewDraft(null)}
           >
-            <span className="ag-plus">＋</span>
+            <Icon name="add" />
             <span>新建对话</span>
           </button>}
         </div>
 
         <div className="ag-sidebar-scroll">
           {missingAlert && <p role="status" className="ag-missing-alert">{missingAlert}</p>}
+          {(!phone || phone.ready) && <div className="ag-search">
+            <Icon name="search" size={16} />
+            <input type="search" aria-label="搜索对话" placeholder="搜索对话或项目"
+              value={search} onChange={e => setSearch(e.target.value)} />
+            {search && <button type="button" aria-label="清空搜索" onClick={() => setSearch("")}><Icon name="close" size={16} /></button>}
+          </div>}
           {phone ? (
             phone.ready && <>
-              <label className="phone-search-wrap">
-                <Icon name="search"/>
-                <input type="search" className="phone-search" aria-label="搜索对话" placeholder="搜索对话或项目"
-                  value={search} onChange={e=>setSearch(e.target.value)}/>
-              </label>
-              {!matches && (projects.length>0 || phone.tasks) && <details className="phone-projects">
-                <summary>项目</summary>
-                {phone.tasks && <button type="button" className="phone-list-action" onClick={()=>void handlePickProjectFolder()}>＋ 添加项目</button>}
-                {projectError && <div className="ag-project-err">{projectError}</div>}
-                {projects.length === 0 ? (
-                  <div className="phone-list-hint">尚未添加项目文件夹</div>
-                ) : (
-                  projects.map((proj) => {
-                    const isCollapsed = collapsedProjects[proj.id] !== false;
-                    const projSessions = sessionsByProject[proj.id] ?? [];
-                    return (
-                      <div key={proj.id} className="phone-proj-group">
-                        <div
-                          className="phone-proj-head"
-                          onClick={() =>
-                            setCollapsedProjects((prev) => ({
-                              ...prev,
-                              [proj.id]: prev[proj.id] === false,
-                            }))
-                          }
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.target===e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-                              e.preventDefault();
-                              setCollapsedProjects((prev) => ({
-                                ...prev,
-                                [proj.id]: prev[proj.id] === false,
-                              }));
-                            }
-                          }}
-                        >
-                          <span className="ag-project-chevron">{isCollapsed ? "▸" : "▾"}</span>
-                          <span className="ag-project-folder"><Icon name="folder" /></span>
-                          <span className="phone-proj-name">{proj.name}</span>
-                          <span className="phone-proj-count">{projSessions.length}</span>
-                          {phone?.tasks && (
-                            <div className="phone-proj-actions" onClick={(e) => e.stopPropagation()}>
-                              <button
-                                type="button"
-                                aria-label={"在 " + proj.name + " 新建对话"}
-                                onClick={() => {
-                                  setCollapsedProjects((prev) => ({ ...prev, [proj.id]: false }));
-                                  handleStartNewDraft(proj.id);
-                                }}
-                              >
-                                ＋
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={"重命名 " + proj.name}
-                                onClick={() => setRenameProjectModal({ project: proj, name: proj.name })}
-                              >
-                                ✎
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={"移除 " + proj.name}
-                                onClick={() => setConfirmDeleteProject(proj)}
-                              >
-                                ×
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                        {!isCollapsed && (
-                          <div className="phone-proj-items">
-                            <ProjectSessions
-                              sessions={projSessions}
-                              renderItem={(s) => renderPhoneSessionItem(s, false)}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </details>}
+              {!matches && (projects.length > 0 || phone.tasks) && (
+                <Collapsible className="phone-projects" trigger="项目">
+                  {phone.tasks && <button type="button" className="ag-section-add-btn" onClick={() => void handlePickProjectFolder()}>
+                    <Icon name="add" size={16} />添加项目
+                  </button>}
+                  {projectList}
+                </Collapsible>
+              )}
               <section className="phone-list-section">
                 <div className="phone-list-head">{matches ? "搜索结果" : "最近对话"}</div>
                 {!snapshot ? <div className="phone-list-empty">正在同步对话…</div>
@@ -2899,117 +2813,22 @@ export default function App({phone}:{phone?:Phone}) {
               </section>
             </>
           ) : <>
-          <input className="ag-conversation-search" type="search" aria-label="搜索对话" placeholder="搜索对话或项目"
-            value={search} onChange={e=>setSearch(e.target.value)}/>
           {matches ? <div className="ag-sidebar-section">
-            {matches.length ? matches.map(sess => renderSessionItem(sess, false)) : "没有匹配的对话"}
+            {matches.length ? matches.map(sess => renderSessionItem(sess)) : "没有匹配的对话"}
           </div> : <>
-          {/* Projects Section */}
           <div className="ag-sidebar-section">
             <div className="ag-section-head">
-              <span className="ag-section-label">项目列表</span>
-              <button
-                type="button"
-                className="ag-section-add-btn"
-                title="添加本地文件夹为项目"
-                onClick={() => void handlePickProjectFolder()}
-              >
-                ＋ 添加
-              </button>
+              <span>项目</span>
+              <button type="button" className="ag-section-add-btn" title="添加本地文件夹为项目"
+                onClick={() => void handlePickProjectFolder()}><Icon name="add" size={16} />添加</button>
             </div>
-            {projectError && <div className="ag-project-err">{projectError}</div>}
-            {projects.length === 0 ? (
-              <div className="ag-projects-empty">
-                尚未添加项目文件夹
-              </div>
-            ) : (
-              <div className="ag-projects-list">
-                {projects.map((proj) => {
-                  const isCollapsed = Boolean(collapsedProjects[proj.id]);
-                  const projSessions = sessionsByProject[proj.id] ?? [];
-                  return (
-                    <div key={proj.id} className="ag-project-group">
-                      <div
-                        className="ag-project-row"
-                        onClick={() =>
-                          setCollapsedProjects((prev) => ({
-                            ...prev,
-                            [proj.id]: !prev[proj.id],
-                          }))
-                        }
-                        title={proj.path}
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            setCollapsedProjects((prev) => ({
-                              ...prev,
-                              [proj.id]: !prev[proj.id],
-                            }));
-                          }
-                        }}
-                      >
-                        <span className="ag-project-chevron">
-                          {isCollapsed ? "▸" : "▾"}
-                        </span>
-                        <span className="ag-project-folder">{phone ? <Icon name="folder"/> : "📁"}</span>
-                        <span className="ag-project-name">{proj.name}</span>
-                        <span className="ag-project-count">
-                          {projSessions.length}
-                        </span>
-                        <div
-                          className="ag-project-actions"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            className="ag-proj-action-btn"
-                            title={`在「${proj.name}」中新建对话`}
-                            onClick={() => {
-                              setCollapsedProjects((prev) => ({
-                                ...prev,
-                                [proj.id]: false,
-                              }));
-                              handleStartNewDraft(proj.id);
-                            }}
-                          >
-                            ＋
-                          </button>
-                          <button
-                            type="button"
-                            className="ag-proj-action-btn"
-                            title="重命名项目"
-                            onClick={() =>
-                              setRenameProjectModal({ project: proj, name: proj.name })
-                            }
-                          >
-                            ✎
-                          </button>
-                          <button
-                            type="button"
-                            className="ag-proj-action-btn ag-proj-action-del"
-                            title="从列表移除项目（不删除磁盘文件）"
-                            onClick={() => setConfirmDeleteProject(proj)}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      </div>
-                      {!isCollapsed && (
-                        <ProjectSessions sessions={projSessions} renderItem={renderSessionItem} />
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            {projectList}
           </div>
 
           {/* Uncategorized Conversations Section */}
           <div className="ag-sidebar-section">
             <div className="ag-section-head">
-              <span className="ag-section-label">会话列表</span>
+              <span>对话</span>
               <span className="ag-section-count">{uncategorizedSessions.length}</span>
             </div>
             <div className="ag-session-list" onScroll={phone ? undefined : (event) => {
@@ -3036,7 +2855,7 @@ export default function App({phone}:{phone?:Phone}) {
                   )}
                 </div>
               ) : (
-                uncategorizedSessions.slice(0, visibleUncategorizedCount).map((sess) => renderSessionItem(sess, false))
+                uncategorizedSessions.slice(0, visibleUncategorizedCount).map((sess) => renderSessionItem(sess))
               )}
             </div>
           </div>
@@ -3072,7 +2891,7 @@ export default function App({phone}:{phone?:Phone}) {
             }`}
             hidden={!!phone} onClick={handleToggleSettings}
           >
-            {showSettings ? "返回对话" : "设置"}
+            <Icon name={showSettings ? "chat" : "settings"} size={16} />{showSettings ? "返回对话" : "设置"}
           </button>
         </div>}
       </aside>}
@@ -3109,115 +2928,64 @@ export default function App({phone}:{phone?:Phone}) {
               refresh={()=>setBatchRefresh(n=>n+1)} disconnect={phone.onControlDisconnect || (()=>{})}/>
           </section>
         </>}
-        {/* Top Bar */}
-        {phone && options && <button className="phone-shade options-shade" aria-label="收起派发选项" onClick={()=>setOptions(false)}/>}
-        <header className="ag-topbar" hidden={!!phone && !options}>
-          <div className="ag-topbar-info">
-            {phone && options && <>
-              <div className="phone-sheet-title">
-                <strong>对话选项</strong>
-                <button aria-label="收起" onClick={()=>setOptions(false)}><Icon name="close"/></button>
+        {phone ? (
+          <Sheet title="对话选项" {...panelProps("options")}>
+            {phone.canControl && !phone.tasks && <GrantHelp phone={phone} close={() => setPanel(null)} />}
+            {phone.tasks && sendOptions}
+            {activeSession && <>
+              {activeHeader}
+              <div className="ag-choice-list">
+                <button type="button" onClick={() => openLogs()}>查看原始日志</button>
+                {phone.tasks && <button type="button" className="ag-destructive" onClick={() => {
+                  setPanel(null);
+                  setConfirmDeleteSession(activeSession);
+                }}>删除此对话</button>}
               </div>
-              {phone.canControl && !phone.tasks && <GrantHelp phone={phone} close={()=>setOptions(false)}/>}
-              {phone.tasks && <>
-                {phone.canAct("message") && <label><input type="checkbox" checked={selectedAgent===null}
-                  onChange={e=>{setChatMode(null);setSelectedAgent(e.target.checked?null:"Auto")}}/>仅记录，不派发</label>}
-                {chatOptions && selectedAgent && !multiMode && !activeLoop && <MessageModels
-                  agents={selectedAgent==="Auto" ? effectiveAllowedAgents : [selectedAgent]}
-                  capabilities={capabilities} defaults={loadedSelections} overrides={overrides} change={setOverrides}
-                  loading={loadingCaps} error={modelSaveError} reload={()=>void loadModelSettings(true)}/>}
-              </>}
             </>}
-            {showSettings ? (
-              <div className="ag-topbar-title">设置</div>
-            ) : isDraftNew ? (
-              phone ? (options && phone.tasks && draftAdmission) : <div className="ag-topbar-title">新对话</div>
-            ) : activeSession ? (
-              <div className="ag-active-header">
-                <h1 className="ag-topbar-title" title={activeSession.title}>
-                  {activeSession.title}
-                </h1>
-                <div className="ag-header-badges">
-                  {phone && executionBadge}
-                  {effectiveAllowedAgents.map((a) => (
-                    <span
-                      key={a}
-                      className="ag-header-agent-pill"
-                      style={{
-                        color: MEMBER_META[a].color,
-                        backgroundColor: MEMBER_META[a].tint,
-                      }}
-                    >
-                      {agentDisplayName(a)}
-                    </span>
-                  ))}
-                  {activeSession.running_count > 0 && (
-                    <span className="ag-running-tag">
-                      <span className="ag-running-dot" />
-                      运行中
-                      {activeSession.running_count > 1
-                        ? ` (${activeSession.running_count})`
-                        : ""}
-                    </span>
-                  )}
-                  {(activeSession.queued_count ?? 0) > 0 && (
-                    <span className="ag-queued-tag">
-                      排队中 ({activeSession.queued_count})
-                    </span>
-                  )}
-                </div>
-                {phone ? <button type="button" className="phone-sheet-batches" onClick={()=>openLogs()}>查看原始日志</button>
-                  : <details className="ag-history-menu"><summary aria-label="对话操作">…</summary>
-                    <button type="button" onClick={e=>{e.currentTarget.closest("details")?.removeAttribute("open");openLogs()}}>查看原始日志</button>
-                  </details>}
-                {phone && phone.tasks && (
-                  <button
-                    type="button"
-                    className="phone-sheet-danger"
-                    onClick={() => {
-                      setOptions(false);
-                      setConfirmDeleteSession(activeSession);
-                    }}
-                  >
-                    删除此对话
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="ag-topbar-title">Harness</div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            className="ag-btn-ghost"
-            hidden={!!phone} onClick={handleToggleSettings}
-          >
-            {showSettings ? "收起设置" : "设置"}
-          </button>
-        </header>
+          </Sheet>
+        ) : (
+          <header className="ag-topbar">
+            {showSettings || isDraftNew || !activeSession
+              ? <h1 className="ag-topbar-title">{showSettings ? "设置" : isDraftNew ? "新对话" : "Harness"}</h1>
+              : <>
+                {activeHeader}
+                <Popover label="对话操作" trigger={<Icon name="more" />} {...panelProps("history")}>
+                  <div className="ag-choice-list">
+                    <button type="button" onClick={() => openLogs()}>查看原始日志</button>
+                  </div>
+                </Popover>
+              </>}
+            <button type="button" className="ag-top-settings" aria-label={showSettings ? "收起设置" : "设置"}
+              title={showSettings ? "收起设置" : "设置"} onClick={handleToggleSettings}>
+              <Icon name={showSettings ? "close" : "settings"} />
+            </button>
+          </header>
+        )}
 
         {/* Settings Panel */}
         {showSettings ? (
-          <div className="ag-settings-page">
-            <div className="ag-settings-container">
-              <div className="ag-card">
-                <div className="section-title">应用更新</div>
-                <div className="form-actions">
+          <div className="ag-settings-page settings-page">
+            <div className="settings-content">
+              <section className="settings-section settings-head">
+                <h2>应用更新</h2>
+                <div className="settings-actions">
                   <button type="button" className="ag-btn-primary" disabled={updateBusy}
                     onClick={() => void checkForUpdates()}>
                     {updateBusy ? "更新处理中…" : "检查更新"}
                   </button>
                   <span role="status" aria-live="polite">{updateMessage}</span>
                 </div>
-              </div>
-              <form className="ag-card" onSubmit={handleSaveSettings}>
-                <div className="section-title">基础设置</div>
+              </section>
+              <form className="settings-section" onSubmit={handleSaveSettings}>
+                <h2>基础设置</h2>
                 {phone&&<p>已保存的密码和密钥以圆点显示。保留圆点可沿用原值，输入新值可替换，清空可删除。</p>}
-                <label><input type="checkbox" checked={phone?phone.alerts:alerts.enabled}
-                  onChange={e => phone?phone.notify(e.target.checked):alerts.toggle(e.target.checked)} /> 任务系统通知和未读角标</label>
-                <details className="ag-mail-settings"><summary>邮箱自动化（可选）</summary>
-                <div className="form-row">
+                <label className="settings-switch">任务系统通知和未读角标
+                  <Switch label="任务系统通知和未读角标" checked={phone ? phone.alerts : alerts.enabled}
+                    onCheckedChange={checked => phone ? phone.notify(checked) : alerts.toggle(checked)} />
+                </label>
+                {/* Keep the email fields mounted for native form validation when folded. */}
+                <details className="settings-mail"><summary>邮箱自动化（可选）</summary>
+                <div className="settings-field">
                   <label htmlFor="gmail-account">Gmail 账号</label>
                   <input
                     id="gmail-account"
@@ -3227,13 +2995,13 @@ export default function App({phone}:{phone?:Phone}) {
                     placeholder="you@gmail.com"
                   />
                 </div>
-                <div className="form-row">
+                <div className="settings-field">
                   <label htmlFor="done-recipients">DONE 收件人</label>
                   <input id="done-recipients" value={doneRecipients ?? ""}
                     onChange={e => { if(phone) edited.current.add("done_recipients"); setDoneRecipients(e.target.value); }}
                     placeholder="多个邮箱用逗号分隔，留空按原邮件回复" />
                 </div>
-                <div className="form-row">
+                <div className="settings-field">
                   <label htmlFor="gmail-pw">Gmail 应用专用密码</label>
                   <input
                     id="gmail-pw"
@@ -3243,8 +3011,8 @@ export default function App({phone}:{phone?:Phone}) {
                     placeholder="16 位应用专用密码"
                   />
                 </div>
-                {!phone && <div className="form-row">
-                  <label htmlFor="ds-key">DeepSeek API key（邮件与语义路由）</label>
+                {!phone && <div className="settings-field">
+                  <label htmlFor="ds-key">DeepSeek API key</label>
                   <input
                     id="ds-key"
                     type="password"
@@ -3253,7 +3021,7 @@ export default function App({phone}:{phone?:Phone}) {
                     placeholder="sk-..."
                   />
                 </div>}
-                <div className="form-row">
+                <div className="settings-field">
                   <label htmlFor="poll-interval">轮询间隔（秒）</label>
                   <input
                     id="poll-interval"
@@ -3264,7 +3032,7 @@ export default function App({phone}:{phone?:Phone}) {
                   />
                 </div>
                 </details>
-                <div className="form-row">
+                <div className="settings-field">
                   <label htmlFor="ctx-max-msgs">共享上下文消息条数上限（默认 100）</label>
                   <input
                     id="ctx-max-msgs"
@@ -3275,7 +3043,7 @@ export default function App({phone}:{phone?:Phone}) {
                     onChange={(e) => { if(phone) edited.current.add("context_max_messages"); setContextMaxMessages(Number(e.target.value)); }}
                   />
                 </div>
-                <div className="form-row">
+                <div className="settings-field">
                   <label htmlFor="ctx-max-kb">共享上下文大小上限（KB，默认 200，最高 300）</label>
                   <input
                     id="ctx-max-kb"
@@ -3286,7 +3054,7 @@ export default function App({phone}:{phone?:Phone}) {
                     onChange={(e) => { if(phone) edited.current.add("context_max_kb"); setContextMaxKb(Number(e.target.value)); }}
                   />
                 </div>
-                <div className="form-row">
+                <div className="settings-field">
                   <label htmlFor="ctx-quota-pct">模型上下文配额比例（%，默认 50，范围 5–90）</label>
                   <input
                     id="ctx-quota-pct"
@@ -3297,7 +3065,7 @@ export default function App({phone}:{phone?:Phone}) {
                     onChange={(e) => { if(phone) edited.current.add("context_quota_percent"); setContextQuotaPercent(Number(e.target.value)); }}
                   />
                 </div>
-                <div className="form-actions">
+                <div className="settings-actions">
                   <button type="submit" className="ag-btn-primary">
                     保存基础设置
                   </button>
@@ -3308,48 +3076,21 @@ export default function App({phone}:{phone?:Phone}) {
               <MobileAccessSettings remoteInvoke={phone?.invoke} canPair={phone?.tasks}/>
               <CodexAccountsSettings remoteInvoke={phone?.invoke}/>
 
-              {/* Global Permission Settings Card */}
-              <div className="ag-card">
-                <div className="section-title">执行权限（全局）</div>
-                <div className="ag-perm-grid">
-                  <button
-                    type="button"
-                    className={`ag-perm-option ${
-                      permissionMode === "FullControl" ? "ag-perm-option-active" : ""
-                    }`}
-                    onClick={() => handleSelectPermissionMode("FullControl")}
-                  >
-                    <div className="ag-perm-option-head">
-                      <span className="ag-perm-radio">
-                        {permissionMode === "FullControl" ? "●" : "○"}
-                      </span>
-                      <span className="ag-perm-option-title">完全控制（默认）</span>
-                    </div>
-                    <div className="ag-perm-option-desc">
-                      Agent 直接执行文件读写与终端命令，不中途停下来询问。
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`ag-perm-option ${
-                      permissionMode === "AskApproval" ? "ag-perm-option-active" : ""
-                    }`}
-                    onClick={() => handleSelectPermissionMode("AskApproval")}
-                  >
-                    <div className="ag-perm-option-head">
-                      <span className="ag-perm-radio">
-                        {permissionMode === "AskApproval" ? "●" : "○"}
-                      </span>
-                      <span className="ag-perm-option-title">请求申请</span>
-                    </div>
-                    <div className="ag-perm-option-desc">
-                      Agent 执行写文件、跑命令等敏感操作前会在聊天流里弹出批准/拒绝按钮，等你决定后再继续；拒绝则跳过该操作。
-                    </div>
-                  </button>
-                </div>
-
-                <div className="ag-perm-mapping-note">
+              <section className="settings-section">
+                <h2>执行权限（全局）</h2>
+                <button type="button" className="permission-choice" aria-pressed={permissionMode === "FullControl"}
+                  onClick={() => handleSelectPermissionMode("FullControl")}>
+                  <strong>完全控制（默认）</strong>
+                  <span>Agent 直接执行文件读写与终端命令，不中途停下来询问。</span>
+                  {permissionMode === "FullControl" && <Check size={18} aria-hidden />}
+                </button>
+                <button type="button" className="permission-choice" aria-pressed={permissionMode === "AskApproval"}
+                  onClick={() => handleSelectPermissionMode("AskApproval")}>
+                  <strong>请求申请</strong>
+                  <span>Agent 执行写文件、跑命令等敏感操作前会在聊天流里弹出批准/拒绝按钮，等你决定后再继续；拒绝则跳过该操作。</span>
+                  {permissionMode === "AskApproval" && <Check size={18} aria-hidden />}
+                </button>
+                <div className="permission-note">
                   <div>各 CLI 权限机制映射（全局生效）：</div>
                   <ul>
                     <li>
@@ -3370,18 +3111,18 @@ export default function App({phone}:{phone?:Phone}) {
                     {permSaveMessage}
                   </div>
                 )}
-              </div>
+              </section>
 
-              <form className="ag-card" onSubmit={handleSaveModels}>
-                <div className="model-header">
-                  <div className="section-title">
+              <form className="settings-section" onSubmit={handleSaveModels}>
+                <div className="settings-head">
+                  <h2>
                     模型配置（模型 + 推理强度）
                     {loadingCaps && (
                       <span className="model-loading">
                         （正在查询各工具支持的模型与档位...）
                       </span>
                     )}
-                  </div>
+                  </h2>
                   {rolesFilePath && (
                     <span className="roles-path" title={rolesFilePath}>
                       数据源：{rolesFilePath}
@@ -3389,105 +3130,36 @@ export default function App({phone}:{phone?:Phone}) {
                   )}
                 </div>
 
-                <div className="model-agents-list">
+                <div className="settings-models">
                   {capabilities.filter(cap=>ALL_AGENTS.includes(cap.agent)).map((cap) => {
                     const sel = selectionsDraft[cap.name];
                     const modelVal = sel?.model ?? "";
-                    const isInList = cap.models.includes(modelVal);
-                    const isCustom =
-                      Boolean(customInputAgents[cap.name]) ||
-                      (Boolean(modelVal) && !isInList);
-                    const selectVal = isCustom ? CUSTOM_MODEL_SENTINEL : modelVal;
-                    const availableEfforts = settingsEfforts(
-                      cap,
-                      modelVal
-                    );
-                    const effortVal =
-                      sel?.effort && availableEfforts.includes(sel.effort)
-                        ? sel.effort
-                        : availableEfforts[0] ?? "";
-
                     return (
-                      <div key={cap.name} className="model-agent-row">
-                        <div className="model-pair-line">
-                          <span className="model-agent-name">{cap.name}</span>
+                      <div key={cap.name} className="settings-model">
+                        <div className="model-pair">
+                          <span className="settings-agent">{cap.name}</span>
                           <div className="model-field">
                             <label className="slot-label">
                               模型（共 {cap.models.length} 个可用）
                             </label>
-                            <select
-                              className="slot-select"
-                              value={selectVal}
-                              onChange={(e) =>
-                                handleModelSelectChange(cap, e.target.value)
-                              }
-                            >
-                              {cap.models.map((m) => (
-                                <option key={m} value={m}>
-                                  {m}
-                                </option>
-                              ))}
-                              <option value={CUSTOM_MODEL_SENTINEL}>
-                                手动输入其他模型...
-                              </option>
-                            </select>
-                            {isCustom && (
-                              <input
-                                type="text"
-                                className="slot-input custom-model-input"
-                                value={modelVal}
-                                onChange={(e) =>
-                                  handleModelChange(cap, e.target.value, true)
-                                }
-                                placeholder="输入自定义模型名"
-                              />
-                            )}
-                          </div>
-                          <div className="effort-field">
-                            <label className="slot-label">推理强度</label>
-                            <select
-                              className="slot-select"
-                              value={effortVal}
-                              onChange={(e) =>
-                                handleEffortChange(cap, e.target.value)
-                              }
-                            >
-                              {availableEfforts.map((eff) => (
-                                <option key={eff} value={eff}>
-                                  {formatEffortLabel(cap.name, eff)}
-                                </option>
-                              ))}
-                            </select>
+                            <ModelPicker label={cap.name + " 模型"} models={cap.models} model={modelVal}
+                              effort={sel?.effort} efforts={m => settingsEfforts(cap,m)} required custom
+                              onChange={(model,effort) => setSelectionsDraft(prev => ({
+                                ...prev, [cap.name]:{...prev[cap.name], model,
+                                  effort:effort || prev[cap.name]?.effort || "high",
+                                  available_efforts:settingsEfforts(cap,model)}
+                              }))}/>
                           </div>
                         </div>
 
-                        {(!phone || phone.collab) && <details className="ag-role-defaults">
-                          <summary>协作时的默认模型和推理强度</summary>
+                        {(!phone || phone.collab) && <Collapsible className="settings-roles" trigger="协作时的默认模型和推理强度">
                           {(["execute","review"] as const).map(role=><RolePicker key={role} role={role}
                             setting agents={[cap.agent]} defaults={selectionsDraft} capabilities={capabilities}
                             choice={{agent:cap.agent,...sel?.role_defaults?.[role]}}
                             change={({model, effort})=>setSelectionsDraft(prev=>({...prev,
                               [cap.name]:{...prev[cap.name],role_defaults:{...prev[cap.name]?.role_defaults,[role]:{model,effort}}}
                             }))}/>)}
-                        </details>}
-                        <div className="available-models-chips">
-                          {cap.models.map((m) => {
-                            const selected = !isCustom && modelVal === m;
-                            return (
-                              <button
-                                key={m}
-                                type="button"
-                                className={`model-chip ${
-                                  selected ? "model-chip-active" : ""
-                                }`}
-                                onClick={() => handleModelChange(cap, m, false)}
-                              >
-                                {m}
-                              </button>
-                            );
-                          })}
-                        </div>
-
+                        </Collapsible>}
                         {!cap.queried_live && (
                           <div className="cap-fallback-note">
                             {cap.note || "未能查询到，显示默认值"}
@@ -3501,17 +3173,9 @@ export default function App({phone}:{phone?:Phone}) {
                 <div className="router-config-block">
                   <div className="router-config-head">
                     <span className="router-config-title">路由模型（语义路由）</span>
-                    <label className="router-toggle-label">
-                      <input
-                        type="checkbox"
-                        checked={semanticRouterDraft.enabled}
-                        onChange={(e) =>
-                          setSemanticRouterDraft((prev) => ({
-                            ...prev,
-                            enabled: e.target.checked,
-                          }))
-                        }
-                      />
+                    <label className="settings-switch">
+                      <Switch label="路由模型" checked={semanticRouterDraft.enabled}
+                        onCheckedChange={enabled => setSemanticRouterDraft(prev => ({ ...prev, enabled }))} />
                       <span>
                         {semanticRouterDraft.enabled
                           ? "已开启（自动模式下由路由模型判断派发对象）"
@@ -3520,14 +3184,10 @@ export default function App({phone}:{phone?:Phone}) {
                     </label>
                   </div>
 
-                  <div className="router-config-head" style={{ marginTop: 10 }}>
+                  <div className="router-config-head">
                     <span className="router-config-title">执行监督（Watchdog）</span>
-                    <label className="router-toggle-label">
-                      <input
-                        type="checkbox"
-                        checked={watchdogEnabledDraft}
-                        onChange={(e) => setWatchdogEnabledDraft(e.target.checked)}
-                      />
+                    <label className="settings-switch">
+                      <Switch label="执行监督" checked={watchdogEnabledDraft} onCheckedChange={setWatchdogEnabledDraft} />
                       <span>
                         {watchdogEnabledDraft
                           ? "已开启（每 30 分钟巡检循环，10 分钟静默先判断再延长，360 分钟兜底）"
@@ -3536,18 +3196,14 @@ export default function App({phone}:{phone?:Phone}) {
                     </label>
                   </div>
 
-                  <div className="router-config-head" style={{ marginTop: 10 }}>
-                    <span className="router-config-title">邮件语义理解（DeepSeek）</span>
-                    <label className="router-toggle-label">
-                      <input
-                        type="checkbox"
-                        checked={llmParserFallbackDraft}
-                        onChange={(e) => setLlmParserFallbackDraft(e.target.checked)}
-                      />
+                  <div className="router-config-head">
+                    <span className="router-config-title">邮件语义理解（Gemini 订阅）</span>
+                    <label className="settings-switch">
+                      <Switch label="邮件语义理解" checked={llmParserFallbackDraft} onCheckedChange={setLlmParserFallbackDraft} />
                       <span>
                         {llmParserFallbackDraft
-                          ? "开启：仅不含会话、项目、模型、自由返回文件路径、任务、步骤、要求等自由字段的纯封闭接手控制单在本地零调用解析，其余交 DeepSeek 理解"
-                          : "关闭：纯协议模式，仅按明写协议与匹配当前缺项的单字段定点补正，不解析自由文本或字段内存查说明" }
+                          ? "明写协议在本地解析。其余来信仅用 Gemini 订阅理解，额度耗尽时暂停。"
+                          : "只在本地解析明写协议。暂留的自由文本需在开启后回复续办或重发。" }
                       </span>
                     </label>
                   </div>
@@ -3559,101 +3215,32 @@ export default function App({phone}:{phone?:Phone}) {
                       );
                     const modelsList = routerCap?.models ?? (semanticRouterDraft.agent==="DeepSeek" ? ["deepseek-flash"] : []);
                     const srModelVal = semanticRouterDraft.model;
-                    const srIsCustom =
-                      customRouterModel ||
-                      (Boolean(srModelVal) &&
-                        modelsList.length > 0 &&
-                        !modelsList.includes(srModelVal));
-                    const srSelectVal = srIsCustom
-                      ? CUSTOM_MODEL_SENTINEL
-                      : srModelVal;
-
                     return (
-                      <div className="model-agent-row router-model-row">
-                        <div className="model-pair-line">
+                      <div className="settings-model router-model-row">
+                        <div className="model-pair">
                           <div className="effort-field">
                             <label className="slot-label">路由 Agent</label>
-                            <select
-                              className="slot-select"
-                              value={semanticRouterDraft.agent}
-                              onChange={(e) =>
-                                handleRouterAgentChange(e.target.value)
-                              }
-                            >
-                              <option value="DeepSeek">DeepSeek（仅路由）</option>
-                              <option value="Gemini">Gemini</option>
-                              <option value="GPT">GPT</option>
-                            </select>
+                            <SettingsSelect mobile={!!phone} label="路由 Agent" value={semanticRouterDraft.agent}
+                              onChange={handleRouterAgentChange} items={[
+                                { value: "DeepSeek", label: "DeepSeek（仅路由）" },
+                                { value: "Gemini", label: "Gemini" },
+                                { value: "GPT", label: "GPT" },
+                              ]} />
                           </div>
                           <div className="model-field">
                             <label className="slot-label">
                               路由模型（共 {modelsList.length} 个可用）
                             </label>
-                            <select
-                              className="slot-select"
-                              value={srSelectVal}
-                              onChange={(e) =>
-                                handleRouterModelSelectChange(e.target.value)
-                              }
-                            >
-                              {modelsList.map((m) => (
-                                <option key={m} value={m}>
-                                  {m}
-                                </option>
-                              ))}
-                              <option value={CUSTOM_MODEL_SENTINEL}>
-                                手动输入其他模型...
-                              </option>
-                            </select>
-                            {srIsCustom && (
-                              <input
-                                type="text"
-                                className="slot-input custom-model-input"
-                                value={srModelVal}
-                                onChange={(e) => {
-                                  setCustomRouterModel(true);
-                                  setSemanticRouterDraft((prev) => ({
-                                    ...prev,
-                                    model: e.target.value,
-                                  }));
-                                }}
-                                placeholder="输入自定义路由模型名"
-                              />
-                            )}
+                            <ModelPicker label="路由模型" models={modelsList} model={srModelVal} custom
+                              onChange={model => setSemanticRouterDraft(prev => ({...prev,model}))}/>
                           </div>
                         </div>
-
-                        {modelsList.length > 0 && (
-                          <div className="available-models-chips router-chips">
-                            {modelsList.map((m) => {
-                              const selected = !srIsCustom && srModelVal === m;
-                              return (
-                                <button
-                                  key={m}
-                                  type="button"
-                                  className={`model-chip ${
-                                    selected ? "model-chip-active" : ""
-                                  }`}
-                                  onClick={() => {
-                                    setCustomRouterModel(false);
-                                    setSemanticRouterDraft((prev) => ({
-                                      ...prev,
-                                      model: m,
-                                    }));
-                                  }}
-                                >
-                                  {m}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
                       </div>
                     );
                   })()}
                 </div>
 
-                <div className="model-actions">
+                <div className="settings-actions">
                   <button
                     type="submit"
                     className="ag-btn-primary"
@@ -3692,21 +3279,34 @@ export default function App({phone}:{phone?:Phone}) {
                 });
               }
             } : undefined} onClick={() => {
-              if (historyId && alerts.unread.length) alerts.readSession(historyId);
+              if (!activeJump && historyId && alerts.unread.length) alerts.readSession(historyId);
             }}>
               <div className="ag-stream-inner">
                 {phone && (isDraftNew || !phone.ready) ? (
                   <div className="phone-welcome">
-                    <h1>今天想做点什么？</h1>
+                    {phone.ready && phone.chatAttachments && <p>可以添加图片和文件</p>}
+                    {!phone.ready && <h1>新对话</h1>}
                     {!phone.ready && phone.notice && <p role="status">{phone.notice}</p>}
+                    {!phone.composer && phone.canDispatch && (sendError || chatMode==="Custom" || chatMode==="Loop" || chatMode==="Collab") &&
+                      <div role="alert">
+                        <p>{sendError || legacyHint}</p>
+                        {!phone.uploads && <p>附件只留在本机草稿中，不会随本次发送上传。</p>}
+                        <div style={{display:"grid", gap:"var(--space-2)", marginBlock:"var(--space-3)"}}>
+                          <button type="button" onClick={() => setSendError(keptDraftHint)}>保留原草稿</button>
+                          <button type="button" disabled={sending} onClick={() => {
+                            setChatMode(null);
+                            setSendError(null);
+                            openSteps(null);
+                          }}>改为旧版兼容派发（保留正文与附件）</button>
+                        </div>
+                      </div>}
                     {!phone.ready && <button disabled={phone.canDispatch && sending} onClick={()=>phone.canDispatch ? openSteps() : phone.open("connection")}>
                       {phone.canDispatch ? "发送到旧版电脑" : "连接桌面端"}</button>}
                   </div>
                 ) : isDraftNew ? (
                   <div className="ag-welcome">
-                    <div className="ag-welcome-mark">H</div>
                     <h2>开始一段新对话</h2>
-                    <p>发送第一条消息后自动创建对话。可拖入或粘贴图片和文件。</p>
+                    <p>可直接拖入或粘贴图片和文件</p>
                   </div>
                 ) : (
                   <>
@@ -3720,68 +3320,30 @@ export default function App({phone}:{phone?:Phone}) {
                       </div>
                     )}
                     <TurnStream loop={activeLoop} messages={messages} history={historyRows ?? []} mobile={!!phone}
-                      runs={activeLiveRuns} jump={jump} live={activeLiveRuns.map((run) => {
-                      if (!Object.prototype.hasOwnProperty.call(MEMBER_META,run.agent)) return null;
-                      const meta = MEMBER_META[run.agent];
+                      selectedBranches={selectedBranches}
+                      selectBranch={(group, step) => setSelectedBranches(prev => prev[group] === step ? prev : {...prev, [group]:step})}
+                      runs={activeLiveRuns} jump={verifiedJump} live={activeLiveRuns.map((run) => {
+                      if (!Object.prototype.hasOwnProperty.call(memberNames,run.agent)) return null;
+                      const model = modelLabel(run.model, run.effort);
                       const events = run.events?.filter(knownProcessEvent) ?? [];
                       const pending = run.pending_approval;
                       return (
-                        <div key={run.run_id} className="ag-live-run-wrap">
-                          <div
-                            className="ag-avatar"
-                            style={{
-                              color: meta.color,
-                              backgroundColor: meta.tint,
-                              borderColor: `${meta.color}33`,
-                            }}
-                          >
-                            {meta.badge}
-                          </div>
+                        <div key={run.run_id} className="ag-msg-row ag-live-run-wrap">
+                          <Avatar sender={run.agent}/>
                           <div className="ag-live-card">
                             <div className="ag-live-head">
                               <div className="ag-live-head-left">
-                                <span
-                                  className="ag-status-badge"
-                                  style={{
-                                    color: meta.color,
-                                    backgroundColor: meta.tint,
-                                  }}
-                                >
-                                  {meta.name}{(run.turn_meta?.mode==="Collab" || run.turn_meta?.mode==="Loop") && (run.turn_meta.role==="review" ? " · 审查" : " · 执行")}
-                                </span>
-                                <span className="ag-running-dot" />
-                                <span className="ag-live-status-text">
-                                  {pending
-                                    ? "等待你的批准"
-                                    : events.length > 0
-                                      ? "执行中"
-                                      : "等待执行端返回"}
-                                </span>
-                                <span className="ag-live-elapsed">
-                                  已用 {run.elapsed_secs} 秒
-                                </span>
+                                <span className="ag-msg-sender">{model}</span>
+                                {pending && <span>等待你的批准</span>}
                               </div>
                               {run.turn_meta?.mode!=="Loop" && (!phone || phone.tasks && phone.canAct("pause") && (run.target || phone.livePause)) &&
-                                <button type="button" className="ag-btn-ghost" disabled={interrupting}
+                                <button type="button" disabled={interrupting}
                                   onClick={()=>void pauseLive(run)}>暂停</button>}
-                              {run.turn_meta?.mode!=="Loop" && canInterrupt && <button type="button" className="ag-btn-ghost" disabled={interrupting}
+                              {run.turn_meta?.mode!=="Loop" && canInterrupt && <button type="button" disabled={interrupting}
                                 onClick={()=>selectStop(run)}>停止</button>}
-                              <span className="ag-live-label" title={systemText(run.label,run.task_id)}>
-                                {run.turn_meta ? [run.model,run.effort].filter(Boolean).join(" · ") : systemText(run.label,run.task_id)}
-                              </span>
                             </div>
-
-                            <div className="ag-step-list">
-                              {events.length === 0 ? (
-                                <div className="ag-step-placeholder">
-                                  等待执行端返回进展…
-                                </div>
-                              ) : (
-                                events.map((ev) =>
-                                  renderProcessEventRow(ev, run.run_id, false)
-                                )
-                              )}
-                            </div>
+                            <ProcessTimeline events={events} running duration={run.elapsed_secs}
+                              scope={[activeSessionId,run.task_id,run.agent,run.step_index,events[0]?.timestamp,events[0]?.id ?? run.run_id].join(":")}/>
 
                             {/* Interactive Approval Prompt inside Chat */}
                             {pending && (
@@ -3916,7 +3478,8 @@ export default function App({phone}:{phone?:Phone}) {
                             {wait && (!phone || phone.tasks && phone.canAct("pause")) && (
                               <div className="ag-quota-actions">
                                 <button type="button" onClick={() => stopQuotaRecovery(task, false)}>停止等待</button>
-                                <button type="button" onClick={() => stopQuotaRecovery(task, true)}>取消任务</button>
+                                <AlertDialog trigger="取消任务" title="取消这项任务？" description="取消后将无法继续已暂停的步骤。"
+                                  cancelLabel="保留任务" confirmLabel="取消任务" onConfirm={() => void stopQuotaRecovery(task, true)} />
                               </div>
                             )}
                             {pending && (!phone || phone.canAct("resume")) &&
@@ -3975,7 +3538,7 @@ export default function App({phone}:{phone?:Phone}) {
                     })}
                   </>
                 )}
-                <div ref={messagesEndRef} />
+                <div ref={messagesEndRef} className="ag-stream-end" />
               </div>
             </main>
 
@@ -3993,7 +3556,8 @@ export default function App({phone}:{phone?:Phone}) {
                 }}><Icon name="down"/></button>
             </div>}
 
-            {/* Floating Antigravity-style Composer */}
+            {takeoverFeedback && <div className="ag-compose-notices" role="status">{takeoverFeedback}</div>}
+            {/* Composer */}
             {(!phone || phone.composer) && <footer className="ag-composer-wrap" onMouseDown={phone ? e=>{
               // Don't bring back the tab bar between pointer down and click.
               if ((e.target as Element).closest("button") && document.activeElement?.matches(".ag-textarea")) e.preventDefault();
@@ -4001,64 +3565,91 @@ export default function App({phone}:{phone?:Phone}) {
               if ((e.target as Element).closest("button:not(.ag-send-btn)") && document.activeElement instanceof HTMLTextAreaElement)
                 document.activeElement.blur();
             } : undefined}>
-              {!effectiveAllowedAgents.length && <div role="status">此会话没有可用的执行成员，仅可查看或记录。请新建会话派发任务。</div>}
-              {phone && <>
-                {phone.ready && phone.canControl && !phone.tasks && <button className="phone-enable" onClick={()=>setOptions(true)}>
-                  <Icon name="desktop"/>首次派发需电脑授权，查看步骤 ›</button>}
-                {phone.tasks && !activeLoop && isActiveSessionRunning && <div className="phone-running">
-                  <span>{selectedAgent===null ? "正在执行" : chatUnavailable ? "执行中 · 当前连接不支持追加要求" : "执行中 · 发送新要求将打断当前步骤"}</span>
-                  {canInterrupt && activeLiveRuns.length<2 && <button disabled={interrupting} onClick={()=>selectStop()}>
-                    <Icon name="stop"/>{interrupting?"打断中…":"打断"}</button>}
-                </div>}
-                {recordUnavailable ? <div role="status">当前连接不支持仅记录，请重新选择派发方式。</div> :
-                  chatUnavailable && !isActiveSessionRunning && <div role="status">当前连接不支持继续此对话，请新建对话。</div>}
-                {sendError && <div className="send-error" role="alert">{sendError}</div>}
-              </>}
-              {activeLoop && (activeLoop.pending>0 || activeLoop.current_round===activeLoop.max_rounds) && <div className="ag-loop-controls">
-                {activeLoop.pending>0 && <span>{activeLoop.pending} 条要求待执行</span>}
-                {activeLoop.current_round===activeLoop.max_rounds && <span>已是末轮，追加要求将列为未执行</span>}
-              </div>}
-              <div className="ag-composer-box">
-                {pendingFiles.length > 0 && (
-                  <div className="ag-pending-strip">
-                    {pendingFiles.map((f) => (
-                      <div key={f.tempId} className="ag-pending-chip">
-                        {f.is_image && f.preview_url ? (
-                          <img
-                            src={f.preview_url}
-                            alt={f.file_name}
-                            className="ag-pending-thumb"
-                          />
-                        ) : (
-                          <span className="ag-pending-icon">📄</span>
-                        )}
-                        <div className="ag-pending-info">
-                          <span className="ag-pending-name" title={f.file_name}>
-                            {f.file_name}
-                          </span>
-                          <span className="ag-pending-size">
-                            {formatFileSize(f.size_bytes)}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          className="ag-pending-remove"
-                          title="移除附件"
-                          onClick={() =>
-                            setPendingFiles((prev) =>
-                              prev.filter((item) => item.tempId !== f.tempId)
-                            )
-                          }
-                        >
-                          ×
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
+              <div className="ag-compose-notices">
+                {!effectiveAllowedAgents.length && <div role="status">此会话没有可用的执行成员，仅可查看或记录。请新建会话派发任务。</div>}
+                {phone && <>
+                  {phone.ready && phone.canControl && !phone.tasks && <button className="phone-enable" onClick={()=>setPanel("options")}>
+                    <Icon name="desktop"/>首次派发需电脑授权，查看步骤 <ChevronRight size={14} aria-hidden /></button>}
+                  {phone.tasks && !activeLoop && isActiveSessionRunning && <div className="phone-running">
+                    <span>{selectedAgent===null ? "正在执行" : chatUnavailable ? "执行中 · 当前连接不支持追加要求" : "执行中 · 发送新要求将打断当前步骤"}</span>
+                    {canInterrupt && activeLiveRuns.length<2 && <button disabled={interrupting} onClick={()=>selectStop()}>
+                      <Icon name="stop"/>{interrupting?"打断中…":"打断"}</button>}
+                  </div>}
+                  {recordUnavailable ? <div role="status">当前连接不支持仅记录，请重新选择派发方式。</div> :
+                    chatUnavailable && !isActiveSessionRunning && <div role="status">当前连接不支持继续此对话，请新建对话。</div>}
 
-                <textarea
-                  className="ag-textarea"
+                </>}
+                {activeLoop && (activeLoop.pending>0 || activeLoop.current_round===activeLoop.max_rounds) && <div className="ag-loop-controls">
+                  {activeLoop.pending>0 && <span>{activeLoop.pending} 条要求待执行</span>}
+                  {activeLoop.current_round===activeLoop.max_rounds && <span>已是末轮，追加要求将列为未执行</span>}
+                </div>}
+                {sendError ? <div className="send-error" role="alert">{sendError}</div> :
+                  chatMode && !multiMode && !activeLoop ? <div className="send-error" role="alert">当前电脑不支持这个方式，草稿已保留，请重新选择。</div> :
+                  !phone && !activeLoop && isActiveSessionRunning && selectedAgent !== null &&
+                  <div className="ag-busy-queue-hint">发送将打断当前步骤并立即执行</div>}
+              </div>
+              <div className="ag-composer-box">
+                <div className="ag-compose-context">
+                  {pendingFiles.length > 0 && (
+                    <div className="ag-pending-strip">
+                      {pendingFiles.map((f) => (
+                        <div key={f.tempId} className="ag-pending-chip">
+                          {f.is_image && f.preview_url ? (
+                            <img
+                              src={f.preview_url}
+                              alt={f.file_name}
+                              className="ag-pending-thumb"
+                            />
+                          ) : (
+                            <FileText size={18} aria-hidden />
+                          )}
+                          <div className="ag-pending-info">
+                            <span className="ag-pending-name" title={f.file_name}>
+                              {f.file_name}
+                            </span>
+                            <span className="ag-pending-size">
+                              {formatFileSize(f.size_bytes)}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="ag-pending-remove"
+                            title="移除附件"
+                            aria-label={"移除附件 " + f.file_name}
+                            onClick={() =>
+                              setPendingFiles((prev) =>
+                                prev.filter((item) => item.tempId !== f.tempId)
+                              )
+                            }
+                          >
+                            <Icon name="close" size={16} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {multiMode && selectedAgent && <div className="ag-turn-models">
+                    {multiMode==="Custom" ? <>
+                      <CustomSteps agents={participants} steps={steps} capabilities={capabilities} defaults={loadedSelections}
+                        change={steps => editDraft(d => ({...d, steps}))}/>
+                      {modelSaveError && <small role="alert">{modelSaveError}</small>}
+                    </> : paired ? <>
+                      {multiMode==="Loop" && <label className="ag-loop-limit">最多
+                        <Select label="最大轮数" value={maxRounds} {...pickerProps("rounds")}
+                          onValueChange={value => { if (value !== null) setMaxRounds(value); }}
+                          items={[3, 4, 5].map(value => ({value, label: value + " 轮"}))} />
+                      </label>}
+                      {(["execute","review"] as const).map(role=><RolePicker key={role} role={role}
+                        agents={participants} capabilities={capabilities} defaults={loadedSelections}
+                        choice={choices[role]} change={choice=>setRoles({...choices,[role]:choice})}/>)}
+                      {modelSaveError && <small role="alert">{modelSaveError}</small>}
+                    </> : <MessageModels agents={participants}
+                      capabilities={capabilities} defaults={loadedSelections} overrides={overrides} change={setOverrides}
+                      loading={loadingCaps} error={modelSaveError} reload={()=>void loadModelSettings(true)}/>}
+                  </div>}
+                </div>
+                <div style={{display:"grid", gridTemplateColumns:"minmax(0, 1fr) auto", alignItems:"center"}}>
+                <textarea className="ag-textarea" style={{minWidth:0}}
                   rows={phone ? 1 : 2}
                   autoFocus={!phone && isDraftNew}
                   aria-label={phone ? "派发内容" : "消息"}
@@ -4068,39 +3659,12 @@ export default function App({phone}:{phone?:Phone}) {
                   onPaste={handlePaste}
                   placeholder={listening ? "正在听…" : selectedAgent === null ? "仅记录消息" :
                     activeLoop ? "追加要求，本轮继续…" : multiMode==="Loop" ? "输入目标，执行和审查会逐轮进行…" :
+                    multiMode==="Custom" ? "想做什么？写一次就好…" :
                     isActiveSessionRunning ? "输入新要求（将打断当前步骤）" :
-                    isDraftNew ? "询问任何问题" : "继续对话…"}
+                    isDraftNew ? "输入消息…" : "继续对话…"}
                 />
-
-                {multiMode && selectedAgent && <div className="ag-turn-models">
-                  {paired ? <>
-                    {multiMode==="Loop" && <label className="ag-loop-limit">最多
-                      <select aria-label="最大轮数" value={maxRounds} onChange={e=>setMaxRounds(Number(e.target.value))}>
-                        {[3,4,5].map(n=><option key={n} value={n}>{n} 轮</option>)}
-                      </select>
-                    </label>}
-                    {(["execute","review"] as const).map(role=><RolePicker key={role} role={role}
-                      agents={participants} capabilities={capabilities} defaults={loadedSelections}
-                      choice={choices[role]} change={choice=>setRoles({...choices,[role]:choice})}/>)}
-                    {modelSaveError && <small role="alert">{modelSaveError}</small>}
-                  </> : <MessageModels agents={multiMode==="ReverseSerial" ? [...participants].reverse() : participants}
-                    capabilities={capabilities} defaults={loadedSelections} overrides={overrides} change={setOverrides}
-                    loading={loadingCaps} error={modelSaveError} reload={()=>void loadModelSettings(true)}/>}
-                </div>}
-                {!phone && options && (
-                  <div className="ag-send-options">
-                    <label>
-                      <input type="checkbox" checked={selectedAgent === null} disabled={!effectiveAllowedAgents.length}
-                        onChange={e => {setChatMode(null);setSelectedAgent(e.target.checked ? null : "Auto")}} />
-                      仅记录，不派发
-                    </label>
-                    {draftAdmission}
-                    {selectedAgent && !multiMode && !activeLoop && <MessageModels agents={selectedAgent==="Auto" ? effectiveAllowedAgents : [selectedAgent]}
-                      capabilities={capabilities} defaults={loadedSelections} overrides={overrides} change={setOverrides}
-                      loading={loadingCaps} error={modelSaveError} reload={()=>void loadModelSettings(true)}/>}
-                    {executionBadge}
-                  </div>
-                )}
+                {phone && meter}
+                </div>
                 <div className="ag-composer-toolbar">
                   <div className="ag-toolbar-left">
                     {(!phone || phone.chatAttachments) && <><input
@@ -4113,63 +3677,43 @@ export default function App({phone}:{phone?:Phone}) {
                     <button
                       type="button"
                       className="ag-attach-btn"
-                      aria-label={phone ? "添加图片或文件" : undefined}
+                      aria-label="添加图片或文件"
                       title="添加图片或文件"
                       onClick={() => fileInputRef.current?.click()}
                     >
-                      {phone ? <Icon name="add"/> : "📎 附件"}
+                      <Icon name="add" />{!phone && <span>附件</span>}
                     </button></>}
-                    {(!phone || phone.tasks) && <div className="ag-composer-tools">
-                      <span className="ag-project-chip" title={composerProject?.name || "无项目"}>
-                        <Icon name="folder"/>
-                        <span>{composerProject?.name || "无项目"}</span>
-                        {isDraftNew && <select aria-label="选择项目" value={draftProjectId ?? ""}
-                          onChange={e => setDraftProjectId(e.target.value || null)}>
-                          <option value="">无项目</option>
-                          {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-                        </select>}
-                      </span>
-                      {!activeLoop && <select className="phone-member ag-mode-picker" aria-label="选择成员和执行方式"
-                        value={multiMode ?? (chatMode==="Loop" ? "unavailable" : selectedAgent ?? "")} disabled={!effectiveAllowedAgents.length}
-                        onChange={e=>{
-                          const mode = e.target.value;
-                          if (mode==="Loop" || mode==="Collab" || mode==="Serial" || mode==="ReverseSerial" || mode==="Parallel") {
-                            setSelectedAgent("Auto"); setChatMode(mode);
-                          } else {
-                            setChatMode(null); setSelectedAgent(mode as DispatchTarget);
-                          }
-                          setOptions(false);
-                        }}>
-                        {chatMode==="Loop" && !multiMode && <option value="unavailable" disabled>请重新选择方式</option>}
-                        {selectedAgent === null && <option value="" disabled>仅记录</option>}
-                        <option value="Auto">自动</option>
-                        {participants.map(a=><option key={a} value={a}>{agentDisplayName(a)}</option>)}
-                        {collab && <option value="Collab">协作 · 先做再审</option>}
-                        {loopMode && <option value="Loop">循环 · 执行与审查</option>}
-                        {chatOptions && participants.length===2 && <>
-                          <option value="Serial">串行 · GPT → Gemini</option>
-                          {reverseSerial && <option value="ReverseSerial">串行 · Gemini → GPT</option>}
-                          <option value="Parallel">并行 · 同时做</option>
-                        </>}
-                      </select>}
-                      <button type="button" className="ag-more-options" aria-label="对话选项"
-                        aria-expanded={options} title="对话选项" onClick={() => setOptions(!options)}>
-                        <Icon name="more"/>
-                      </button>
-                    </div>}
+                    {(!phone || phone.tasks) && <>
+                      <div className="ag-project-chip" title={composerProject?.name || "无项目"}>
+                        {isDraftNew ? <ComposerPicker label="选择项目" mobile={!!phone} {...panelProps("project")}
+                          value={draftProjectId ?? ""} onChange={id => setDraftProjectId(id || null)}
+                          items={[{value: "", label: "无项目"}, ...projects.map(p => ({value: p.id, label: p.name}))]}
+                          icon={<Icon name="folder" />} />
+                          : <span className="ag-fixed-project"><Icon name="folder" /><span>{composerProject?.name || "无项目"}</span></span>}
+                      </div>
+                      {!activeLoop && <div className="ag-mode-picker">
+                        <ComposerPicker<ComposerMode> label="选择成员和执行方式" mobile={!!phone} {...panelProps("mode")}
+                          items={modeItems} value={multiMode ?? (chatMode ? "unavailable" : selectedAgent ?? "")}
+                          disabled={!effectiveAllowedAgents.length} onChange={mode => {
+                            if (mode === "" || mode === "unavailable") return;
+                            setSendError(null);
+                            if (mode==="Loop" || mode==="Collab" || mode==="Custom" || mode==="Parallel") {
+                              setSelectedAgent("Auto"); setChatMode(mode);
+                            } else {
+                              setChatMode(null); setSelectedAgent(mode);
+                            }
+                          }} />
+                      </div>}
+                      {phone ? <button type="button" className="ag-more-options" aria-label="对话选项"
+                        aria-expanded={options} aria-haspopup="dialog" onClick={() => setPanel("options")}>
+                        <Icon name="more" />
+                      </button> : <Popover label="对话选项" trigger={<Icon name="more" />} {...panelProps("options")}>
+                        {sendOptions}
+                    </Popover>}
+                    </>}
                   </div>
-
                   <div className="ag-toolbar-right">
-                    {!phone && (sendError ? (
-                      <span className="send-error">{sendError}</span>
-                    ) : (
-                      !activeLoop && isActiveSessionRunning &&
-                      selectedAgent !== null && (
-                        <span className="ag-busy-queue-hint">
-                          发送将打断当前步骤并立即执行
-                        </span>
-                      )
-                    ))}
+                    {!phone && meter}
                     {!phone && !activeLoop && isActiveSessionRunning && activeLiveRuns.length<2 && (
                       <button
                         type="button"
@@ -4186,14 +3730,14 @@ export default function App({phone}:{phone?:Phone}) {
                     <button
                       type="button"
                       className="ag-send-btn"
-                      aria-label={phone ? (sending ? "发送中" : "发送") : undefined}
+                      aria-label={sending ? "发送中" : selectedAgent === null ? "仅记录" : "发送"}
                       disabled={
                         sending || listening || phone?.offline || chatUnavailable ||
                         (!inputText.trim() && pendingFiles.length === 0)
                       }
                       onClick={() => void handleSendMessage()}
                     >
-                      {phone ? (sending ? "…" : <Icon name="send"/>) : sending ? "发送中..." : selectedAgent === null ? "仅记录" : "发送"}
+                      {sending ? <Icon name="more" /> : <Icon name="send" />}
                     </button>
                   </div>
                 </div>
@@ -4235,16 +3779,8 @@ export default function App({phone}:{phone?:Phone}) {
 
       {/* Add Project Modal */}
       {addProjectModal && (
-        <div
-          className="ag-modal-backdrop"
-          onClick={() => setAddProjectModal(null)}
-        >
-          <form
-            className="ag-modal"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleConfirmAddProject}
-          >
-            <div className="ag-modal-title">添加项目</div>
+        <ChatDialog title="添加项目" open={!phone?.paused} onOpenChange={open => { if (!open) setAddProjectModal(null); }}>
+          <form className="ag-chat-form" onSubmit={handleConfirmAddProject}>
             {phone?<><label className="ag-modal-field">电脑文件夹绝对路径
               <input disabled={browsing} value={addProjectModal.path} onChange={e=>{setFolders(undefined);setAddProjectModal({...addProjectModal,path:e.target.value})}}/>
             </label>
@@ -4255,7 +3791,7 @@ export default function App({phone}:{phone?:Phone}) {
               {folders?.folders.map(path=><button type="button" disabled={browsing} key={path} onClick={()=>void browseFolder(path)}>{folderBaseName(path)||path}</button>)}
               {folders && !folders.folders.length && <small>没有可浏览的子目录</small>}
             </div>}</>:<div className="ag-modal-path" title={addProjectModal.path}>
-              📁 {addProjectModal.path}
+              <Icon name="folder" /> {addProjectModal.path}
             </div>}
             <div className="ag-modal-field">
               <label htmlFor="proj-name-input">项目名称</label>
@@ -4280,7 +3816,6 @@ export default function App({phone}:{phone?:Phone}) {
             <div className="ag-modal-actions">
               <button
                 type="button"
-                className="ag-btn-ghost"
                 onClick={() => setAddProjectModal(null)}
               >
                 取消
@@ -4290,21 +3825,13 @@ export default function App({phone}:{phone?:Phone}) {
               </button>
             </div>
           </form>
-        </div>
+        </ChatDialog>
       )}
 
       {/* Rename Project Modal */}
       {renameProjectModal && (
-        <div
-          className="ag-modal-backdrop"
-          onClick={() => setRenameProjectModal(null)}
-        >
-          <form
-            className="ag-modal"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleConfirmRenameProject}
-          >
-            <div className="ag-modal-title">重命名项目</div>
+        <ChatDialog title="重命名项目" open={!phone?.paused} onOpenChange={open => { if (!open) setRenameProjectModal(null); }}>
+          <form className="ag-chat-form" onSubmit={handleConfirmRenameProject}>
             <div className="ag-modal-path">{renameProjectModal.project.path}</div>
             <div className="ag-modal-field">
               <label htmlFor="proj-rename-input">新名称</label>
@@ -4323,7 +3850,6 @@ export default function App({phone}:{phone?:Phone}) {
             <div className="ag-modal-actions">
               <button
                 type="button"
-                className="ag-btn-ghost"
                 onClick={() => setRenameProjectModal(null)}
               >
                 取消
@@ -4337,152 +3863,70 @@ export default function App({phone}:{phone?:Phone}) {
               </button>
             </div>
           </form>
-        </div>
+        </ChatDialog>
       )}
 
-      {/* Delete Project Confirmation Modal (safe: never deletes disk files) */}
       {confirmDeleteProject && (
-        <div
-          className="ag-modal-backdrop"
-          onClick={() => setConfirmDeleteProject(null)}
-        >
-          <div className="ag-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="ag-modal-title">移除项目</div>
-            <p className="ag-modal-desc">
-              确认从项目列表中移除「{confirmDeleteProject.name}」吗？
-              <br />
-              <strong>不会删除</strong>磁盘上的文件夹（{confirmDeleteProject.path}
-              ）和任何文件；该项目下的会话将保留，归属清空并回到下方会话列表。
-            </p>
-            <div className="ag-modal-actions">
-              <button
-                type="button"
-                className="ag-btn-ghost"
-                onClick={() => setConfirmDeleteProject(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="ag-btn-danger"
-                onClick={() => void handleConfirmDeleteProject()}
-              >
-                仅从列表移除
-              </button>
-            </div>
-          </div>
-        </div>
+        <AlertDialog title="移除项目" open={!phone?.paused}
+          description={`确认从列表中移除「${confirmDeleteProject.name}」吗？不会删除磁盘上的文件夹（${confirmDeleteProject.path}）和任何文件。对话会保留，归属清空并回到会话列表。`}
+          confirmLabel="仅从列表移除" onConfirm={() => void handleConfirmDeleteProject()}
+          onOpenChange={open => { if (!open) setConfirmDeleteProject(null); }} />
       )}
 
-      {/* Move Session to Project Modal */}
       {moveSessionModal && (
-        <div
-          className="ag-modal-backdrop"
-          onClick={() => setMoveSessionModal(null)}
-        >
-          <div className="ag-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="ag-modal-title">修改会话归属项目</div>
-            <p className="ag-modal-desc" style={{ marginBottom: 12 }}>
-              为会话「{moveSessionModal.title}」选择归属项目。归属项目后，该会话的 Agent 调用将自动在项目目录中工作。
-            </p>
-            <div className="ag-move-list">
-              <button
-                type="button"
-                className={`ag-move-item ${
-                  !moveSessionModal.project_id ? "ag-move-item-active" : ""
-                }`}
-                onClick={() =>
-                  void handleSetSessionProject(moveSessionModal.id, null)
-                }
-              >
-                <span>移出项目（回到会话列表）</span>
-                {!moveSessionModal.project_id && <span>✓</span>}
+        <ChatDialog title="修改会话归属项目" open={!phone?.paused}
+          onOpenChange={open => { if (!open) setMoveSessionModal(null); }}
+          description={`为「${moveSessionModal.title}」选择项目。会话中的成员将使用该项目的目录。`}>
+          <div className="ag-choice-list">
+            <button type="button" aria-pressed={!moveSessionModal.project_id}
+              onClick={() => void handleSetSessionProject(moveSessionModal.id, null)}>
+              移出项目（回到会话列表）{!moveSessionModal.project_id && <Check size={16} aria-hidden />}
+            </button>
+            {projects.map(project => (
+              <button type="button" key={project.id} aria-pressed={moveSessionModal.project_id === project.id}
+                onClick={() => void handleSetSessionProject(moveSessionModal.id, project.id)}>
+                <Icon name="folder" />
+                <span>{project.name}<small>{project.path}</small></span>
+                {moveSessionModal.project_id === project.id && <Check size={16} aria-hidden />}
               </button>
-              {projects.map((p) => {
-                const active = moveSessionModal.project_id === p.id;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className={`ag-move-item ${
-                      active ? "ag-move-item-active" : ""
-                    }`}
-                    onClick={() =>
-                      void handleSetSessionProject(moveSessionModal.id, p.id)
-                    }
-                  >
-                    <span className="ag-move-item-main">
-                      <span>📁 {p.name}</span>
-                      <span className="ag-move-item-path">{p.path}</span>
-                    </span>
-                    {active && <span>✓</span>}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="ag-modal-actions" style={{ marginTop: 14 }}>
-              <button
-                type="button"
-                className="ag-btn-ghost"
-                onClick={() => setMoveSessionModal(null)}
-              >
-                关闭
-              </button>
-            </div>
+            ))}
           </div>
-        </div>
+        </ChatDialog>
       )}
 
-      {/* Interrupt Current Step Confirmation Modal */}
       {confirmInterruptModal && (
-        <div
-          className="ag-modal-backdrop"
-          onClick={() => !interrupting && setStopRequest(undefined)}
-        >
-          <div className="ag-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="ag-modal-title">打断当前步骤
-              {stopRequest && "target" in stopRequest && activeLiveRuns.filter(r=>r.target?.live_key===stopRequest.target.live_key)
-                .map(r=><span key={r.run_id}> · {agentDisplayName(r.agent)}</span>)}
-            </div>
-            <p className="ag-modal-desc">
-              确定打断当前步骤吗？未完成的工作会丢失，已写到磁盘的文件保留
-            </p>
-            <div className="ag-modal-actions">
-              <button
-                type="button"
-                className="ag-btn-ghost"
-                disabled={interrupting}
-                onClick={() => setStopRequest(undefined)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="ag-btn-danger"
-                disabled={interrupting}
-                onClick={() => void handleConfirmInterrupt()}
-              >
-                {interrupting ? "正在打断..." : "确认打断"}
-              </button>
-            </div>
+        <Dialog open={!phone?.paused} title={"打断当前步骤" +
+          (stopRequest && "target" in stopRequest ? activeLiveRuns
+            .filter(run => run.target?.live_key === stopRequest.target.live_key)
+            .map(run => " · " + agentDisplayName(run.agent)).join("") : "")}
+          description="确定打断当前步骤吗？未完成的工作会丢失，已写到磁盘的文件保留。"
+          onOpenChange={(open, details) => {
+            if (interrupting) details.cancel();
+            else if (!open) setStopRequest(undefined);
+          }}>
+          <div className="ag-modal-actions">
+            <button type="button" disabled={interrupting} onClick={() => setStopRequest(undefined)}>取消</button>
+            <button type="button" className="ag-btn-danger" disabled={interrupting}
+              onClick={() => void handleConfirmInterrupt()}>{interrupting ? "正在打断…" : "确认打断"}</button>
           </div>
-        </div>
+        </Dialog>
       )}
 
-      {/* Takeover Paused Task Modal */}
+      {leaveChat && <Dialog open={!phone?.paused} title="离开当前对话？"
+        description="离开会放弃语音输入或未提交的接手说明。"
+        onOpenChange={open => { if (!open) { setLeaveChat(null); cancelJump(); } }}>
+        <div className="ag-modal-actions">
+          <button type="button" onClick={() => { setLeaveChat(null); cancelJump(); }}>取消</button>
+          <button type="button" className="ag-btn-danger" onClick={() => { setLeaveChat(null); leaveChat(); }}>放弃并离开</button>
+        </div>
+      </Dialog>}
       {takeoverModal && (
-        <div
-          className="ag-modal-backdrop"
-          onClick={() => !submittingTakeover && closeTakeoverModal()}
-        >
-          <form
-            className="ag-modal"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleConfirmTakeover}
-          >
-            <div className="ag-modal-title">
-              接手 · {activeSession?.title}
-            </div>
+        <ChatDialog open={!phone?.paused} title={`接手 · ${activeSession?.title}`}
+          onOpenChange={(open, details) => {
+            if (submittingTakeover) details.cancel();
+            else if (!open) closeTakeoverModal();
+          }}>
+          <form className="ag-chat-form" onSubmit={handleConfirmTakeover}>
             {sendError && <p className="ag-takeover-alert" role="alert">{sendError}</p>}
             <p className="ag-modal-desc" style={{ marginBottom: 12 }}>
               选择谁来接手，已完成的内容会保留。
@@ -4492,7 +3936,6 @@ export default function App({phone}:{phone?:Phone}) {
               <div className="ag-takeover-agents">
                 {effectiveAllowedAgents.map((a) => {
                   const selected = takeoverModal.agent === a;
-                  const meta = MEMBER_META[a];
                   return (
                     <button
                       key={a}
@@ -4500,18 +3943,10 @@ export default function App({phone}:{phone?:Phone}) {
                       className={`ag-agent-toggle ${
                         selected ? "ag-agent-toggle-on" : ""
                       }`}
-                      style={
-                        selected
-                          ? {
-                              borderColor: meta.color,
-                              color: meta.color,
-                              backgroundColor: meta.tint,
-                            }
-                          : undefined
-                      }
+                      aria-pressed={selected}
                       onClick={() => changeTakeoverConfig(a)}
                     >
-                      {selected ? "✓ " : ""}
+                      {selected && <Check size={16} aria-hidden />}
                       {agentDisplayName(a)}
                     </button>
                   );
@@ -4520,7 +3955,7 @@ export default function App({phone}:{phone?:Phone}) {
             </div>
             <div className="ag-modal-field">
               <div className="ag-modal-field-head">
-                <label htmlFor="takeover-model-input">模型</label>
+                <span>模型</span>
                 <button
                   type="button"
                   className="ag-takeover-refresh-btn"
@@ -4547,61 +3982,10 @@ export default function App({phone}:{phone?:Phone}) {
                   {takeoverOtherNotice}
                 </p>
               )}
-              <select
-                id="takeover-model-input"
-                value={takeoverModal.model}
-                onChange={(e) => changeTakeoverConfig(takeoverModal.agent, e.target.value)}
-              >
-                <option value="">
-                  沿用原步骤或默认模型
-                  {originalModel || takeoverDefaultModel
-                    ? `（${originalModel || takeoverDefaultModel}）`
-                    : ""}
-                </option>
-                {originalModel && !takeoverModels.includes(originalModel) && (
-                  <option value={originalModel}>{originalModel}（原步骤配置）</option>
-                )}
-                {takeoverModal.model &&
-                  takeoverModal.model !== originalModel &&
-                  !takeoverModels.includes(takeoverModal.model) && (
-                    <option value={takeoverModal.model}>{takeoverModal.model}</option>
-                  )}
-                {takeoverModels.map((model) => (
-                  <option key={model} value={model}>
-                    {model}
-                  </option>
-                ))}
-                {takeoverModelQuery.status !== "loading" && takeoverModels.length === 0 && (
-                  <option value="__takeover_empty__" disabled>
-                    暂未查到实时可用模型，请点击刷新
-                  </option>
-                )}
-              </select>
-            </div>
-            <div className="ag-modal-field">
-              <label htmlFor="takeover-effort-input">推理强度（可选）</label>
-              <select
-                id="takeover-effort-input"
-                value={takeoverModal.effort}
-                onChange={(e) =>
-                  setTakeoverModal((prev) =>
-                    prev ? { ...prev, effort: e.target.value } : null
-                  )
-                }
-              >
-                <option value="">沿用原步骤或默认强度</option>
-                {takeoverModal.effort && !takeoverEfforts.includes(takeoverModal.effort) && (
-                  <option value={takeoverModal.effort}>
-                    {formatEffortLabel(agentDisplayName(takeoverModal.agent), takeoverModal.effort)}
-                    （原配置）
-                  </option>
-                )}
-                {takeoverEfforts.map((effort) => (
-                  <option key={effort} value={effort}>
-                    {formatEffortLabel(agentDisplayName(takeoverModal.agent), effort)}
-                  </option>
-                ))}
-              </select>
+              <ModelPicker label="接手模型" models={takeoverModels} model={takeoverModal.model}
+                defaultModel={originalModel || takeoverDefaultModel} effort={takeoverModal.effort}
+                efforts={model => takeoverLiveEfforts(takeoverCap,model)}
+                onChange={(model,effort) => setTakeoverModal(prev => prev && {...prev,model,effort})}/>
               {takeoverModelQuery.status !== "loading" &&
                 takeoverModels.length > 0 &&
                 effectiveTakeoverModel &&
@@ -4611,7 +3995,7 @@ export default function App({phone}:{phone?:Phone}) {
                   </p>
                 )}
             </div>
-            {(phone || takeoverModal.paused.task.mode === "Loop" || takeoverModal.paused.task.mode === "Collab" || takeoverModal.paused.task.mode === "Parallel") && <div className="ag-modal-field">
+            {(phone || takeoverModal.paused.task.mode !== "Serial") && <div className="ag-modal-field">
               <label htmlFor="takeover-extra">补充要求（可选）</label>
               <textarea id="takeover-extra" rows={3} value={takeoverModal.extra}
                 onChange={e=>setTakeoverModal({...takeoverModal, extra:e.target.value})}/>
@@ -4619,7 +4003,6 @@ export default function App({phone}:{phone?:Phone}) {
             <div className="ag-modal-actions" style={{ marginTop: 14 }}>
               <button
                 type="button"
-                className="ag-btn-ghost"
                 disabled={submittingTakeover}
                 onClick={closeTakeoverModal}
               >
@@ -4634,95 +4017,49 @@ export default function App({phone}:{phone?:Phone}) {
               </button>
             </div>
           </form>
-        </div>
+        </ChatDialog>
       )}
 
-      {/* Conversation logs */}
-      {logBatch !== null && activeSession && <div className="ag-modal-backdrop" onClick={()=>setLogBatch(null)}>
-        <section role="dialog" aria-label="原始日志" className="ag-modal ag-logs" onClick={e=>e.stopPropagation()}>
-          <div className="ag-modal-title">{activeSession.title} · 原始日志</div>
-          {logItems.length > 0 && <select aria-label="选择日志" value={logBatch}
-            onChange={e=>openLogs(e.target.value)}>
-            {!logBatch && <option value="">选择日志</option>}
-            {logItems.map(item=><option key={item.id} value={item.batch}>
-              {batchName(item)} · {new Date(item.at).toLocaleString()}
-            </option>)}
-          </select>}
-          <pre>{sessionBatches.error || (batchLogs[logBatch]?.loading || sessionBatches.loading && !logBatch ? "正在读取…" :
-            batchLogs[logBatch]?.lines.join("\n") || (logItems.length ? "请选择一条记录" : "暂无日志"))}</pre>
-          <div className="ag-modal-actions">
-            {phone && report && <button className="ag-btn-ghost" onClick={()=>phone.open(report)}>{report.label}</button>}
-            {logBatch && <button className="ag-btn-ghost" onClick={()=>openLogs(logBatch)}>刷新</button>}
-            <button className="ag-btn-ghost" onClick={()=>setLogBatch(null)}>关闭</button>
-          </div>
-        </section>
-      </div>}
-      {/* Phone Session Quick Actions Sheet */}
-      {sessionMenu && (
-        <div className="ag-modal-backdrop" onClick={() => setSessionMenu(null)}>
-          <div className="ag-modal phone-action-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="ag-modal-title">{sessionMenu.title}</div>
-            <div className="phone-sheet-actions">
-              <button
-                type="button"
-                onClick={() => {
-                  const target = sessionMenu;
-                  setSessionMenu(null);
-                  setMoveSessionModal(target);
-                }}
-              >
-                更改所属项目
-              </button>
-              <button
-                type="button"
-                className="danger"
-                onClick={() => {
-                  const target = sessionMenu;
-                  setSessionMenu(null);
-                  setConfirmDeleteSession(target);
-                }}
-              >
-                删除对话
-              </button>
-              <button type="button" className="cancel" onClick={() => setSessionMenu(null)}>
-                取消
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Delete Session Confirmation Modal */}
-      {confirmDeleteSession && (
-        <div
-          className="ag-modal-backdrop"
-          onClick={() => setConfirmDeleteSession(null)}
-        >
-          <div className="ag-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="ag-modal-title">删除会话</div>
-            <p className="ag-modal-desc">
-              确认删除「{confirmDeleteSession.title}」吗？该会话的历史消息与本地附件将被移除，不可恢复。
-            </p>
+      {logBatch !== null && activeSession && (
+        <ChatDialog title={activeSession.title + " · 原始日志"} open={!phone?.paused}
+          onOpenChange={open => { if (!open) setLogBatch(null); }}>
+          <div className="ag-logs">
+            {logItems.length > 0 && <Select label="选择日志" value={logBatch || null} placeholder="选择日志"
+              {...pickerProps("logs")} onValueChange={value => { if (value) openLogs(value); }}
+              items={logItems.map(item => ({
+                value: item.batch!, label: batchName(item) + " · " + new Date(item.at).toLocaleString(),
+              }))} />}
+            <pre>{sessionBatches.error || (batchLogs[logBatch]?.loading || sessionBatches.loading && !logBatch ? "正在读取…" :
+              batchLogs[logBatch]?.lines.join("\n") || (logItems.length ? "请选择一条记录" : "暂无日志"))}</pre>
             <div className="ag-modal-actions">
-              <button
-                type="button"
-                className="ag-btn-ghost"
-                onClick={() => setConfirmDeleteSession(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="ag-btn-danger"
-                onClick={() => void handleConfirmDelete()}
-              >
-                确认删除
-              </button>
+              {phone && report && <button onClick={()=>phone.open(report)}>{report.label}</button>}
+              {logBatch && <button onClick={()=>openLogs(logBatch)}>刷新</button>}
+              <button onClick={()=>setLogBatch(null)}>关闭</button>
             </div>
           </div>
-        </div>
+        </ChatDialog>
+      )}
+      {sessionMenu && (
+        <Sheet title={sessionMenu.title} open={!phone?.paused} onOpenChange={open => { if (!open) setSessionMenu(null); }}>
+          <div className="ag-choice-list">
+            <button type="button" onClick={() => { setMoveSessionModal(sessionMenu); setSessionMenu(null); }}>
+              <Icon name="folder" />更改所属项目
+            </button>
+            <button type="button" className="ag-destructive" onClick={() => {
+              setConfirmDeleteSession(sessionMenu);
+              setSessionMenu(null);
+            }}><Trash2 size={18} strokeWidth={1.75} aria-hidden />删除对话</button>
+            <button type="button" onClick={() => setSessionMenu(null)}>取消</button>
+          </div>
+        </Sheet>
       )}
 
+      {confirmDeleteSession && (
+        <AlertDialog open={!phone?.paused} title="删除会话"
+          description={`确认删除「${confirmDeleteSession.title}」吗？该会话的历史消息与本地附件将被移除，不可恢复。`}
+          confirmLabel="确认删除" onConfirm={() => void handleConfirmDelete()}
+          onOpenChange={open => { if (!open) setConfirmDeleteSession(null); }} />
+      )}
       {/* Image Lightbox Modal */}
       {canOpenFiles && lightboxAtt && (
         <div
@@ -4735,14 +4072,12 @@ export default function App({phone}:{phone?:Phone}) {
               <div className="ag-lightbox-actions">
                 <button
                   type="button"
-                  className="ag-btn-ghost"
                   onClick={() => void handleOpenFile(lightboxAtt.filePath)}
                 >
                   用默认程序打开
                 </button>
                 <button
                   type="button"
-                  className="ag-btn-ghost"
                   onClick={() => setLightboxAtt(null)}
                 >
                   关闭

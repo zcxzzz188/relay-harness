@@ -1,8 +1,11 @@
+use crate::desktop::{NotificationActivation, ToastItem};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    ops::ControlFlow,
     sync::{LazyLock, Mutex},
 };
 use tauri::{Emitter, Manager as _, UserAttentionType, WebviewWindow};
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows::{
     core::HSTRING,
     Data::Xml::Dom::XmlDocument,
@@ -11,14 +14,79 @@ use windows::{
 
 static ACTIVE: LazyLock<Mutex<HashMap<String, ToastNotification>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static PENDING: Mutex<Option<String>> = Mutex::new(None);
+static PENDING: Mutex<VecDeque<NotificationActivation>> = Mutex::new(VecDeque::new());
 const OPEN: &str = "harness-task://open/";
+const MAX_URI: usize = 2048;
 
-fn parse_target(uri: &str) -> Option<String> {
-    let id = uri.strip_prefix(OPEN)?.trim_end_matches('/');
-    Some(if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        id.to_owned()
-    } else { "legacy".into() })
+fn valid_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_target(t: &NotificationActivation) -> bool {
+    valid_id(&t.id)
+        && t.token.as_ref().is_some_and(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        && match t.kind.as_deref() {
+            Some("takeover") => t.request.is_none() && t.message.is_none()
+                && t.pause.as_ref().is_none_or(|p| valid_id(&p.batch) && valid_id(&p.revision) && p.step > 0),
+            Some("approval") => t.pause.is_none() && t.message.is_none(),
+            Some("completed" | "failed" | "partial" | "delivery" | "rejected" | "interrupted") =>
+                t.pause.is_none() && t.request.is_none(),
+            _ => false,
+        }
+}
+
+fn activation_uri(t: &NotificationActivation) -> String {
+    let base = format!("{OPEN}{}", t.id);
+    if t.legacy || !valid_target(t) { return base; }
+    let mut uri = tauri::Url::parse(&base).unwrap();
+    {
+        let mut query = uri.query_pairs_mut();
+        query.append_pair("v", "2").append_pair("kind", t.kind.as_ref().unwrap())
+            .append_pair("token", t.token.as_ref().unwrap());
+        if let Some(p) = &t.pause {
+            query.append_pair("batch", &p.batch).append_pair("step", &p.step.to_string())
+                .append_pair("rev", &p.revision);
+        }
+        if let Some(req) = &t.request { query.append_pair("req", req); }
+        if let Some(msg) = &t.message { query.append_pair("msg", msg); }
+    }
+    if uri.as_str().len() > MAX_URI { base } else { uri.into() }
+}
+
+fn parse_target(uri: &str) -> Option<NotificationActivation> {
+    let suffix = uri.strip_prefix(OPEN)?;
+    let id = suffix.split('?').next()?.trim_end_matches('/');
+    let legacy = || NotificationActivation {
+        id: if valid_id(id) { id.into() } else { "legacy".into() }, legacy: true, ..Default::default()
+    };
+    if !valid_id(id) || uri.len() > MAX_URI || !suffix.contains('?') { return Some(legacy()); }
+    let url = tauri::Url::parse(uri).ok()?;
+    let mut params = HashMap::new();
+    for (k, v) in url.query_pairs() {
+        if params.insert(k, v.into_owned()).is_some() { return Some(legacy()); }
+    }
+    if params.remove("v").as_deref() != Some("2") { return Some(legacy()); }
+    let mut t = NotificationActivation {
+        id: id.into(), kind: params.remove("kind"), token: params.remove("token"),
+        request: params.remove("req"), message: params.remove("msg"), ..Default::default()
+    };
+    if t.kind.as_deref() == Some("takeover") {
+        if let (Some(batch), Some(step), Some(revision)) = (params.remove("batch"),
+            params.remove("step").and_then(|s| s.parse().ok()), params.remove("rev")) {
+            t.pause = Some(crate::models::PauseTarget { batch, step, revision });
+        }
+    }
+    let complete = match t.kind.as_deref() {
+        Some("takeover") => t.pause.is_some(),
+        Some("approval") => t.request.as_ref().is_some_and(|s| !s.is_empty()),
+        _ => t.message.as_ref().is_some_and(|s| !s.is_empty()),
+    };
+    Some(if valid_target(&t) && complete && params.is_empty() { t } else { legacy() })
+}
+
+fn enqueue(target: NotificationActivation) {
+    let mut queue = PENDING.lock().unwrap();
+    if queue.len() < 64 { queue.push_back(target); }
 }
 
 fn activation_pipe() -> String {
@@ -29,32 +97,57 @@ fn activation_pipe() -> String {
 
 // Protocol activation also works when the process that raised the toast is gone.
 // Forward to an existing window before constructing any controller or taking a writer lock.
-pub fn forward_activation() -> bool {
+pub fn forward_activation() -> ControlFlow<(), Option<NamedPipeServer>> {
     use std::io::Write;
-    let Some(target) = std::env::args().skip(1).find_map(|s| parse_target(&s)) else { return false; };
-    if let Ok(mut client) = std::fs::OpenOptions::new().write(true).open(activation_pipe()) {
-        if client.write_all(target.as_bytes()).is_ok() { return true; }
+    let name = activation_pipe();
+    // Reserve the first server before controller startup. Further clicks during
+    // a cold start can already connect and wait in the pipe.
+    let first = tauri::async_runtime::block_on(async {
+        ServerOptions::new().first_pipe_instance(true).create(&name).ok()
+    });
+    let Some(target) = std::env::args().skip(1).find_map(|s| parse_target(&s)) else {
+        return ControlFlow::Continue(first);
+    };
+    if first.is_none() {
+        let uri = activation_uri(&target);
+        for _ in 0..100 {
+            match std::fs::OpenOptions::new().write(true).open(&name) {
+                Ok(mut client) => {
+                    if client.write_all(uri.as_bytes()).is_ok() { return ControlFlow::Break(()); }
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(231) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                _ => break,
+            }
+        }
     }
-    *PENDING.lock().unwrap() = Some(target);
-    false
+    enqueue(target);
+    ControlFlow::Continue(first)
 }
 
-pub fn take_target() -> Option<String> {
-    PENDING.lock().unwrap().take()
+pub fn take_target() -> Option<NotificationActivation> {
+    PENDING.lock().unwrap().pop_front()
 }
 
-pub fn listen(window: WebviewWindow) {
+async fn read_activation(server: &mut NamedPipeServer) -> Option<NotificationActivation> {
     use tokio::io::AsyncReadExt;
-    use tokio::net::windows::named_pipe::ServerOptions;
+    let mut uri = String::new();
+    // One byte of lookahead distinguishes a full URI from a truncated message ID.
+    server.take(MAX_URI as u64 + 1).read_to_string(&mut uri).await.ok()?;
+    if valid_id(&uri) { uri.insert_str(0, OPEN); }
+    parse_target(&uri)
+}
+
+pub fn listen(window: WebviewWindow, first: Option<NamedPipeServer>) {
+    let _ = register_protocol();
     tauri::async_runtime::spawn(async move {
         let name = activation_pipe();
-        let Ok(mut server) = ServerOptions::new().first_pipe_instance(true).create(&name) else { return };
+        let Some(mut server) = first else { return };
         loop {
             if server.connect().await.is_err() { break; }
             let Ok(next) = ServerOptions::new().create(&name) else { break };
-            let mut id = String::new();
-            if (&mut server).take(65).read_to_string(&mut id).await.is_ok() {
-                *PENDING.lock().unwrap() = parse_target(&format!("{OPEN}{id}"));
+            if let Some(target) = read_activation(&mut server).await {
+                enqueue(target);
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -74,20 +167,21 @@ fn register_protocol() -> Result<(), String> {
         key.set_string("", format!(r#""{}" "%1""#, exe.display()))).map_err(|e| e.to_string())
 }
 
-fn build_toast(id: &str, title: &str, body: &str) -> windows::core::Result<ToastNotification> {
+fn build_toast(item: &ToastItem) -> windows::core::Result<ToastNotification> {
     let xml = XmlDocument::new()?;
-    xml.LoadXml(&HSTRING::from(format!("<toast activationType='protocol' launch='{OPEN}{id}'><visual><binding template='ToastGeneric'><text/><text/></binding></visual></toast>")))?;
+    xml.LoadXml(&HSTRING::from("<toast activationType='protocol'><visual><binding template='ToastGeneric'><text/><text/></binding></visual></toast>"))?;
+    xml.DocumentElement()?.SetAttribute(&HSTRING::from("launch"), &HSTRING::from(activation_uri(&item.target)))?;
     let nodes = xml.GetElementsByTagName(&HSTRING::from("text"))?;
-    nodes.Item(0)?.SetInnerText(&HSTRING::from(title))?;
-    nodes.Item(1)?.SetInnerText(&HSTRING::from(body))?;
+    nodes.Item(0)?.SetInnerText(&HSTRING::from(&item.title))?;
+    nodes.Item(1)?.SetInnerText(&HSTRING::from(&item.body))?;
     let toast = ToastNotification::CreateToastNotification(&xml)?;
-    toast.SetTag(&HSTRING::from(&id[..16]))?;
+    toast.SetTag(&HSTRING::from(&item.target.id[..16]))?;
     toast.SetGroup(&HSTRING::from("tasks"))?;
     Ok(toast)
 }
 
-fn toast(window: &WebviewWindow, id: &str, title: &str, body: &str) -> windows::core::Result<ToastNotification> {
-    let toast = build_toast(id, title, body)?;
+fn toast(window: &WebviewWindow, item: &ToastItem) -> windows::core::Result<ToastNotification> {
+    let toast = build_toast(item)?;
     let app = HSTRING::from(window.config().identifier.as_str());
     Manager::CreateToastNotifierWithId(&app)?.Show(&toast)?;
     Ok(toast)
@@ -146,15 +240,12 @@ fn overlay(count: usize) -> Option<tauri::image::Image<'static>> {
 pub fn update(
     window: WebviewWindow,
     count: usize,
-    show: Vec<(String, String, String)>,
+    show: Vec<ToastItem>,
     clear: Vec<String>,
 ) -> Result<(), String> {
     if window.label() != "main"
-        || show
-            .iter()
-            .map(|(id, _, _)| id)
-            .chain(&clear)
-            .any(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+        || show.iter().any(|item| !valid_target(&item.target))
+        || clear.iter().any(|id| !valid_id(id))
     {
         return Err("无效任务".into());
     }
@@ -176,10 +267,10 @@ pub fn update(
     }
     let mut result = Ok(());
     if !show.is_empty() { register_protocol()?; }
-    for (id, title, body) in show {
-        match toast(&window, &id, &title, &body) {
+    for item in show {
+        match toast(&window, &item) {
             Ok(t) => {
-                active.insert(id, t);
+                active.insert(item.target.id, t);
             }
             Err(e) => result = Err(e.to_string()),
         }
@@ -187,13 +278,63 @@ pub fn update(
     result
 }
 
-#[test]
-fn winrt_toast_uses_task_tag_and_plain_text() {
+#[cfg(test)]
+async fn through_pipe(uri: &str) -> NotificationActivation {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name = format!(r"\\.\pipe\Harness-notification-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let mut server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
+    let mut client = std::fs::OpenOptions::new().write(true).open(name).unwrap();
+    server.connect().await.unwrap();
+    client.write_all(uri.as_bytes()).unwrap();
+    drop(client);
+    read_activation(&mut server).await.unwrap()
+}
+
+#[tokio::test]
+async fn notification_pipe_never_opens_a_truncated_message_id() {
+    let prefix = format!("{OPEN}{}?v=2&kind=completed&token=6&msg=", "ab".repeat(32));
+    let message = "m".repeat(MAX_URI - prefix.len());
+    let full = format!("{prefix}{message}");
+    let target = through_pipe(&full).await;
+    assert_eq!(target.message.as_deref(), Some(message.as_str()));
+    assert_eq!(activation_uri(&target), full);
+    let oversized = through_pipe(&format!("{full}x")).await;
+    assert!(oversized.legacy);
+    assert!(oversized.message.is_none());
+    assert!(through_pipe(&target.id).await.legacy);
+}
+
+#[tokio::test]
+async fn winrt_toast_uses_task_tag_and_plain_text() {
     let id = "ab".repeat(32);
-    let toast = build_toast(&id, "核对 <&>", "已完成，审查通过。").unwrap();
-    assert_eq!(parse_target(&format!("{OPEN}{id}")), Some(id.clone()));
-    assert_eq!(parse_target(OPEN).as_deref(), Some("legacy"));
-    assert!(toast.Content().unwrap().GetXml().unwrap().to_string().contains(&format!("{OPEN}{id}")));
+    let item: ToastItem = serde_json::from_value(serde_json::json!({
+        "id":id,"kind":"takeover","token":"5","title":"核对 <&>","body":"已完成，审查通过。",
+        "pause":{"batch":"bc".repeat(32),"step":3,"revision":"ef".repeat(32)}
+    })).unwrap();
+    let toast = build_toast(&item).unwrap();
+    let xml = toast.Content().unwrap();
+    assert!(xml.GetXml().unwrap().to_string().contains("&amp;kind=takeover&amp;token=5"));
+    let uri = xml.DocumentElement().unwrap().GetAttribute(&HSTRING::from("launch")).unwrap().to_string();
+    assert!((240..=MAX_URI).contains(&uri.len()));
+    println!("activation bytes: {}", uri.len());
+    assert_eq!(parse_target(&uri).as_ref(), Some(&item.target));
+    assert!(parse_target(&format!("{OPEN}{id}")).unwrap().legacy);
+    assert!(parse_target(&uri.replace("?v=2", "?v=3")).unwrap().legacy);
+    assert!(parse_target(&format!("{uri}&step=4")).unwrap().legacy);
+    assert_eq!(parse_target(OPEN).unwrap().id, "legacy");
+    let first = through_pipe(&uri).await;
+    assert_eq!(first, item.target);
+    let second = NotificationActivation {
+        id: id.clone(), kind: Some("completed".into()), token: Some("6".into()),
+        message: Some("答复 /?&+#'".into()), ..Default::default()
+    };
+    enqueue(first);
+    enqueue(parse_target(&activation_uri(&second)).unwrap());
+    assert_eq!(take_target(), Some(item.target));
+    assert_eq!(take_target(), Some(second));
+    assert_eq!(take_target(), None);
     assert_eq!(toast.Tag().unwrap().to_string(), &id[..16]);
     assert_eq!(toast.Group().unwrap().to_string(), "tasks");
     let text = toast

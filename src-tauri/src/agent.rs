@@ -8,14 +8,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::process::Command;
 use tokio::sync::Notify;
 
 use crate::config;
 use crate::context;
 use crate::models::{
-    AgentKind, AppConfig, Attachment, DispatchTask, PermissionMode, ProcessEvent,
+    AgentKind, AgentNativeSession, AppConfig, Attachment, ContextUsageAccuracy, ContextUsageSnapshot, DispatchTask, PermissionMode, ProcessEvent,
     ProcessEventKind, ProcessEventStatus, ThoughtSource, ReturnFilesSpec, SavedDispatchAttachment, TaskStep,
     DEEPSEEK_ANTHROPIC_BASE_URL,
 };
@@ -57,7 +57,7 @@ pub struct StepTimeoutPolicy {
 impl Default for StepTimeoutPolicy {
     fn default() -> Self {
         Self {
-            codex_finish_timeout: Duration::from_secs(30),
+            codex_finish_timeout: EXIT_DRAIN_TIMEOUT,
             idle_timeout: Duration::from_secs(DEFAULT_STEP_IDLE_TIMEOUT_SECS),
             idle_extend: Duration::from_secs(DEFAULT_STEP_IDLE_EXTEND_SECS),
             max_idle_extensions: DEFAULT_STEP_MAX_IDLE_EXTENSIONS,
@@ -100,6 +100,15 @@ pub const PREEMPTED_BY_MESSAGE_MARKER: &str = "被新消息打断";
 pub fn is_step_timeout_error(err: &str) -> bool {
     err.contains(PROCESS_TERMINATED_MARKER)
         && (err.contains("执行超时") || err.contains("经 watchdog 检测陷入循环"))
+}
+
+pub(crate) fn is_recoverable_step_error(err: &str) -> bool {
+    // A confirmed loop or a request to change models needs a human decision.
+    (is_step_timeout_error(err) && err.starts_with("步骤 ") && err.contains("执行超时"))
+        || err.strip_prefix(CODEX_FINISH_ERROR_PREFIX).is_some_and(|reason| {
+            !reason.starts_with("账号风控信号：官方提示选择模型")
+                && !reason.starts_with("额度耗尽") && !reason.starts_with("会话失效")
+        })
 }
 
 pub fn is_user_interrupted_error(err: &str) -> bool {
@@ -185,12 +194,14 @@ pub struct ApprovalPrompt {
 }
 
 pub type EventCallback = Arc<dyn Fn(ProcessEvent) + Send + Sync>;
-pub type NativeSessionCallback = Arc<dyn Fn(String) + Send + Sync>;
+pub type NativeSessionCallback = Arc<dyn Fn(AgentNativeSession) + Send + Sync>;
 pub type LogCallback = Arc<dyn Fn(String) + Send + Sync>;
 const CODEX_QUOTA_ERROR_PREFIX: &str = "[Codex账号额度错误] ";
 const GEMINI_QUOTA_ERROR_PREFIX: &str = "[Gemini额度错误] ";
 const CODEX_SESSION_INVALID_PREFIX: &str = "[Codex会话失效] ";
 const CODEX_FINISH_ERROR_PREFIX: &str = "[Codex 收尾异常] ";
+const CODEX_MISSING_REPLY: &str = "最终消息缺失";
+const CODEX_QUOTA_REASON: &str = "额度耗尽或限流";
 pub type NativeSessionInvalidatedCallback = Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>;
 pub type ApprovalCallback =
     Arc<dyn Fn(ApprovalPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
@@ -200,8 +211,16 @@ pub type WatchdogJudgeCallback = Arc<
         + Sync,
 >;
 
+#[derive(Default)]
+pub(crate) struct InvocationModel {
+    requested: Option<String>,
+    fallback: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct StepHooks {
+    pub(crate) on_context_usage: Option<Arc<dyn Fn(ContextUsageSnapshot) + Send + Sync>>,
+    pub(crate) invocation_model: Arc<std::sync::Mutex<InvocationModel>>,
     pub(crate) codex_account: Option<(crate::codex_accounts::AccountStore, String)>,
     pub reported_model: Arc<std::sync::Mutex<Option<String>>>,
     pub(crate) requested_effort: Option<String>,
@@ -219,6 +238,15 @@ pub struct StepHooks {
 }
 
 impl StepHooks {
+    fn emit_usage(&self, mut usage: ContextUsageSnapshot) {
+        if let Some(callback) = &self.on_context_usage {
+            if usage.model.is_none() {
+                usage.model = self.reported_model.lock().unwrap().clone();
+            }
+            callback(usage);
+        }
+    }
+
     fn with_account_enabled<T>(&self, start: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         match &self.codex_account {
             Some((store, name)) => store.with_enabled(name, start),
@@ -247,13 +275,40 @@ impl StepHooks {
         }
     }
 
+    // Each retry gets the model actually passed to this invocation. In particular,
+    // passing no model to the CLI must not inherit the failed request.
+    fn for_invocation(&self, spec: &InvocationSpec, fallback: bool) -> Self {
+        Self {
+            invocation_model: Arc::new(std::sync::Mutex::new(InvocationModel {
+                requested: spec.effective_model.clone(),
+                fallback,
+            })),
+            ..self.clone()
+        }
+    }
+
+    fn used_fallback_model(&self) -> bool {
+        self.invocation_model.lock().unwrap().fallback
+    }
+
+    fn native_session(&self, session_id: String) -> AgentNativeSession {
+        let model = self.invocation_model.lock().unwrap();
+        AgentNativeSession {
+            session_id,
+            requested_model: model.requested.clone(),
+            reported_model: self.reported_model.lock().unwrap().clone(),
+            used_fallback_model: model.fallback,
+            last_synced_message_id: None,
+        }
+    }
+
     fn emit_native_session_id(&self, sid: &str) {
         let trimmed = sid.trim();
         if trimmed.is_empty() {
             return;
         }
         if let Some(ref cb) = self.on_native_session_id {
-            cb(trimmed.to_string());
+            cb(self.native_session(trimmed.to_owned()));
         }
     }
 
@@ -398,6 +453,23 @@ mod process_job {
             }
         }
 
+        // Includes silent compiler and tool descendants, not just the CLI.
+        pub fn work(&self) -> Option<(i64, u64)> {
+            use windows_sys::Win32::System::JobObjects::{
+                JobObjectBasicAndIoAccountingInformation, QueryInformationJobObject,
+                JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+            };
+            let mut info = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+            // SAFETY: the job is borrowed for the call and the class matches the buffer.
+            let ok = unsafe { QueryInformationJobObject(self.handle, JobObjectBasicAndIoAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION).cast(),
+                size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32, null_mut()) };
+            (ok != 0 && info.BasicInfo.ActiveProcesses > 0).then_some((
+                info.BasicInfo.TotalUserTime + info.BasicInfo.TotalKernelTime,
+                info.IoInfo.ReadTransferCount + info.IoInfo.WriteTransferCount,
+            ))
+        }
+
         pub fn terminate(&mut self) {
             if !self.handle.is_null() {
                 unsafe {
@@ -446,6 +518,7 @@ mod process_job {
         pub fn attach_pid(_pid: u32) -> Option<Self> {
             None
         }
+        pub fn work(&self) -> Option<(i64, u64)> { None }
         pub fn terminate(&mut self) {}
         pub fn disarm_and_close(&mut self) {}
     }
@@ -489,6 +562,29 @@ impl ActivityTracker {
     fn last_activity_instant(&self) -> Instant {
         let ms = self.last_activity_ms.load(Ordering::Relaxed);
         self.started_at + Duration::from_millis(ms)
+    }
+}
+
+// A JSON line can arrive over many reads. Keep the decoder's line boundaries,
+// but count activity as soon as stdout delivers bytes.
+struct ActiveStdout<'a, R> {
+    pipe: R,
+    tracker: &'a ActivityTracker,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ActiveStdout<'_, R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.pipe).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.tracker.touch();
+        }
+        result
     }
 }
 
@@ -768,6 +864,7 @@ async fn monitor_step_health(
     policy: StepTimeoutPolicy,
     hooks: StepHooks,
     wd_ctx: WatchdogRunContext,
+    job: Option<&ProcessJob>,
 ) -> MonitorStopReason {
     let hard_deadline = tracker.started_at + policy.max_duration;
     let wd_active = policy.watchdog_enabled && hooks.watchdog_judge.is_some();
@@ -778,6 +875,14 @@ async fn monitor_step_health(
         None
     };
 
+    // Keep a baseline for the entire idle window, including its first half.
+    // Account for startup I/O once, without reporting it as ongoing progress.
+    let mut sample = job.and_then(ProcessJob::work);
+    let mut last_io_at = tracker.started_at;
+    let mut startup_at = job.map(|_| {
+        tracker.started_at + (policy.idle_timeout / 2).min(Duration::from_secs(5))
+    });
+    let mut startup_io_at = None;
     let mut idle_extensions_used: usize = 0;
     let mut idle_extra = Duration::ZERO;
     let mut last_seen_seq = tracker.activity_seq();
@@ -807,6 +912,14 @@ async fn monitor_step_health(
         let cur_seq = tracker.activity_seq();
         if cur_seq != last_seen_seq {
             last_seen_seq = cur_seq;
+            startup_at = None;
+            startup_io_at = None;
+            // Synchronous callbacks can delay this poll while the child keeps transferring data.
+            let work = job.and_then(ProcessJob::work);
+            if matches!((sample, work), (Some((_, bytes)), Some((_, next))) if next > bytes) {
+                last_io_at = Instant::now();
+            }
+            sample = work;
             idle_extensions_used = 0;
             idle_extra = Duration::ZERO;
             last_idle_reason = None;
@@ -825,52 +938,78 @@ async fn monitor_step_health(
             return MonitorStopReason::MaxDuration;
         }
 
-        let idle_deadline = tracker.last_activity_instant() + policy.idle_timeout + idle_extra;
+        let last_activity = tracker.last_activity_instant().max(last_io_at);
+        let idle_deadline = last_activity + policy.idle_timeout + idle_extra;
 
-        if now >= idle_deadline {
-            if !wd_active {
-                if let Some((_, h)) = in_flight.take() {
-                    h.abort();
+        if startup_at.is_some_and(|at| now >= at) {
+            startup_at = None;
+            let work = job.and_then(ProcessJob::work);
+            if matches!((sample, work), (Some((_, bytes)), Some((_, next))) if next > bytes) {
+                startup_io_at = Some(now);
+            }
+            sample = work;
+        }
+        if now >= idle_deadline && !idle_check_pending_for_deadline && in_flight.is_none() {
+            let work = job.and_then(ProcessJob::work);
+            if let (Some((cpu, bytes)), Some((next_cpu, next_bytes))) = (sample, work) {
+                // A spin loop consumes CPU without doing I/O. Slow reads and writes still count.
+                if next_bytes > bytes {
+                    let note = format!("无新输出，进程树仍在推进（CPU {} 毫秒，读写 {} 字节），继续等待",
+                        (next_cpu - cpu) / 10_000, next_bytes - bytes);
+                    hooks.emit_log(format!("[空运行自检] {note}"));
+                    let ev = ProcessEvent {
+                        seq: None, thought_source: None, summary_line: None,
+                        id: format!("activity-{cur_seq}"), kind: ProcessEventKind::Watchdog,
+                        title: "长任务仍在运行".into(), detail: Some(note),
+                        status: ProcessEventStatus::Done, duration_ms: None, timestamp: stream_parser::now_hms(),
+                    };
+                    wd_ctx.record_watchdog_event(ev.clone());
+                    hooks.emit_event(ev);
+                    tracker.touch();
+                    continue;
                 }
+            }
+            // If all I/O was early, wait only the remainder of its idle window.
+            // A later transfer is still measured against the same counter.
+            if let Some(at) = startup_io_at.take() {
+                last_io_at = at;
+                continue;
+            }
+            hooks.emit_log(format!("[空运行自检] 进程仍在，连续 {}无输出或事件，未观测到进程树推进",
+                format_duration_zh(now.saturating_duration_since(last_activity))));
+            if !wd_active {
                 return MonitorStopReason::Idle { detail_note: None };
             }
             if idle_extensions_used >= policy.max_idle_extensions {
-                if let Some((_, h)) = in_flight.take() {
-                    h.abort();
-                }
                 return MonitorStopReason::IdleExtensionsExhausted {
                     extensions_used: idle_extensions_used,
                     last_reason: last_idle_reason,
                 };
             }
-            if !idle_check_pending_for_deadline && in_flight.is_none() {
-                idle_check_pending_for_deadline = true;
-                let silent_secs = now
-                    .saturating_duration_since(tracker.last_activity_instant())
-                    .as_secs();
-                let snap = wd_ctx.trajectory.snapshot();
-                let input = WatchdogInput {
-                    task_description: wd_ctx.task_description.clone(),
-                    elapsed_secs: tracker.elapsed().as_secs(),
-                    trigger: WatchdogTriggerKind::Idle {
-                        silent_secs,
-                        extension_index: idle_extensions_used,
-                        max_extensions: policy.max_idle_extensions,
+            idle_check_pending_for_deadline = true;
+            let silent_secs = now.saturating_duration_since(last_activity).as_secs();
+            let snap = wd_ctx.trajectory.snapshot();
+            let input = WatchdogInput {
+                task_description: wd_ctx.task_description.clone(),
+                elapsed_secs: tracker.elapsed().as_secs(),
+                trigger: WatchdogTriggerKind::Idle {
+                    silent_secs,
+                    extension_index: idle_extensions_used,
+                    max_extensions: policy.max_idle_extensions,
+                },
+                trajectory_text: snap.text,
+                event_count: snap.event_count,
+                current_command: snap.current_command,
+            };
+            if let Some(ref judge) = hooks.watchdog_judge {
+                let fut = judge(input);
+                let handle = tokio::spawn(fut);
+                in_flight = Some((
+                    InFlightTrigger::Idle {
+                        expected_seq: cur_seq,
                     },
-                    trajectory_text: snap.text,
-                    event_count: snap.event_count,
-                    current_command: snap.current_command,
-                };
-                if let Some(ref judge) = hooks.watchdog_judge {
-                    let fut = judge(input);
-                    let handle = tokio::spawn(fut);
-                    in_flight = Some((
-                        InFlightTrigger::Idle {
-                            expected_seq: cur_seq,
-                        },
-                        handle,
-                    ));
-                }
+                    handle,
+                ));
             }
         }
 
@@ -904,6 +1043,9 @@ async fn monitor_step_health(
         }
 
         let mut wake_at = hard_deadline;
+        if let Some(at) = startup_at {
+            wake_at = wake_at.min(at);
+        }
         if !idle_check_pending_for_deadline && idle_deadline > now && idle_deadline < wake_at {
             wake_at = idle_deadline;
         }
@@ -1203,7 +1345,7 @@ async fn kill_process_tree(child: &mut tokio::process::Child, job: &mut Option<P
         let _ = tokio::time::timeout(Duration::from_secs(5), tk.status()).await;
     }
 
-    let _ = child.kill().await;
+    let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
     pid
 }
@@ -1246,8 +1388,8 @@ pub struct AgentRunResult {
     pub output: String,
     pub used_fallback_model: bool,
     pub notes: Vec<String>,
-    /// Native CLI conversation/thread/session ID returned by the tool (if available).
-    pub native_session_id: Option<String>,
+    /// Native CLI ID and the model binding from the same invocation.
+    pub native_session_id: Option<AgentNativeSession>,
     /// True if native session resume was attempted and succeeded.
     pub resumed_native_session: bool,
     /// Structured process events captured during execution.
@@ -1325,13 +1467,16 @@ pub fn build_raw_prompt(
     previous_outputs: &[(usize, AgentKind, String)],
     local_chat: bool,
 ) -> String {
-    if local_chat && task.mode.paired() {
+    if task.mode.paired() {
         let goal = task.description.trim();
         let mut prompt = if task.mode == crate::models::ExecutionMode::Loop {
             format!("原始目标：{goal}\n{}\n本轮目标包括以上已纳入的追加要求。执行时逐项修正上轮意见，审查时逐项核实。", task.requirements)
         } else {
             format!("协作模式\n原始目标：{goal}")
         };
+        if let Some(line) = format_dispatch_attachments_line(&task.dispatch_attachments) {
+            prompt.push_str(&format!("\n{line}"));
+        }
         if step.instruction.trim() != goal {
             prompt.push_str(&format!("\n\n本次接手说明与上次进度：\n{}", step.instruction.trim()));
         }
@@ -1699,9 +1844,13 @@ fn acp_model_selection(res: &Value, spec: &InvocationSpec, hooks: &StepHooks,
     ctx: &WatchdogRunContext) -> Option<String> {
     let chosen = pick_acp_model_id(res, spec.effective_model.as_deref(), &spec.effective_effort);
     if spec.effective_model.is_some() && chosen.is_none() {
-        let actual = res.pointer("/models/currentModelId").and_then(Value::as_str);
+        // ACP can continue on its default within the same invocation, without
+        // going through the CLI retry. No model selection was sent in this case.
+        *hooks.invocation_model.lock().unwrap() = InvocationModel { requested: None, fallback: true };
+        let actual = acp_reported_model(res);
+        *hooks.reported_model.lock().unwrap() = actual.clone();
         record_model_audit(hooks, ctx, format!("[模型警告] {}；最终使用默认模型",
-            model_audit_note(spec, actual, res.pointer("/models/availableModels"))));
+            model_audit_note(spec, actual.as_deref(), res.pointer("/models/availableModels"))));
     }
     chosen
 }
@@ -2145,11 +2294,13 @@ async fn spawn_and_verify(
                 return Err(error);
             }
         }
-    } else if result.as_ref().is_err_and(|e| e.starts_with(CODEX_FINISH_ERROR_PREFIX)
+    } else if result.as_ref().is_err_and(|e| e.strip_prefix(CODEX_FINISH_ERROR_PREFIX)
+        .is_some_and(|reason| reason != CODEX_MISSING_REPLY)
         || e.starts_with(CODEX_QUOTA_ERROR_PREFIX)
         || e.starts_with(GEMINI_QUOTA_ERROR_PREFIX)
         || e.starts_with(CODEX_SESSION_INVALID_PREFIX)) {
-        // A forced stop or contradictory terminal events cannot certify a completed turn.
+        // A missing reply alone can still be reconciled with a verified report.
+        // Account errors and contradictory terminal events always take precedence.
         return result;
     }
     reconcile_step_artifacts(acceptance, result, hooks)
@@ -2414,6 +2565,11 @@ async fn spawn_and_capture(
     let wd_ctx = WatchdogRunContext::new(task_description.to_string());
     *hooks.reported_model.lock().unwrap() = None;
     *hooks.acp_effort.lock().unwrap() = None;
+    let prompt = spec.stdin_prompt.as_deref().or_else(||
+        spec.args.iter().find_map(|arg| arg.strip_prefix("--print="))).unwrap_or_default();
+    let mut initial = ContextUsageSnapshot::estimate(agent, prompt, spec.effective_model.clone());
+    initial.native_session_id.clone_from(&spec.resume_session_id);
+    hooks.emit_usage(initial);
     if let Some(callback) = &hooks.on_execution_config {
         callback(spec.effective_model.clone(), spec.effective_effort.clone(), true);
     }
@@ -2467,6 +2623,30 @@ async fn wait_for_cli_exit(child: &mut tokio::process::Child) -> std::io::Result
     }).await
 }
 
+// The CLI can exit while its descendants still hold stdout. Finish reading the
+// protocol on the same bounded drain as exec, without consulting an idle judge.
+async fn read_protocol(
+    child: &mut tokio::process::Child, hooks: &StepHooks,
+    read: impl Future<Output = Result<(), String>>,
+    monitor: impl Future<Output = MonitorStopReason>,
+) -> Result<Result<(), String>, MonitorStopReason> {
+    tokio::pin!(read);
+    tokio::select! {
+        biased;
+        cancel = hooks.wait_cancelled() => Err(match cancel {
+            CancelReason::ManualInterrupt => MonitorStopReason::UserInterrupted,
+            CancelReason::PreemptedByLocalMessage => MonitorStopReason::PreemptedByLocalMessage,
+        }),
+        exit = wait_for_cli_exit(child) => {
+            hooks.emit_log(format!("[进程终态] 退出码 {:?}，退出原因 CLI 先退出，停止 watchdog，排空管道",
+                exit.ok().and_then(|s| s.code())));
+            Ok(tokio::time::timeout(EXIT_DRAIN_TIMEOUT, read).await.unwrap_or(Ok(())))
+        }
+        reason = monitor => Err(reason),
+        result = &mut read => Ok(result),
+    }
+}
+
 fn codex_risk_signal(diagnostics: &str) -> Option<&'static str> {
     let lower = diagnostics.to_ascii_lowercase();
     if ["serveroverloaded", "server_overloaded", "at capacity", "容量不足"]
@@ -2485,10 +2665,175 @@ fn codex_risk_signal(diagnostics: &str) -> Option<&'static str> {
 
 fn codex_exit_reason(diagnostics: &str) -> Option<&'static str> {
     if crate::codex_accounts::classify_quota_error(diagnostics, chrono::Utc::now().timestamp()).is_some() {
-        return Some("额度耗尽或限流");
+        return Some(CODEX_QUOTA_REASON);
     }
     codex_risk_signal(diagnostics).or_else(||
         crate::codex_accounts::classify_session_invalid_error(diagnostics).map(|_| "会话失效"))
+}
+
+// Use only the account home already selected for this invocation. Never discover a
+// home from process environment, global configuration or a path supplied by the CLI.
+struct CodexTrace {
+    home: PathBuf,
+    resume: Option<(String, PathBuf, u64)>,
+    started: i64,
+}
+
+#[derive(Default)]
+struct TraceCursor {
+    bytes: u64,
+    bound: bool,
+    window: Option<stream_parser::CodexWindow>,
+    compactions: usize,
+    invalid: bool,
+}
+
+impl CodexTrace {
+    fn start(spec: &InvocationSpec, hooks: &StepHooks) -> Option<Self> {
+        let (_, account) = hooks.codex_account.as_ref()?;
+        let home = PathBuf::from(spec.envs.get("CODEX_HOME")?);
+        if hooks.on_context_usage.is_none() || !home.is_absolute()
+            || home.file_name()? != account.as_str() || home.parent()?.file_name()? != "codex-accounts"
+            || home.iter().any(|p| p.eq_ignore_ascii_case(".codex") || p == "..")
+        {
+            return None;
+        }
+        let resume = if let Some(thread) = &spec.resume_session_id {
+            let path = Self::path(&home, thread)?;
+            let offset = Self::metadata(&path)?.len();
+            Some((thread.clone(), path, offset))
+        } else { None };
+        Some(Self { home, resume, started: chrono::Utc::now().timestamp_millis() })
+    }
+
+    fn metadata(path: &Path) -> Option<std::fs::Metadata> {
+        let meta = path.symlink_metadata().ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 { return None; }
+        }
+        (!meta.is_symlink()).then_some(meta)
+    }
+
+    fn path(home: &Path, thread: &str) -> Option<PathBuf> {
+        // UUIDv7 gives the creation day. Search only its date directory and adjacent days.
+        if thread.len() != 36 || thread.as_bytes()[14] != b'7' || !thread.bytes().enumerate()
+            .all(|(i,c)| if matches!(i,8|13|18|23) { c == b'-' } else { c.is_ascii_hexdigit() })
+        {
+            return None;
+        }
+        for dir in home.ancestors() {
+            if !Self::metadata(dir)?.is_dir() { return None; }
+        }
+        let ms = i64::from_str_radix(&thread[..13].replace('-', ""), 16).ok()?;
+        let date = chrono::DateTime::from_timestamp_millis(ms)?.with_timezone(&chrono::Local).date_naive();
+        let suffix = format!("-{thread}.jsonl");
+        let mut found = None;
+        'dates: for day in [date, date.pred_opt()?, date.succ_opt()?] {
+            let mut dir = home.to_owned();
+            for part in ["sessions".to_owned(), day.format("%Y").to_string(),
+                day.format("%m").to_string(), day.format("%d").to_string()] {
+                dir.push(part);
+                if !Self::metadata(&dir).is_some_and(|m| m.is_dir()) { continue 'dates; }
+            }
+            let Ok(files) = dir.read_dir() else { continue };
+            for entry in files {
+                let file = entry.ok()?;
+                let name = file.file_name();
+                let name = name.to_str()?;
+                if name.starts_with("rollout-") && name.ends_with(&suffix) {
+                    if found.is_some() || !Self::metadata(&file.path())?.is_file() { return None; }
+                    found = Some(file.path());
+                }
+            }
+        }
+        found
+    }
+
+    fn snapshot(&self, cursor: &mut TraceCursor, thread: &str, turn: Option<&str>, model: Option<String>,
+        compactions: usize) -> Option<ContextUsageSnapshot> {
+        use std::io::{BufReader, Seek, SeekFrom};
+        let path = Self::path(&self.home, thread)?;
+        let offset = match &self.resume {
+            Some((id, old, offset)) if id == thread && old == &path => *offset,
+            Some(_) => return None,
+            None => 0,
+        };
+        let mut file = std::fs::File::open(path).ok()?;
+        let pos = offset.checked_add(cursor.bytes)?;
+        if file.metadata().ok()?.len() < pos { cursor.invalid = true; return None; }
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        self.read(cursor, BufReader::new(file), thread, turn, model, compactions)
+    }
+
+    fn read(&self, cursor: &mut TraceCursor, mut input: impl std::io::BufRead, thread: &str, turn: Option<&str>,
+        model: Option<String>, compactions: usize) -> Option<ContextUsageSnapshot> {
+        if cursor.invalid { return None; }
+        let mut buf = Vec::new();
+        cursor.bound |= self.resume.is_some();
+        loop {
+            buf.clear();
+            if input.read_until(b'\n', &mut buf).ok()? == 0 { break; }
+            // Retry a partial line at its byte boundary, even mid-UTF-8.
+            if !buf.ends_with(b"\n") { return None; }
+            cursor.invalid = true;
+            let line: Value = serde_json::from_slice(&buf).ok()?;
+            let p = &line["payload"];
+            if line["type"] == "session_meta" {
+                if p["id"] != thread { return None; }
+                cursor.bound = true;
+            }
+            if line["type"] == "event_msg" && matches!(p["type"].as_str(), Some("task_started" | "turn_started")) {
+                let id = p["turn_id"].as_str()?;
+                let ts = chrono::DateTime::parse_from_rfc3339(line["timestamp"].as_str()?).ok()?;
+                if !cursor.bound || cursor.window.is_some() || ts.timestamp_millis() < self.started
+                    || id.is_empty() || turn.is_some_and(|expected| id != expected)
+                {
+                    return None;
+                }
+                cursor.window = Some(stream_parser::CodexWindow::new(thread, id, model.clone(), self.resume.is_some()));
+            } else if let Some(current) = &mut cursor.window {
+                if line["type"] == "compacted" { cursor.compactions += 1; }
+                current.observe(&line);
+            }
+            cursor.bytes += buf.len() as u64;
+            cursor.invalid = false;
+        }
+        if cursor.compactions < compactions { return None; }
+        cursor.window.as_ref().map(|w| w.reading.clone())
+    }
+
+    // Tool and usage records can advance the file without a new window reading.
+    // A newly read count may itself belong to an earlier response in this turn.
+    fn behind_update(usage: &ContextUsageSnapshot, before: Option<&ContextUsageSnapshot>,
+        previous: &[Value], update: &Value) -> bool {
+        usage.used_tokens.is_none() || before == Some(usage)
+            || usage.breakdown.as_ref().and_then(|b| b.reference_total_tokens)
+                .zip(update["total"]["totalTokens"].as_u64())
+                .is_some_and(|(rollout, current)| rollout < current)
+            || previous.iter().rev().any(|old| Self::matches_update(usage, old))
+    }
+
+    // If both sources exist they must agree on the last sample and window.
+    fn matches_update(usage: &ContextUsageSnapshot, update: &Value) -> bool {
+        let last = &update["last"];
+        if usage.used_tokens.is_none() || last["totalTokens"].as_u64() != usage.used_tokens
+            || update["modelContextWindow"].as_u64().filter(|&n| n > 0) != usage.limit_tokens
+        {
+            return false;
+        }
+        if usage.accuracy == ContextUsageAccuracy::EstimatedOfficial {
+            return ["inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens"]
+                .iter().all(|k| last[*k].as_u64() == Some(0));
+        }
+        usage.breakdown.as_ref().is_some_and(|data| {
+            last["inputTokens"].as_u64() == data.input_tokens
+                && last["cachedInputTokens"].as_u64() == data.cached_input_tokens
+                && last["outputTokens"].as_u64() == data.output_tokens
+                && last["reasoningOutputTokens"].as_u64() == data.reasoning_tokens
+        })
+    }
 }
 
 /// Non-blocking line-by-line streaming runner for `agy --output-format stream-json`,
@@ -2504,6 +2849,13 @@ async fn spawn_stream_cli(
     policy: StepTimeoutPolicy,
     wd_ctx: WatchdogRunContext,
 ) -> Result<SpawnOutput, String> {
+    let mut trace = (agent == AgentKind::Gpt).then(|| CodexTrace::start(spec, hooks)).flatten();
+    let mut exceeded = false;
+    let mut cursor = TraceCursor::default();
+    let mut usage_tick = tokio::time::interval(Duration::from_secs(1));
+    usage_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut exec_turn: Option<Option<String>> = None;
+    let mut exec_thread: Option<String> = None;
     let mut child = hooks.with_account_enabled(|| {
         create_command(binary, spec, workdir).spawn()
             .map_err(|e| format!("启动子进程 {} 失败: {e}", binary.display()))
@@ -2527,7 +2879,8 @@ async fn spawn_stream_cli(
     let mut stderr_pipe = child.stderr.take();
     let mut stderr_bytes = Vec::new();
     let mut chunk = [0u8; 4096];
-    let mut lines = child.stdout.take().map(|s| BufReader::new(s).lines());
+    let mut lines = child.stdout.take().map(|pipe| BufReader::new(ActiveStdout { pipe, tracker: &tracker }));
+    let mut line_bytes = Vec::new();
     let mut raw_stdout_lines = Vec::new();
     let mut codex_errors = Vec::new();
     let mut agy_errors = Vec::new();
@@ -2545,8 +2898,7 @@ async fn spawn_stream_cli(
         probe_interval,
     );
     probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let monitor = monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone());
-    tokio::pin!(monitor);
+    let mut monitor = Box::pin(monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone(), job.as_ref()));
 
     // Poll exit and both pipes independently. A descendant can keep a pipe open
     // long after the CLI has exited. Tail output must never reset the deadline.
@@ -2578,6 +2930,7 @@ async fn spawn_stream_cli(
                     }
                 }
                 Err(err) => {
+                    drop(monitor);
                     if let Some(h) = stdin_handle { h.abort(); }
                     kill_process_tree(&mut child, &mut job).await;
                     cleanup_spec_temp_files(spec);
@@ -2585,6 +2938,17 @@ async fn spawn_stream_cli(
                 }
             },
             reason = &mut monitor, if status.is_none() && finish_deadline.is_none() => break Some(reason),
+            _ = usage_tick.tick(), if trace.is_some() && exec_turn.is_some() && status.is_none() => {
+                if let (Some(t), Some(thread), Some(turn)) = (&trace, &exec_thread, &exec_turn) {
+                    let before = cursor.bytes;
+                    if let Some(usage) = t.snapshot(&mut cursor, thread, turn.as_deref(), spec.effective_model.clone(), 0) {
+                        if cursor.bytes != before && (usage.used_tokens.is_some() || usage.compacted
+                            || usage.reason_code.as_deref() == Some("context_window_exceeded")) {
+                            hooks.emit_usage(usage);
+                        }
+                    }
+                }
+            }
             _ = probe_tick.tick(), if transcript_probe.is_some() && status.is_none() && finish_deadline.is_none() => {
                 if let Some(probe) = transcript_probe.as_mut() {
                     probe.poll(&tracker, &wd_ctx, hooks, probe_interval.saturating_mul(2));
@@ -2599,8 +2963,18 @@ async fn spawn_stream_cli(
                     }
                 }
             }
-            read = async { lines.as_mut().unwrap().next_line().await }, if lines.is_some() => {
-                let line = match read {
+            read = async { lines.as_mut().unwrap().read_until(b'\n', &mut line_bytes).await }, if lines.is_some() => {
+                let line = match read.and_then(|n| {
+                    // select! may have cancelled a previous read after it appended
+                    // bytes. EOF then returns zero for this read only.
+                    if n == 0 && line_bytes.is_empty() { return Ok(None); }
+                    if line_bytes.last() == Some(&b'\n') {
+                        line_bytes.pop();
+                        if line_bytes.last() == Some(&b'\r') { line_bytes.pop(); }
+                    }
+                    String::from_utf8(std::mem::take(&mut line_bytes)).map(Some)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
                     Ok(Some(line)) => line,
                     result => {
                         stdout_error = result.err();
@@ -2615,7 +2989,6 @@ async fn spawn_stream_cli(
                     }
                 };
                 if !line.is_empty() {
-                    tracker.touch();
                     if let Some(probe) = transcript_probe.as_mut() {
                         probe.on_stdout_activity();
                     }
@@ -2639,6 +3012,29 @@ async fn spawn_stream_cli(
                         }
                         if agent == AgentKind::Gpt && matches!(val["type"].as_str(), Some("error" | "turn.failed")) {
                             codex_errors.push(line.clone());
+                            trace = None;
+                            if stream_parser::window_exceeded(&val) || stream_parser::window_exceeded(&val["error"]) {
+                                exceeded = true;
+                                hooks.emit_usage(ContextUsageSnapshot::unknown(AgentKind::Gpt, "context_window_exceeded"));
+                            }
+                        }
+                        if agent == AgentKind::Gpt && val["type"] == "thread.started" {
+                            if exec_thread.is_some() { trace = None; }
+                            exec_thread = val["thread_id"].as_str().map(str::to_owned);
+                        }
+                        if agent == AgentKind::Gpt && val["type"] == "turn.started" {
+                            if exec_turn.is_some() || exec_thread.is_none() { trace = None; }
+                            exec_turn = Some(val["turn_id"].as_str().map(str::to_owned));
+                        }
+                        if agent == AgentKind::Gpt && val["type"] == "turn.completed"
+                            && (val.get("turn_id").is_some_and(|id| id.as_str() != exec_turn.as_ref().and_then(|s| s.as_deref()))
+                                || !val["error"].is_null())
+                        {
+                            trace = None;
+                            if !val["error"].is_null() {
+                                state.is_error_result = true;
+                                codex_errors.push(line.clone());
+                            }
                         }
                         if agent == AgentKind::Gemini {
                             let event_kind = val["event"].as_str().unwrap_or_default();
@@ -2669,11 +3065,14 @@ async fn spawn_stream_cli(
                                 }
                             }
                         }
-                        if val["type"] == "turn.completed" && state.codex_turn_completed {
+                        if state.saw_result_event && agent != AgentKind::Gpt {
+                            finish_deadline.get_or_insert(tokio::time::Instant::now() + EXIT_DRAIN_TIMEOUT);
+                        }
+                        if let (AgentKind::Gpt, Some(terminal @ ("turn.completed" | "turn.failed"))) = (agent, val["type"].as_str()) {
                             let until = tokio::time::Instant::now() + policy.codex_finish_timeout;
                             finish_deadline = Some(finish_deadline.map_or(until, |d| d.min(until)));
                             hooks.emit_log(format!(
-                                "[Codex 收尾] turn.completed，收到最终消息={}，限时 {}，停止空闲延期",
+                                "[Codex 收尾] {terminal}，收到最终消息={}，限时 {}，停止空闲延期",
                                 state.final_response.is_some(), format_duration_zh(policy.codex_finish_timeout)
                             ));
                         }
@@ -2702,59 +3101,85 @@ async fn spawn_stream_cli(
             }
         }
     };
+    drop(monitor);
     if let Some(h) = stdin_handle { h.abort(); }
-    if stopped.is_some() || state.is_error_result || !status.is_some_and(|s| s.success()) {
+    // On timeout a valid failure may still be waiting for its final newline.
+    if agent == AgentKind::Gpt && !line_bytes.is_empty() {
+        if let Ok(val) = serde_json::from_slice::<Value>(&line_bytes) {
+            if val["type"] == "turn.failed" {
+                state.is_error_result = true;
+                codex_errors.push(val.to_string());
+            }
+        }
+    }
+    // A terminal reply belongs to the turn. The exit code of our own cleanup
+    // describes the lingering CLI, not the outcome of the turn.
+    let lingering = status.is_none() && drain_expired &&
+        (state.codex_turn_completed || (state.saw_result_event && state.final_response.is_some()));
+    let clean_exit = status.is_some_and(|s| s.success()) || lingering;
+    if stopped.is_some() || state.is_error_result || !clean_exit {
         collector.before_action(&mut |event| hooks.emit_event(event));
     } else {
         collector.close_text(&mut |event| hooks.emit_event(event));
     }
-    if let Some(reason) = stopped {
-        let elapsed = tracker.elapsed();
-        let pid = kill_process_tree(&mut child, &mut job).await;
-        cleanup_spec_temp_files(spec);
-        return Err(format_stop_message(step_index, agent, reason, policy, elapsed, pid));
-    }
+    let elapsed = tracker.elapsed();
     if drain_expired {
         #[cfg(windows)]
         if let Some(reader) = lines.as_mut() {
-            process_job::cancel_pipe_read(reader.get_ref().get_ref());
+            process_job::cancel_pipe_read(&reader.get_ref().pipe);
         }
         hooks.emit_log(format!(
             "[{} 收尾] 已到时，退出码 {:?}，stdout 未关闭={}，收到最终消息={}",
             agent.cli_name(), status.and_then(|s| s.code()), lines.is_some(), state.final_response.is_some()
         ));
     }
+    let mut killed_pid = None;
     if status.is_none() {
         let pid = kill_process_tree(&mut child, &mut job).await;
-        hooks.emit_log(format!("[Codex 收尾] 清理目标 PID {pid:?}，清理后状态 {:?}", child.try_wait()));
+        killed_pid = pid;
+        status = child.try_wait().ok().flatten();
+        hooks.emit_log(format!("[{} 收尾] 清理目标 PID {pid:?}，清理退出码 {:?}", agent.cli_name(), status.and_then(|s| s.code())));
     } else if let Some(j) = job.as_mut() {
         j.disarm_and_close();
     }
-    drain_cli_stderr(stderr_pipe, &mut stderr_bytes, finish_deadline, hooks).await;
+    if stopped.is_none() {
+        drain_cli_stderr(stderr_pipe, &mut stderr_bytes, finish_deadline, hooks).await;
+    }
     if let Some(cancel) = hooks.cancel_reason() {
         cleanup_spec_temp_files(spec);
         let reason = match cancel {
             CancelReason::ManualInterrupt => MonitorStopReason::UserInterrupted,
             CancelReason::PreemptedByLocalMessage => MonitorStopReason::PreemptedByLocalMessage,
         };
-        return Err(format_stop_message(step_index, agent, reason, policy, tracker.elapsed(), None));
+        return Err(format_stop_message(step_index, agent, reason, policy, elapsed, killed_pid));
     }
     let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
-    if let Some(ref ctx_file) = spec.temp_context_file {
-        let _ = std::fs::remove_file(ctx_file);
-    }
-
-    let raw_stdout = raw_stdout_lines.join("\n");
-    let success = status.is_some_and(|s| s.success()) && !state.is_error_result;
+    let success = clean_exit && !state.is_error_result;
     // Only inspect CLI error events, never assistant text or command output.
     // A successful turn may contain transient errors from earlier reconnects.
     if success && state.codex_turn_completed {
         codex_errors.retain(|line| codex_account_error(line).is_some());
     }
     let stderr = if codex_errors.is_empty() { stderr } else { format!("{stderr}\n{}", codex_errors.join("\n")) };
+    let account_error = if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
+        codex_account_error(&stderr)
+    } else { None };
+    let classification = if agent == AgentKind::Gpt && (drain_expired || !success || !state.codex_turn_completed || account_error.is_some()) {
+        codex_exit_reason(&stderr)
+    } else { None };
+    if let Some(reason) = stopped {
+        if classification != Some(CODEX_QUOTA_REASON) {
+            cleanup_spec_temp_files(spec);
+            return Err(format_stop_message(step_index, agent, reason, policy, elapsed, killed_pid));
+        }
+    }
+    if let Some(ref ctx_file) = spec.temp_context_file {
+        let _ = std::fs::remove_file(ctx_file);
+    }
+    let raw_stdout = raw_stdout_lines.join("\n");
     let codex_file_text = if let Some(ref out_file) = spec.codex_output_file {
-        let text = if status.is_some_and(|s| s.success()) {
+        let text = if clean_exit {
             std::fs::read_to_string(out_file)
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -2771,16 +3196,16 @@ async fn spawn_stream_cli(
     // Never re-import known progress through the CLI's last-message file or raw JSON fallback.
     let progress_only = state.final_response.is_none()
         && collector.has_progress(codex_file_text.as_deref().or(state.last_assistant_text.as_deref()));
-    let (text, has_final_reply) = if progress_only {
+    let missing_reply = state.codex_turn_completed && state.final_response.is_none();
+    let (text, has_final_reply) = if missing_reply {
+        (String::new(), false)
+    } else if progress_only {
         // Retain a failed CLI's last message for diagnostics only. Quota classification
         // below continues to use the protocol error and stderr, never assistant text.
         (if success { String::new() } else { state.last_assistant_text.unwrap_or_default() }, false)
     } else {
         response_or_diagnostics(agent, state.final_response, state.last_assistant_text, codex_file_text, &raw_stdout)
     };
-    let account_error = if agent == AgentKind::Gpt && spec.envs.contains_key("CODEX_HOME") {
-        codex_account_error(&stderr)
-    } else { None };
     let gemini_diag = if agent == AgentKind::Gemini && !agy_errors.is_empty() {
         format!("{stderr}\n{}", agy_errors.join("\n"))
     } else {
@@ -2791,17 +3216,17 @@ async fn spawn_stream_cli(
     } else {
         None
     };
-    let classification = if agent == AgentKind::Gpt && (!success || !state.codex_turn_completed || account_error.is_some()) {
-        codex_exit_reason(&stderr)
-    } else { None };
     let exit_reason = classification
         .or_else(|| gemini_quota.as_ref().map(|_| "额度耗尽或限流"))
         .unwrap_or_else(|| match status {
-            None => "回合完成后进程未退出",
-            Some(s) if !s.success() => "进程异常退出",
+            Some(s) if !lingering && !s.success() => "进程异常退出",
             _ if state.is_error_result => "协议错误",
             _ if stdout_error.is_some() => "stdout 读取失败",
             _ if drain_expired && !has_final_reply => "排空到期，缺少最终消息",
+            _ if missing_reply => CODEX_MISSING_REPLY,
+            _ if state.codex_turn_completed && !has_final_reply => "最终消息与输出文件不符",
+            _ if lingering => "回合完成后进程未退出，按最终答复收口",
+            _ if drain_expired => "进程已退出，管道排空到期",
             _ => "正常退出",
         });
     hooks.emit_log(format!("[进程终态] {}：退出码 {:?}，退出原因 {}，协议错误标志 {}",
@@ -2817,11 +3242,11 @@ async fn spawn_stream_cli(
     }
     if state.codex_turn_completed || (agent == AgentKind::Gpt && drain_expired) {
         let reason = match status {
-            None => Some(format!("回合完成后 {} 内进程未退出，已请求清理", format_duration_zh(policy.codex_finish_timeout))),
-            Some(s) if !s.success() => Some(format!("进程异常退出 {s}")),
+            Some(s) if !lingering && !s.success() => Some(format!("进程异常退出 {s}")),
             _ if state.is_error_result => Some("收到协议错误".into()),
             _ if stdout_error.is_some() => Some("stdout 读取失败".into()),
-            _ if drain_expired && !has_final_reply => Some("stdout 未关闭，最终消息缺失或与输出文件不符".into()),
+            _ if missing_reply => Some(CODEX_MISSING_REPLY.into()),
+            _ if !has_final_reply => Some("最终消息缺失或与输出文件不符".into()),
             _ => None,
         };
         if let Some(reason) = reason {
@@ -2840,6 +3265,15 @@ async fn spawn_stream_cli(
     }
 
     if agent == AgentKind::Gpt {
+        if success && state.codex_turn_completed && !exceeded && !hooks.is_cancelled() {
+            if let (Some(trace), Some(thread), Some(turn)) = (trace, exec_thread, exec_turn) {
+                if sid.as_ref() == Some(&thread) {
+                    if let Some(snapshot) = trace.snapshot(&mut cursor, &thread, turn.as_deref(), spec.effective_model.clone(), 0) {
+                        hooks.emit_usage(snapshot);
+                    }
+                }
+            }
+        }
         record_model_audit(hooks, &wd_ctx, model_audit_note(spec, None, None));
     }
 
@@ -2925,18 +3359,15 @@ async fn spawn_claude_interactive(
     let mut raw_stdout_lines = Vec::new();
     let mut reported_sid = false;
     let mut stdin_opt = Some(stdin);
-    let stdout_opt = child.stdout.take();
+    let mut stdout_opt = child.stdout.take();
 
-    let wait_outcome: Result<std::process::ExitStatus, MonitorStopReason> = {
+    let wait_outcome = {
         let tracker_for_read = tracker.clone();
         let wd_for_read = wd_ctx.clone();
-        let read_and_wait = async {
-            if let Some(stdout) = stdout_opt {
-                let mut lines = BufReader::new(stdout).lines();
+        let read_loop = async {
+            if let Some(stdout) = stdout_opt.as_mut() {
+                let mut lines = BufReader::new(ActiveStdout { pipe: stdout, tracker: &tracker_for_read }).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if !line.is_empty() {
-                        tracker_for_read.touch();
-                    }
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
                         raw_stdout_lines.push(line.clone());
@@ -3022,37 +3453,29 @@ async fn spawn_claude_interactive(
                         }
                     }
 
-                    if state.saw_result_event {
-                        if let Some(mut sin) = stdin_opt.take() {
-                            let _ = sin.shutdown().await;
-                        }
-                    }
+                    if state.saw_result_event { break; }
                 }
             }
-
-            drop(stdin_opt.take());
-            child.wait().await
+            Ok(())
         };
-
-        tokio::select! {
-            res = read_and_wait => match res {
-                Ok(st) => Ok(st),
-                Err(e) => {
-                    if let Some(h) = stderr_handle { h.abort(); }
-                    let _ = kill_process_tree(&mut child, &mut job).await;
-                    return Err(format!("等待 claude 子进程结束失败: {e}"));
-                }
-            },
-            reason = monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone()) => Err(reason),
-        }
+        read_protocol(&mut child, hooks, read_loop,
+            monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone(), job.as_ref())).await
     };
-
-    let status = match wait_outcome {
-        Ok(st) => {
-            if let Some(j) = job.as_mut() {
+    drop(stdin_opt.take());
+    #[cfg(windows)]
+    if let Some(pipe) = stdout_opt.as_ref() { process_job::cancel_pipe_read(pipe); }
+    let success = match wait_outcome {
+        Ok(_) => {
+            let exit = tokio::time::timeout(EXIT_DRAIN_TIMEOUT, child.wait()).await.ok().and_then(Result::ok);
+            if exit.is_none() {
+                kill_process_tree(&mut child, &mut job).await;
+            } else if let Some(j) = job.as_mut() {
                 j.disarm_and_close();
             }
-            st
+            let reason = if exit.is_none() { "排空到期，清理进程" } else { "CLI 已退出" };
+            hooks.emit_log(format!("[进程终态] claude：退出码 {:?}，退出原因 {reason}",
+                child.try_wait().ok().flatten().and_then(|s| s.code())));
+            exit.map_or(state.saw_result_event && state.final_response.is_some(), |s| s.success())
         }
         Err(reason) => {
             drop(stdin_opt);
@@ -3093,7 +3516,7 @@ async fn spawn_claude_interactive(
 
     Ok(SpawnOutput {
         has_final_reply,
-        success: status.success() && !state.is_error_result,
+        success: success && !state.is_error_result && !hooks.is_cancelled(),
         text: text.trim().to_string(),
         stderr,
         native_session_id: state.native_session_id,
@@ -3269,13 +3692,14 @@ async fn spawn_agy_acp(
     let mut collector = ProcessEventCollector::new();
     let mut session_id: Option<String> = None;
     let mut reply = AcpReply::default();
+    let mut window = stream_parser::AcpWindow::default();
     let mut setup = AcpSetup::default();
     let mut prompt_sent = false;
     let mut prompt_succeeded = false;
     let mut has_final_reply = false;
     let mut rpc_error: Option<String> = None;
     let wd_str = workdir.display().to_string();
-    let stdout_opt = child.stdout.take();
+    let mut stdout_opt = child.stdout.take();
     let transcript_probe = Arc::new(std::sync::Mutex::new(AgyTranscriptProbe::new(spec)));
     let probe_interval = (policy.idle_timeout / 4).clamp(Duration::from_millis(100), Duration::from_secs(5));
     let probe_handle = {
@@ -3308,11 +3732,10 @@ async fn spawn_agy_acp(
         let wd_for_read = wd_ctx.clone();
         let probe_for_read = transcript_probe.clone();
         let read_loop = async {
-            if let Some(stdout) = stdout_opt {
-                let mut lines = BufReader::new(stdout).lines();
+            if let Some(stdout) = stdout_opt.as_mut() {
+                let mut lines = BufReader::new(ActiveStdout { pipe: stdout, tracker: &tracker_for_read }).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     if !line.is_empty() {
-                        tracker_for_read.touch();
                         if let Ok(mut probe) = probe_for_read.lock() {
                             probe.on_stdout_activity();
                         }
@@ -3413,10 +3836,19 @@ async fn spawn_agy_acp(
                             .get("sessionUpdate")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        if upd_type == "usage_update" && val.get("id").is_none() {
+                            window.update(upd);
+                            if let Some(sid) = session_id.as_deref().filter(|id| !id.is_empty()) {
+                                hooks.emit_usage(window.current(sid));
+                            }
+                        }
                         if upd_type == "config_option_update" {
                             if acp_option(upd, "model").is_some() || acp_option(upd, "thought_level").is_some() {
                                 let before = (setup.model.clone(), setup.effort.reported.clone());
                                 setup.read_config(upd);
+                                if before.0 != setup.model {
+                                    window = Default::default();
+                                }
                                 if before.0 != setup.model || before.1 != setup.effort.reported {
                                     setup.record(spec, hooks, &wd_for_read);
                                 }
@@ -3525,16 +3957,21 @@ async fn spawn_agy_acp(
                                     if let Ok(mut probe) = probe_for_read.lock() {
                                         probe.bind(sid);
                                     }
-                                    hooks.emit_native_session_id(sid);
                                 }
                                 session_id = Some(sid.to_owned());
                             }
                             let sid = session_id.as_deref().unwrap_or_default();
                             let request = setup.next_request(id, sid, res, spec, hooks, &wd_for_read);
+                            // Save the first handle before prompting, with the negotiated
+                            // model when known. Refresh it after ACP model selection.
+                            if matches!(id, 2 | 20) || request["method"] == "session/prompt" {
+                                hooks.emit_native_session_id(sid);
+                            }
                             write_json_line(&mut stdin, &request).await?;
                             prompt_sent = request["method"] == "session/prompt";
                         }
                         Some(4) if prompt_sent && method.is_none() => {
+                            hooks.emit_usage(window.finish(session_id.as_deref().unwrap_or_default(), &val));
                             if let Some(err) = val.get("error") {
                                 rpc_error = Some(format!("agy acp 执行失败: {err}"));
                             } else {
@@ -3550,10 +3987,8 @@ async fn spawn_agy_acp(
             Ok(())
         };
 
-        tokio::select! {
-            res = read_loop => Ok(res),
-            reason = monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone()) => Err(reason),
-        }
+        read_protocol(&mut child, hooks, read_loop,
+            monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone(), job.as_ref())).await
     };
 
     if !prompt_succeeded {
@@ -3562,8 +3997,13 @@ async fn spawn_agy_acp(
     collector.close_text(&mut |event| hooks.emit_event(event));
     probe_handle.abort();
     drop(stdin);
+    #[cfg(windows)]
+    if let Some(pipe) = stdout_opt.as_ref() { process_job::cancel_pipe_read(pipe); }
     let elapsed = tracker.elapsed();
     let killed_pid = kill_process_tree(&mut child, &mut job).await;
+    let reason = if prompt_succeeded { "回合完成" } else { "回合未完成" };
+    hooks.emit_log(format!("[进程终态] agy acp：退出码 {:?}，退出原因 {reason}",
+        child.try_wait().ok().flatten().and_then(|s| s.code())));
 
     if let Err(reason) = loop_outcome {
         if let Some(h) = stderr_handle {
@@ -3792,6 +4232,14 @@ async fn spawn_codex_app_server(
 
     let mut collector = ProcessEventCollector::new();
     let mut thread_id: Option<String> = None;
+    let mut trace: Option<CodexTrace> = None;
+    let mut turn_id: Option<String> = None;
+    let mut context_completed = false;
+    let mut compactions = 0;
+    let mut last_update = None;
+    let mut previous_updates = Vec::new();
+    let mut cursor = TraceCursor::default();
+    let mut exceeded = false;
     let mut reply = CodexReply::default();
     let mut turn_succeeded = false;
     let mut rpc_error: Option<String> = None;
@@ -3804,11 +4252,8 @@ async fn spawn_codex_app_server(
         let wd_for_read = wd_ctx.clone();
         let read_loop = async {
             if let Some(stdout) = stdout_opt.as_mut() {
-                let mut lines = BufReader::new(stdout).lines();
+                let mut lines = BufReader::new(ActiveStdout { pipe: stdout, tracker: &tracker_for_read }).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if !line.is_empty() {
-                        tracker_for_read.touch();
-                    }
                     let trimmed = line.trim();
                     if !trimmed.starts_with('{') {
                         continue;
@@ -3962,6 +4407,58 @@ async fn spawn_codex_app_server(
 
                         // Server -> Client notifications
                         let params = val.get("params").unwrap_or(&Value::Null);
+                        if thread_id.as_deref().is_some_and(|tid| !tid.is_empty() && params["threadId"] == tid)
+                            && turn_id.as_deref().is_some_and(|id| !id.is_empty() &&
+                                (params["turnId"] == id || params["turn"]["id"] == id))
+                        {
+                            if m == "turn/completed" && params["turn"]["status"] == "completed"
+                                && params["turn"]["error"].is_null() && params["turn"]["id"] == turn_id.as_deref().unwrap()
+                            {
+                                context_completed = true;
+                            }
+                            if (m == "error" && stream_parser::window_exceeded(&params["error"]))
+                                || (m == "turn/completed" && stream_parser::window_exceeded(&params["turn"]["error"]))
+                            {
+                                exceeded = true;
+                                hooks.emit_usage(ContextUsageSnapshot::unknown(AgentKind::Gpt, "context_window_exceeded"));
+                            } else if !exceeded && m == "item/started" && params["item"]["type"] == "contextCompaction" {
+                                compactions += 1;
+                                last_update = None;
+                                previous_updates.clear();
+                                hooks.emit_usage(ContextUsageSnapshot::unknown(AgentKind::Gpt, "compacting"));
+                            } else if !exceeded && matches!(m, "model/rerouted" | "error") {
+                                trace = None;
+                                last_update = None;
+                                previous_updates.clear();
+                                hooks.emit_usage(ContextUsageSnapshot::unknown(AgentKind::Gpt, "retry"));
+                            } else if !exceeded && m == "thread/tokenUsage/updated" {
+                                let update = &params["tokenUsage"];
+                                if last_update.as_ref() != Some(update) {
+                                    if let Some(old) = last_update.replace(update.clone()) {
+                                        if trace.is_some() { previous_updates.push(old); }
+                                    }
+                                    let Some(thread) = thread_id.as_deref() else { continue };
+                                    let before = cursor.window.as_ref().map(|w| w.reading.clone());
+                                    let reading = trace.as_ref().and_then(|t| t.snapshot(
+                                        &mut cursor, thread, turn_id.as_deref(),
+                                        hooks.reported_model.lock().unwrap().clone(), compactions,
+                                    ));
+                                    if let Some(usage) = reading.as_ref().filter(|u| CodexTrace::matches_update(u, update)) {
+                                        hooks.emit_usage(usage.clone());
+                                    } else if !cursor.invalid && cursor.compactions >= compactions
+                                        && cursor.window.as_ref().is_none_or(|w| !w.reading.compacted
+                                            && w.reading.reason_code.as_deref() != Some("context_window_exceeded"))
+                                        && params["turnId"].as_str() == turn_id.as_deref()
+                                        && reading.as_ref().is_none_or(|u| CodexTrace::behind_update(
+                                            u, before.as_ref(), &previous_updates, update))
+                                    {
+                                        if let Some(usage) = ContextUsageSnapshot::app_window(thread, update) {
+                                            hooks.emit_usage(usage);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         match m {
                             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" | "item/reasoning/summaryPartAdded" => {
                                 collector.codex_delta(m, params, &mut |ev| {
@@ -4006,7 +4503,7 @@ async fn spawn_codex_app_server(
                                     wd_for_read.record_agent_event(&ev);
                                     hooks.emit_event(ev);
                                 });
-                                if st == "completed" {
+                                if st == "completed" && turn["error"].is_null() {
                                     turn_succeeded = true;
                                     reply.completed_turn(turn);
                                 } else {
@@ -4087,13 +4584,11 @@ async fn spawn_codex_app_server(
                                 .map(|s| s.to_string())
                                 .or_else(|| spec.resume_session_id.clone())
                                 .unwrap_or_default();
-                            if !tid.is_empty() {
-                                hooks.emit_native_session_id(&tid);
-                            }
                             thread_id = Some(tid.clone());
 
                             let actual_model = codex_response_model(&val);
                             *hooks.reported_model.lock().unwrap()=actual_model.map(str::to_owned);
+                            hooks.emit_native_session_id(&tid);
                             record_model_audit(hooks, &wd_for_read,
                                 model_audit_note(spec, actual_model, None));
                             let mut input_items =
@@ -4117,6 +4612,7 @@ async fn spawn_codex_app_server(
                                 }
                             }
                             hooks.with_account_enabled(|| Ok(()))?;
+                            trace = CodexTrace::start(spec, hooks);
                             write_json_line(
                                 &mut stdin,
                                 &json!({
@@ -4133,6 +4629,7 @@ async fn spawn_codex_app_server(
                                 rpc_error = Some(format!("codex turn/start 失败: {err}"));
                                 break;
                             }
+                            turn_id = val["result"]["turn"]["id"].as_str().map(str::to_owned);
                         }
                         _ => {}
                     }
@@ -4141,7 +4638,7 @@ async fn spawn_codex_app_server(
             Ok(())
         };
 
-        let monitor = monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone());
+        let monitor = monitor_step_health(tracker.clone(), policy, hooks.clone(), wd_ctx.clone(), job.as_ref());
         tokio::pin!(read_loop, monitor);
         loop {
             tokio::select! {
@@ -4175,6 +4672,18 @@ async fn spawn_codex_app_server(
 
     if !turn_succeeded { collector.before_action(&mut |event| hooks.emit_event(event)); }
     else { collector.close_text(&mut |event| hooks.emit_event(event)); }
+    if turn_succeeded && context_completed && !exceeded && !hooks.is_cancelled() && !exit_status.is_some_and(|s| !s.success()) {
+        if let (Some(trace), Some(thread), Some(turn)) = (trace, thread_id.as_deref(), turn_id.as_deref()) {
+            let model = hooks.reported_model.lock().unwrap().clone();
+            if let Some(usage) = trace.snapshot(&mut cursor, thread, Some(turn), model, compactions) {
+                if usage.used_tokens.is_some() && last_update.as_ref().is_some_and(|u| !CodexTrace::matches_update(&usage,u)) {
+                    hooks.emit_usage(ContextUsageSnapshot::unknown(AgentKind::Gpt, "unverified_source"));
+                } else if usage.used_tokens.is_some() || usage.compacted || last_update.is_none() {
+                    hooks.emit_usage(usage);
+                }
+            }
+        }
+    }
     drop(stdin);
     let elapsed = tracker.elapsed();
     let killed_pid = if exit_status.is_some() {
@@ -4201,12 +4710,14 @@ async fn spawn_codex_app_server(
     if let Ok(Err(ref io_err)) = loop_outcome {
         rpc_error = Some(io_err.clone());
     }
-    if !turn_succeeded || exit_status.is_some_and(|s| !s.success()) {
+    let code = child.try_wait().ok().flatten().and_then(|s| s.code());
+    if turn_succeeded && !exit_status.is_some_and(|s| !s.success()) {
+        hooks.emit_log(format!("[进程终态] codex app-server：退出码 {code:?}，退出原因 回合完成，关闭服务"));
+    } else {
         let diagnostics = format!("{}\n{stderr}", rpc_error.as_deref().unwrap_or_default());
         let classification = codex_exit_reason(&diagnostics);
         let reason = classification.unwrap_or("app-server 异常结束");
-        hooks.emit_log(format!("[进程终态] codex app-server：退出码 {:?}，退出原因 {reason}",
-            exit_status.and_then(|s| s.code())));
+        hooks.emit_log(format!("[进程终态] codex app-server：退出码 {code:?}，退出原因 {reason}"));
         if spec.envs.contains_key("CODEX_HOME") {
             if let Some(error) = codex_account_error(&diagnostics) { return Err(error); }
         }
@@ -4351,7 +4862,7 @@ fn handle_codex_app_item(
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
             {
-                detail_lines.push(stream_parser::truncate_chars(out, 1000));
+                detail_lines.push(out.to_owned());
             }
             let ev = ProcessEvent {
                 seq: None, thought_source: None, summary_line: None,
@@ -4934,10 +5445,10 @@ where
     let observed_session = Arc::new(std::sync::Mutex::new(exec_ctx.resume_session_id.clone()));
     let captured_session = observed_session.clone();
     let mut attempt_hooks = hooks.clone();
-    attempt_hooks.on_native_session_id = Some(Arc::new(move |sid| {
-        *captured_session.lock().unwrap() = Some(sid.clone());
+    attempt_hooks.on_native_session_id = Some(Arc::new(move |native| {
+        *captured_session.lock().unwrap() = Some(native.session_id.clone());
         if let Some(callback) = &original_callback {
-            callback(sid);
+            callback(native);
         }
     }));
 
@@ -5111,7 +5622,8 @@ where
         let observed_session = last_session.clone();
         let binding_error = Arc::new(std::sync::Mutex::new(None));
         let callback_error = binding_error.clone();
-        account_hooks.on_native_session_id = Some(Arc::new(move |sid| {
+        account_hooks.on_native_session_id = Some(Arc::new(move |native| {
+            let sid = &native.session_id;
             if let Err(err) = session_store.remember_session(sid.clone(), account_name.clone()) {
                 if let Some(log) = &log_hook {
                     log(format!("[Codex账号池] 无法记录会话归属：{err}"));
@@ -5121,7 +5633,7 @@ where
             }
             *observed_session.lock().unwrap() = Some(sid.clone());
             if let Some(callback) = &original_callback {
-                callback(sid);
+                callback(native);
             }
         }));
         let mut replayed_session = false;
@@ -5304,6 +5816,7 @@ where
                 &att_bundle.extra_dirs,
             )?;
             set_codex_home(&mut resume_spec, codex_home);
+            let hooks = &hooks.for_invocation(&resume_spec, false);
 
             log(format!(
                 "启动步骤 {} ({} -> {}, 原生续接会话 {}, 工作目录: {}), 模型: {}, 推理强度: {}",
@@ -5337,9 +5850,9 @@ where
                 return Ok(AgentRunResult {
                     has_final_reply: out.has_final_reply,
                     output: final_out,
-                    used_fallback_model: false,
+                    used_fallback_model: hooks.used_fallback_model(),
                     notes: out.watchdog_notes,
-                    native_session_id: out.native_session_id.or_else(|| Some(resume_id.clone())),
+                    native_session_id: Some(hooks.native_session(out.native_session_id.unwrap_or_else(|| resume_id.clone()))),
                     resumed_native_session: true,
                     process_events: out.process_events,
                 });
@@ -5372,6 +5885,7 @@ where
         &att_bundle.extra_dirs,
     )?;
     set_codex_home(&mut primary_spec, codex_home);
+    let hooks = &hooks.for_invocation(&primary_spec, false);
 
     log(format!(
         "启动步骤 {} ({} -> {}, 工作目录: {}), 模型: {}, 推理强度: {}",
@@ -5410,9 +5924,9 @@ where
         return Ok(AgentRunResult {
             has_final_reply: primary_out.has_final_reply,
             output: final_out,
-            used_fallback_model: false,
+            used_fallback_model: hooks.used_fallback_model(),
             notes: primary_out.watchdog_notes,
-            native_session_id: primary_out.native_session_id,
+            native_session_id: primary_out.native_session_id.map(|id| hooks.native_session(id)),
             resumed_native_session: false,
             process_events: primary_out.process_events,
         });
@@ -5444,6 +5958,7 @@ where
             &att_bundle.extra_dirs,
         )?;
         set_codex_home(&mut effort_fb_spec, codex_home);
+        let hooks = &hooks.for_invocation(&effort_fb_spec, false);
         let ef_out = spawn_and_verify(
                 acceptance.as_ref(),
             step.index,
@@ -5470,9 +5985,9 @@ where
             return Ok(AgentRunResult {
                 has_final_reply: ef_out.has_final_reply,
                 output: final_out,
-                used_fallback_model: false,
+                used_fallback_model: hooks.used_fallback_model(),
                 notes,
-                native_session_id: ef_out.native_session_id,
+                native_session_id: ef_out.native_session_id.map(|id| hooks.native_session(id)),
                 resumed_native_session: false,
                 process_events: ef_out.process_events,
             });
@@ -5521,6 +6036,7 @@ where
             &att_bundle.extra_dirs,
         )?;
         set_codex_home(&mut fallback_spec, codex_home);
+        let hooks = &hooks.for_invocation(&fallback_spec, true);
         let fb_out = spawn_and_verify(
                 acceptance.as_ref(),
             step.index,
@@ -5544,9 +6060,9 @@ where
             return Ok(AgentRunResult {
                 has_final_reply: fb_out.has_final_reply,
                 output: final_out,
-                used_fallback_model: true,
+                used_fallback_model: hooks.used_fallback_model(),
                 notes,
-                native_session_id: fb_out.native_session_id,
+                native_session_id: fb_out.native_session_id.map(|id| hooks.native_session(id)),
                 resumed_native_session: false,
                 process_events: fb_out.process_events,
             });
@@ -5575,9 +6091,136 @@ fn truncate_log(s: &str, max_chars: usize) -> String {
     format!("{shortened}...")
 }
 
+#[cfg(all(windows, test))]
+pub(crate) async fn terminal_failure_fixture(step: &TaskStep, log: LogCallback) -> (String, Option<crate::quota::QuotaWait>) {
+    let pool = crate::codex_accounts::tests::Fixture::new();
+    pool.accounts(&["a"]);
+    let limit = step.instruction.starts_with("limit-");
+    let event = if limit {
+        r#"{"type":"turn.failed","error":{"code":"usage_limit_exceeded","message":"thread missing-session not found. Try again in 1 minute"}}"#
+    } else {
+        r#"{"type":"turn.completed"}"#
+    };
+    let (write, tail) = if step.instruction.ends_with("-alive") {
+        ("WriteLine", "Start-Sleep -Seconds 35")
+    } else if limit {
+        ("WriteLine", "exit 1")
+    } else {
+        ("Write", "Start-Sleep -Milliseconds 200; [Console]::Error.WriteLine('diagnostic-only'); Start-Sleep -Milliseconds 200; exit 0")
+    };
+    let script = format!(r#"
+        '{{"type":"thread.started","thread_id":"original-thread"}}'
+        [Console]::Out.{write}('{event}')
+        [Console]::Out.Flush()
+        {tail}
+    "#);
+    let config = AppConfig { permission_mode: PermissionMode::FullControl, ..Default::default() };
+    let mut spec = build_invocation(step, "test", &config, None, None, None, &[], &[]).unwrap();
+    set_codex_home(&mut spec, Some(&pool.0.home("a").unwrap()));
+    spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script];
+    let hooks = StepHooks { on_log: Some(log), ..Default::default() };
+    let policy = StepTimeoutPolicy { codex_finish_timeout: Duration::from_millis(400),
+        idle_timeout: Duration::from_secs(3), watchdog_enabled: false, ..Default::default() };
+    let error = run_codex_account_attempts(&pool.0, &StepExecutionContext::default(), &hooks, |_, h, home| {
+        assert_eq!(home.unwrap(), pool.0.home("a").unwrap());
+        let spec = &spec;
+        async move {
+            spawn_and_verify(None, step.index, AgentKind::Gpt, "terminal", Path::new("powershell.exe"),
+                spec, Path::new(env!("CARGO_MANIFEST_DIR")), &h, policy).await.map(|_| ())
+        }
+    }, |line| hooks.emit_log(line)).await.unwrap_err();
+    let wait = hooks.quota_wait.lock().unwrap().take();
+    if limit {
+        let reset = pool.0.configure(None).unwrap()[0].account.exhausted_until.unwrap();
+        let w = wait.as_ref().unwrap();
+        assert_eq!(w.native_session_id.as_deref(), Some("original-thread"));
+        assert_eq!((w.reset_at, w.next_check_at), (Some(reset), reset + 30));
+        assert!(!is_recoverable_step_error(&error));
+    } else {
+        assert_eq!(error, format!("{CODEX_FINISH_ERROR_PREFIX}{CODEX_MISSING_REPLY}"));
+        assert!(wait.is_none());
+    }
+    (error, wait)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) async fn terminal_fixture(step: &TaskStep, log: LogCallback) -> Result<String, String> {
+    let config = AppConfig { permission_mode: PermissionMode::FullControl, ..Default::default() };
+    let mut spec = build_invocation(step, "test", &config, None, None, None, &[], &[])?;
+    let tail = match step.instruction.as_str() {
+        "cli-alive" => "Start-Sleep -Seconds 35",
+        "pipe-open" => r#"
+            $p = [Diagnostics.ProcessStartInfo]::new('powershell.exe','-NoProfile -NonInteractive -Command Start-Sleep -Seconds 7')
+            $p.UseShellExecute = $false
+            $p.CreateNoWindow = $true
+            $p.RedirectStandardInput = $true
+            [Diagnostics.Process]::Start($p).Dispose()
+            exit 0"#,
+        _ => unreachable!(),
+    };
+    let script = format!(r#"
+        '{{"type":"item.completed","item":{{"type":"agent_message","phase":"final_answer","text":"terminal-reply"}}}}'
+        '{{"type":"turn.completed"}}'
+        [Console]::Out.Flush()
+        {tail}
+    "#);
+    spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script];
+    let hooks = StepHooks { on_log: Some(log), ..Default::default() };
+    let out = spawn_and_verify(None, step.index, AgentKind::Gpt, "terminal", Path::new("powershell.exe"),
+        &spec, Path::new(env!("CARGO_MANIFEST_DIR")), &hooks, StepTimeoutPolicy::default()).await?;
+    assert!(out.success && out.has_final_reply);
+    Ok(out.text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_app_item_preserves_full_command_output_in_live_and_history_events() {
+        let output = format!("  {}\n末行\n", "长输出".repeat(800));
+        let expected = format!("$ cargo test\nexit code: 0\n{output}");
+        let item = json!({
+            "type": "commandExecution", "id": "cmd", "status": "completed",
+            "command": "cargo test", "exitCode": 0, "aggregatedOutput": output
+        });
+        let live = Arc::new(std::sync::Mutex::new(None));
+        let captured = live.clone();
+        let hooks = StepHooks {
+            on_event: Some(Arc::new(move |event| *captured.lock().unwrap() = event.detail)),
+            ..StepHooks::default()
+        };
+        let mut collector = ProcessEventCollector::new();
+        handle_codex_app_item(
+            &item, true, Path::new("."), &mut collector, &mut CodexReply::default(),
+            &hooks, &WatchdogRunContext::new(String::new()),
+        );
+        assert_eq!(live.lock().unwrap().as_ref(), Some(&expected));
+        let history = collector.into_events();
+        assert_eq!(history[0].kind, ProcessEventKind::Command);
+        assert_eq!(history[0].detail.as_ref(), Some(&expected));
+    }
+
+    #[test]
+    fn initial_native_handle_and_success_bind_the_same_invocation_including_default_fallback() {
+        let step = mk_step(AgentKind::Gpt, Some("model-a"), EffortLevel::High, None);
+        for (fallback, reported) in [(false, None), (false, Some("model-b")), (true, None), (true, Some("model-b"))] {
+            let spec = build_invocation(&step, "继续", &AppConfig::default(), fallback.then_some(None), None, None, &[], &[]).unwrap();
+            let first = Arc::new(std::sync::Mutex::new(None));
+            let capture = first.clone();
+            let hooks = StepHooks {
+                on_native_session_id: Some(Arc::new(move |handle| *capture.lock().unwrap() = Some(handle))),
+                ..Default::default()
+            }.for_invocation(&spec, fallback);
+            *hooks.reported_model.lock().unwrap() = reported.map(str::to_owned);
+            hooks.emit_native_session_id("thread");
+            let saved = first.lock().unwrap().take().unwrap();
+            assert_eq!(saved.requested_model.as_deref(), (!fallback).then_some("model-a"));
+            assert_eq!(saved.reported_model.as_deref(), reported);
+            assert_eq!(saved.used_fallback_model, fallback);
+            assert_eq!(json!(saved), json!(hooks.native_session("thread".into())));
+        }
+    }
 
     #[tokio::test]
     async fn codex_existing_session_stays_on_owner_even_when_another_account_is_full() {
@@ -5668,7 +6311,7 @@ mod tests {
         let saved_on_id = saved.clone();
         let saved_on_clear = saved.clone();
         let hooks = StepHooks {
-            on_native_session_id: Some(Arc::new(move |sid| *saved_on_id.lock().unwrap() = Some(sid))),
+            on_native_session_id: Some(Arc::new(move |native| *saved_on_id.lock().unwrap() = Some(native.session_id))),
             on_native_session_invalidated: Some(Arc::new(move |sid| {
                 let mut saved = saved_on_clear.lock().unwrap();
                 if saved.as_deref() == Some(&sid) { *saved = None; }
@@ -5939,7 +6582,7 @@ mod tests {
         let store = f.0.clone();
         let hooks = StepHooks {
             on_native_session_id: Some(Arc::new(move |id| {
-                if id == "old-a" {
+                if id.session_id == "old-a" {
                     store.configure(Some(PoolAction::Enable { name: "a".into(), enabled: false })).unwrap();
                 }
             })),
@@ -6049,17 +6692,69 @@ while ($line = [Console]::ReadLine()) {
     }
 
     #[test]
+    fn context_trace_rejects_wrong_thread_turn_time_and_partial_lines() {
+        let trace = CodexTrace { home:PathBuf::new(),resume:None,started:1 };
+        let mut lines = [
+            json!({"type":"session_meta","payload":{"id":"thread"}}),
+            json!({"timestamp":"2026-12-29T02:00:30.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}),
+            json!({"type":"compacted","payload":{}}),
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_usage_includes_reasoning":true,
+                "last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":30000},
+                "model_context_window":100000}}}),
+        ];
+        let encode = |lines: &[Value]| lines.iter().map(|v| format!("{v}\n")).collect::<String>();
+        let input = encode(&lines);
+        let read = |data:&str, thread:&str, turn:&str| trace.read(&mut TraceCursor::default(),data.as_bytes(),thread,Some(turn),None,1);
+        let mut cursor = TraceCursor::default();
+        let last = input.trim_end().rfind('\n').unwrap() + 1;
+        assert!(trace.read(&mut cursor,input.trim_end().as_bytes(),"thread",Some("turn"),None,1).is_none());
+        assert_eq!(cursor.bytes as usize, last);
+        let estimate = trace.read(&mut cursor,&input.as_bytes()[last..],"thread",Some("turn"),None,1).unwrap();
+        assert_eq!(cursor.bytes as usize, input.len());
+        assert_eq!(read(&input,"thread","turn").unwrap().used_tokens,estimate.used_tokens);
+        assert_eq!(estimate.accuracy,ContextUsageAccuracy::EstimatedOfficial);
+        let mut update = json!({"last":{"totalTokens":30000,"inputTokens":0,"cachedInputTokens":0,
+            "outputTokens":0,"reasoningOutputTokens":0},"modelContextWindow":100000,"total":{"totalTokens":90000}});
+        assert!(CodexTrace::matches_update(&estimate,&update));
+        update["last"]["totalTokens"] = json!(90000);
+        assert!(!CodexTrace::matches_update(&estimate,&update));
+        assert!(read(&input,"other","turn").is_none());
+        assert!(read(&input,"thread","other").is_none());
+        assert!(trace.read(&mut TraceCursor::default(),input.as_bytes(),"thread",Some("turn"),None,2).is_none());
+        assert!(read(input.trim_end(),"thread","turn").is_none());
+        assert!(read(&encode(&lines[1..]),"thread","turn").is_none());
+        lines[1]["timestamp"] = json!("1970-01-01T00:00:00.000Z");
+        assert!(read(&encode(&lines),"thread","turn").is_none());
+    }
+
+    #[test]
     fn codex_home_is_child_only_for_exec_and_app_server_and_absent_by_default() {
         let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
         for permission_mode in [PermissionMode::FullControl, PermissionMode::AskApproval] {
             let cfg = AppConfig { permission_mode, ..Default::default() };
             let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
             set_codex_home(&mut spec, None);
+            let hooks = StepHooks {
+                codex_account:Some((crate::codex_accounts::AccountStore::current(), "fixture".into())),
+                on_context_usage:Some(Arc::new(|_| {})), ..Default::default()
+            };
+            assert!(CodexTrace::start(&spec,&hooks).is_none());
+            if permission_mode == PermissionMode::FullControl {
+                assert_eq!(spec.args[0],"exec");
+                assert!(spec.args.iter().any(|a| a == "--approve-for-me"));
+                assert!(spec.args.iter().any(|a| a == "--json"));
+            } else {
+                assert_eq!(spec.args,["app-server","--stdio"]);
+            }
             assert!(!spec.envs.contains_key("CODEX_HOME"));
             assert!(create_command(Path::new("codex.exe"), &spec, Path::new("."))
                 .as_std().get_envs().all(|(key, _)| key != "CODEX_HOME"));
             let home = Path::new("C:\\Harness data\\codex-accounts\\fixture");
+            set_codex_home(&mut spec, Some(Path::new("C:\\unrelated\\.codex")));
+            assert!(CodexTrace::start(&spec,&hooks).is_none());
             set_codex_home(&mut spec, Some(home));
+            #[cfg(windows)]
+            assert!(CodexTrace::start(&spec,&hooks).is_some());
             let cmd = create_command(Path::new("codex.exe"), &spec, Path::new("."));
             assert!(cmd.as_std().get_envs().any(|(key, value)| key == "CODEX_HOME" && value == Some(home.as_os_str())));
             assert_eq!(&spec.args[..2], &["-c", "cli_auth_credentials_store=\"file\""]);
@@ -6113,6 +6808,178 @@ while ($line = [Console]::ReadLine()) {
         assert!(out.text.contains("usage limit reached"));
     }
 
+    #[test]
+    fn rollout_lag_distinguishes_old_samples_from_new_conflicts() {
+        let event = |n: u64| json!({"last":{"inputTokens":n,"cachedInputTokens":0,"outputTokens":20,
+            "reasoningOutputTokens":5,"totalTokens":n+20},"modelContextWindow":10000,"total":{"totalTokens":75000}});
+        let current = event(6000);
+        let old = event(2000);
+        let mut reading = ContextUsageSnapshot::app_window("thread", &old).unwrap();
+        assert!(CodexTrace::behind_update(&reading, Some(&reading), &[], &current));
+        assert!(CodexTrace::behind_update(&reading, None, &[old, event(4000)], &current));
+        assert!(!CodexTrace::behind_update(&reading, None, &[], &current));
+        for total in [74999, 75000, 75001] {
+            reading.breakdown.as_mut().unwrap().reference_total_tokens = Some(total);
+            assert_eq!(CodexTrace::behind_update(&reading, None, &[], &current), total < 75000);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pooled_app_server_reports_before_rollout_catches_up_and_rechecks_at_completion() {
+        check_pooled_updates(RolloutLag::NoBytes, &[
+            ("codex_rollout", 2020), ("codex_app_server", 4020), ("codex_rollout", 4020),
+        ]).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pooled_app_server_reports_with_intermediate_rows_before_token_count() {
+        check_pooled_updates(RolloutLag::IntermediateRows, &[
+            ("codex_rollout", 2020), ("codex_app_server", 4020), ("codex_rollout", 4020),
+        ]).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pooled_app_server_reports_three_updates_with_rollout_one_response_behind() {
+        check_pooled_updates(RolloutLag::OneBehind, &[
+            ("codex_app_server", 2020), ("codex_app_server", 4020),
+            ("codex_app_server", 6020), ("codex_rollout", 6020),
+        ]).await;
+    }
+
+    #[cfg(windows)]
+    enum RolloutLag { NoBytes, IntermediateRows, OneBehind }
+
+    #[cfg(windows)]
+    async fn check_pooled_updates(lag: RolloutLag, expected: &[(&str, u64)]) {
+        use crate::codex_accounts::tests::Fixture;
+        use std::io::Write;
+        let pool = Fixture::new();
+        pool.accounts(&["a"]);
+        let home = pool.0.home("a").unwrap().join("codex-accounts/a");
+        let thread = "019410ac-0000-7000-8000-000000000001";
+        let day = chrono::DateTime::from_timestamp_millis(0x019410ac0000).unwrap()
+            .with_timezone(&chrono::Local).format("%Y/%m/%d").to_string();
+        let dir = home.join("sessions").join(day);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("rollout-test-{thread}.jsonl"));
+        let sample = |n: u64| {
+            let usage = json!({"input_tokens":n,"cached_input_tokens":0,"output_tokens":20,
+                "reasoning_output_tokens":5,"total_tokens":n+20});
+            let record = json!({"type":"token_usage_record","payload":{"thread_id":thread,"turn_id":"active",
+                "session_id":thread,"model":"server-model","response_id":format!("r{n}"),"usage":usage}});
+            let count = json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "last_usage_includes_reasoning":true,"model_context_window":10000,"last_token_usage":usage}}});
+            let item = json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":format!("c{n}")}});
+            (format!("{item}\n{record}\n"), format!("{count}\n"))
+        };
+        let header = json!({"type":"session_meta","payload":{"id":thread}});
+        let start = json!({"type":"event_msg","timestamp":"2099-01-01T00:00:00Z",
+            "payload":{"type":"task_started","turn_id":"active"}});
+        let (r1, c1) = sample(2000);
+        let (r2, c2) = sample(4000);
+        let (r3, c3) = sample(6000);
+        // Each callback releases only the rows visible at the next notification.
+        let (initial, inputs, append) = match lag {
+            RolloutLag::NoBytes => (r1 + &c1, "2000,4000", vec![String::new(), r2 + &c2]),
+            RolloutLag::IntermediateRows => (r1 + &c1, "2000,4000", vec![r2, c2]),
+            RolloutLag::OneBehind => (r1, "2000,4000,6000", vec![c1 + &r2, c2 + &r3, c3]),
+        };
+        std::fs::write(&path, format!("{header}\n{start}\n{initial}")).unwrap();
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let cfg = AppConfig { permission_mode: PermissionMode::AskApproval, ..Default::default() };
+        let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+        set_codex_home(&mut spec, Some(&home));
+        let script = r#"
+while ($line = [Console]::ReadLine()) {
+ switch (($line | ConvertFrom-Json).method) {
+  'initialize' { '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  'thread/start' { '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"THREAD"},"model":"server-model"}}' }
+  'turn/start' {
+   '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"active"}}}'
+   foreach ($n in INPUTS) {
+    $last = @{inputTokens=$n;outputTokens=20;totalTokens=($n+20);cachedInputTokens=0;reasoningOutputTokens=5}
+    @{jsonrpc='2.0';method='thread/tokenUsage/updated';params=@{threadId='THREAD';turnId='active';tokenUsage=@{
+      last=$last;modelContextWindow=10000;total=@{totalTokens=75000}
+    }}} | ConvertTo-Json -Depth 8 -Compress
+   }
+   '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"THREAD","turn":{"id":"active","status":"completed"}}}'
+   exit
+  }
+ }
+}
+"#.replace("THREAD",thread).replace("INPUTS", inputs);
+        spec.args = vec!["-NoProfile".into(),"-NonInteractive".into(),"-Command".into(),script];
+        let readings = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = readings.clone();
+        let hooks = StepHooks {
+            codex_account:Some((pool.0.clone(),"a".into())),
+            on_context_usage:Some(Arc::new(move |u| {
+                let mut observed = observed.lock().unwrap();
+                observed.push((u.source, u.used_tokens));
+                // The first callback is the initial prompt estimate.
+                if let Some(rows) = observed.len().checked_sub(2).and_then(|i| append.get(i)) {
+                    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(rows.as_bytes()).unwrap();
+                }
+            })),
+            ..Default::default()
+        };
+        assert!(CodexTrace::start(&spec,&hooks).is_some());
+        let out = spawn_and_capture(1,AgentKind::Gpt,"window test",Path::new("powershell.exe"),&spec,
+            Path::new(env!("CARGO_MANIFEST_DIR")),&hooks,StepTimeoutPolicy::default()).await.unwrap();
+        assert!(out.success,"{}",out.stderr);
+        let readings = readings.lock().unwrap();
+        let actual: Vec<_> = readings[1..].iter().map(|(source, used)| (source.as_str(), *used)).collect();
+        assert_eq!(actual, expected.iter().map(|&(s,n)| (s, Some(n))).collect::<Vec<_>>());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn app_server_emits_each_current_window_without_waiting_for_turn_end() {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let cfg = AppConfig { permission_mode: PermissionMode::AskApproval, ..Default::default() };
+        let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+        let script = r#"
+while ($line = [Console]::ReadLine()) {
+ $r = $line | ConvertFrom-Json
+ switch ($r.method) {
+  'initialize' { '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  'thread/start' { '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"fixture"},"model":"server-model"}}' }
+  'turn/start' {
+   '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"active"}}}'
+   foreach ($n in 1000,2000,3000,4000) {
+    $thread = if ($n -eq 1000) {'other'} else {'fixture'}
+    $turn = if ($n -eq 3000) {'old'} else {'active'}
+    $last = @{inputTokens=$n;outputTokens=20;totalTokens=($n+20);cachedInputTokens=0;reasoningOutputTokens=5}
+    @{jsonrpc='2.0';method='thread/tokenUsage/updated';params=@{threadId=$thread;turnId=$turn;tokenUsage=@{
+      last=$last;modelContextWindow=10000;total=@{totalTokens=75000}
+    }}} | ConvertTo-Json -Depth 8 -Compress
+   }
+   '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"fixture","turn":{"id":"active","status":"completed"}}}'
+   exit
+  }
+ }
+}
+"#;
+        spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()];
+        let readings = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = readings.clone();
+        let hooks = StepHooks {
+            on_context_usage:Some(Arc::new(move |u| observed.lock().unwrap().push(u))),
+            ..Default::default()
+        };
+        let out = spawn_and_capture(1, AgentKind::Gpt, "window test", Path::new("powershell.exe"), &spec,
+            Path::new(env!("CARGO_MANIFEST_DIR")), &hooks, StepTimeoutPolicy::default()).await.unwrap();
+        assert!(out.success, "{}", out.stderr);
+        let readings = readings.lock().unwrap();
+        assert_eq!(readings[0].accuracy, ContextUsageAccuracy::EstimatedLocal);
+        assert_eq!(readings.iter().skip(1).map(|u| u.used_tokens).collect::<Vec<_>>(), [Some(2020), Some(4020)]);
+        assert!(readings.iter().skip(1).all(|u| u.limit_tokens == Some(10000)
+            && u.native_session_id.as_deref() == Some("fixture") && u.source == "codex_app_server"));
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn gemini_acp_full_stdio_replay_preserves_only_the_current_review() {
@@ -6144,8 +7011,9 @@ while ($line = [Console]::ReadLine()) {
    '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"ing"},"messageId":"step-0"}}}'
    '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"verdict\":\"不通过\",\"reason\":\"ACP echo T467\"}"},"messageId":"step-1"}}}'
    '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"verdict\":\"通过\"}"},"messageId":"step-1"}}}'
-   '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":16551,"size":65536}}}'
-   '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":16313,"outputTokens":238,"thoughtTokens":221,"totalTokens":16551}}}'
+   '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":20000,"size":100000}}}'
+   '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"usage_update","used":99000,"size":100000}}}'
+   '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":89762,"outputTokens":238,"thoughtTokens":221,"totalTokens":90000}}}'
    exit
   }
   default { exit 3 }
@@ -6155,7 +7023,10 @@ while ($line = [Console]::ReadLine()) {
         spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()];
         let configs = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = configs.clone();
+        let readings = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = readings.clone();
         let hooks = StepHooks {
+            on_context_usage:Some(Arc::new(move |u| observed.lock().unwrap().push(u))),
             on_execution_config: Some(Arc::new(move |_, label, new_attempt| {
                 captured.lock().unwrap().push((label, new_attempt));
             })),
@@ -6167,6 +7038,14 @@ while ($line = [Console]::ReadLine()) {
         assert_eq!(out.text, r#"{"verdict":"不通过","reason":"ACP echo T467"}"#);
         assert_eq!(out.process_events.len(), 1);
         assert_eq!(out.process_events[0].detail.as_deref(), Some("thinking"));
+        let readings = readings.lock().unwrap();
+        assert_eq!(readings.len(),3);
+        assert_eq!(readings[0].accuracy,ContextUsageAccuracy::EstimatedLocal);
+        assert!(readings[0].used_tokens.unwrap() > 0);
+        assert!(readings[1].breakdown.is_none());
+        assert_eq!(readings[2].used_tokens,Some(20000));
+        assert_eq!((readings[1].used_tokens,readings[1].limit_tokens),(Some(20000),Some(100000)));
+        assert_eq!(readings[2].breakdown.as_ref().unwrap().reference_total_tokens,Some(90000));
         let result = crate::runner::step_result(AgentKind::Gemini, true, out.has_final_reply, out.text);
         assert_eq!(crate::runner::extract_review_conclusion(&result), "不通过");
         assert_eq!(*hooks.acp_effort.lock().unwrap(), Some(AcpEffort {
@@ -6364,9 +7243,15 @@ while ($line = [Console]::ReadLine()) {
             assert_eq!(pick_acp_model_id(&res, Some("gpt-9.9-fake"), "medium"), None);
             let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
             let captured = logs.clone();
-            let hooks = StepHooks { on_log: Some(Arc::new(move |msg| captured.lock().unwrap().push(msg))), ..StepHooks::default() };
+            let hooks = StepHooks { on_log: Some(Arc::new(move |msg| captured.lock().unwrap().push(msg))), ..StepHooks::default() }
+                .for_invocation(&spec, false);
             let ctx = WatchdogRunContext::new("model test".into());
             assert_eq!(acp_model_selection(&res, &spec, &hooks, &ctx), None);
+            let handle = hooks.native_session("acp".into());
+            assert!(handle.used_fallback_model && hooks.used_fallback_model());
+            assert!(handle.requested_model.is_none());
+            assert_eq!(handle.reported_model, acp_reported_model(&res));
+            assert!(!hooks.for_invocation(&spec, false).used_fallback_model());
             let notes = ctx.take_action_notes();
             assert_eq!(*logs.lock().unwrap(), notes);
             assert_eq!(notes.len(), 1);
@@ -7055,7 +7940,7 @@ while ($line = [Console]::ReadLine()) {
         let mut after_roots = context::workdir_snapshot_roots(&wd, true);
         after_roots.extend(context::agent_generated_image_dirs(
             AgentKind::Gpt,
-            res.native_session_id.as_deref(),
+            res.native_session_id.as_ref().map(|n| n.session_id.as_str()),
         ));
         let discovered = context::diff_new_or_modified_images(&before, &after_roots);
         println!(
@@ -7204,6 +8089,10 @@ while ($line = [Console]::ReadLine()) {
             Some(4321),
         );
         assert!(is_step_timeout_error(&idle_msg));
+        assert!(is_recoverable_step_error(&idle_msg));
+        assert!(!is_recoverable_step_error(&format!("自动接续后仍失败：{idle_msg}")));
+        assert!(!is_recoverable_step_error("[Codex 收尾异常] 额度耗尽或限流"));
+        assert!(!is_recoverable_step_error("[Codex 收尾异常] 账号风控信号：官方提示选择模型"));
         assert!(idle_msg.contains("连续 10 分钟无输出/事件"));
         assert!(idle_msg.contains("已终止进程"));
         assert!(idle_msg.contains("PID 4321"));
@@ -7236,6 +8125,7 @@ while ($line = [Console]::ReadLine()) {
             Some(5555),
         );
         assert!(is_step_timeout_error(&loop_msg));
+        assert!(!is_recoverable_step_error(&loop_msg));
         assert!(loop_msg.contains("经 watchdog 检测陷入循环，已终止进程"));
         assert!(loop_msg.contains("同一命令连续失败"));
 
@@ -7255,7 +8145,7 @@ while ($line = [Console]::ReadLine()) {
     #[cfg(windows)]
     #[tokio::test]
     async fn codex_terminal_drain_observes_exit_eof_tail_and_cancel() {
-        assert_eq!(StepTimeoutPolicy::default().codex_finish_timeout, Duration::from_secs(30));
+        assert_eq!(StepTimeoutPolicy::default().codex_finish_timeout, Duration::from_secs(3));
         const HOLD: &str = r#"
             $p = [Diagnostics.ProcessStartInfo]::new('powershell.exe','-NoProfile -NonInteractive -Command Start-Sleep -Seconds 2')
             $p.UseShellExecute = $false
@@ -7265,9 +8155,12 @@ while ($line = [Console]::ReadLine()) {
         "#;
         for (reply, tail, expected) in [
             (true, "", "ok"),
+            (false, "exit 0", "最终消息缺失"),
             (true, HOLD, "stdout 未关闭=true"),
             (false, HOLD, "最终消息缺失"),
-            (true, "while ($true) { '{}'; Start-Sleep -Milliseconds 50 }", "进程未退出"),
+            (true, "while ($true) { '{}'; Start-Sleep -Milliseconds 50 }", "按最终答复收口"),
+            (false, "Start-Sleep -Seconds 35", "最终消息缺失"),
+            (true, r#"'{"type":"error","message":"usage_limit_exceeded"}'; Start-Sleep -Seconds 35"#, CODEX_QUOTA_ERROR_PREFIX),
             (true, "exit 7", "异常退出"),
             (true, r#"'{"type":"error","message":"tail"}'"#, "协议错误"),
             (true, "[Console]::Error.WriteLine('You' + [char]0x2019 + 've hit your usage limit.')", CODEX_QUOTA_ERROR_PREFIX),
@@ -7310,9 +8203,10 @@ while ($line = [Console]::ReadLine()) {
             match result {
                 Ok(out) => {
                     assert!(out.success && out.has_final_reply && out.text == "final");
-                    assert!(expected == "ok" || (tail == HOLD && reply && log.contains(expected)), "{expected}: {log}");
+                    assert!(expected == "ok" || (reply && log.contains(expected)), "{expected}: {log}");
+                    assert!(log.contains("[进程终态] codex：退出码 Some("), "{log}");
                 }
-                Err(e) => assert!(e.contains(expected) && expected != "ok", "{expected}: {e}\n{log}"),
+                Err(e) => assert!(e.contains(expected) && !matches!(expected, "ok" | "按最终答复收口" | "stdout 未关闭=true"), "{expected}: {e}\n{log}"),
             }
         }
     }
@@ -7446,8 +8340,341 @@ while ($line = [Console]::ReadLine()) {
         };
         let policy = StepTimeoutPolicy { watchdog_interval: Duration::from_millis(10),
             max_duration: Duration::from_secs(2), ..Default::default() };
-        assert_eq!(monitor_step_health(tracker, policy, hooks, WatchdogRunContext::new("test".into())).await,
+        assert_eq!(monitor_step_health(tracker, policy, hooks, WatchdogRunContext::new("test".into()), None).await,
             MonitorStopReason::UserInterrupted);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_completed_without_reply_needs_independently_verified_output() {
+        let fixture = crate::artifact_acceptance::tests::fixture();
+        let report = std::fs::read_to_string(&fixture.report).unwrap();
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let cfg = AppConfig { permission_mode: PermissionMode::FullControl, ..Default::default() };
+        for complete in [false, true] {
+            let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+            spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                r#"'{"type":"turn.completed"}'; exit 0"#.into()];
+            let body = if complete { format!("{report}\n补充核对结果。\n") } else { "# 未完成".into() };
+            std::fs::write(&fixture.report, body).unwrap();
+            let result = spawn_and_verify(Some(&fixture.gate), 1, AgentKind::Gpt, "report",
+                Path::new("powershell.exe"), &spec, Path::new(env!("CARGO_MANIFEST_DIR")),
+                &StepHooks::default(), StepTimeoutPolicy::default()).await;
+            if complete {
+                let out = result.unwrap();
+                assert!(out.success && !out.has_final_reply && out.text.contains("产出核验"));
+                assert!(!out.text.contains("turn.completed"));
+            } else {
+                assert_eq!(result.err().unwrap(), format!("{CODEX_FINISH_ERROR_PREFIX}{CODEX_MISSING_REPLY}"));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_eof_decodes_unterminated_terminal_after_exit_or_stderr() {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let cfg = AppConfig { permission_mode: PermissionMode::FullControl, ..Default::default() };
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let policy = StepTimeoutPolicy { codex_finish_timeout: Duration::from_millis(400),
+            max_duration: Duration::from_secs(12), watchdog_enabled: false, ..Default::default() };
+        let completed = r#"{"type":"turn.completed"}"#;
+        let failed = r#"{"type":"turn.failed","error":{"code":"usage_limit_exceeded","message":"thread old-session not found"}}"#;
+        let thread = r#"'{"type":"thread.started","thread_id":"original-thread"}'"#;
+        let reply = r#"'{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"final"}}'"#;
+        for stderr in [false, true] {
+            let tail = if stderr {
+                "Start-Sleep -Milliseconds 200; [Console]::Error.WriteLine('diagnostic-only'); [Console]::Error.Flush(); Start-Sleep -Milliseconds 200"
+            } else { "" };
+            for (case, prefix, event) in [
+                ("empty", "", completed), ("thread", thread, completed),
+                ("reply", reply, completed), ("quota", "", failed),
+            ] {
+                let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+                set_codex_home(&mut spec, Some(dir));
+                let script = format!("{prefix}\n[Console]::Out.Write('{event}')\n[Console]::Out.Flush()\n{tail}\nexit 0");
+                spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script];
+                let start = Instant::now();
+                let result = spawn_and_verify(None, 1, AgentKind::Gpt, case, Path::new("powershell.exe"),
+                    &spec, dir, &StepHooks::default(), policy).await;
+                eprintln!("EOF {case} stderr={stderr} {:?} {:?}", start.elapsed(),
+                    result.as_ref().map(|o| (o.success, o.has_final_reply, &o.text, &o.stderr)));
+                match case {
+                    "reply" => {
+                        let out = result.unwrap();
+                        assert!(out.success && out.has_final_reply && out.text == "final");
+                        assert_eq!(out.stderr, if stderr { "diagnostic-only" } else { "" });
+                    }
+                    "quota" => assert!(result.err().unwrap().starts_with(CODEX_QUOTA_ERROR_PREFIX)),
+                    _ => assert_eq!(result.err().unwrap(), format!("{CODEX_FINISH_ERROR_PREFIX}{CODEX_MISSING_REPLY}")),
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_timeout_keeps_quota_from_unterminated_failure_line() {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let cfg = AppConfig { permission_mode: PermissionMode::FullControl, ..Default::default() };
+        let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), r#"
+            [Console]::Out.Write('{"type":"turn.failed","error":{"code":"usage_limit_exceeded","message":"thread missing-session not found"}}')
+            [Console]::Out.Flush()
+            Start-Sleep -Seconds 35
+        "#.into()];
+        let policy = StepTimeoutPolicy { idle_timeout: Duration::from_secs(3), watchdog_enabled: false,
+            max_duration: Duration::from_secs(12), ..Default::default() };
+        for pooled in [true, false] {
+            if pooled {
+                spec.envs.insert("CODEX_HOME".into(), dir.display().to_string());
+            } else {
+                spec.envs.remove("CODEX_HOME");
+            }
+            let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let capture = logs.clone();
+            let hooks = StepHooks { on_log: Some(Arc::new(move |l| capture.lock().unwrap().push(l))), ..Default::default() };
+            let error = spawn_and_verify(None, 1, AgentKind::Gpt, "quota timeout", Path::new("powershell.exe"),
+                &spec, dir, &hooks, policy).await.err().unwrap();
+            let log = logs.lock().unwrap().join("\n");
+            eprintln!("pooled={pooled}\n{log}\n{error}");
+            assert!(log.contains("[空运行自检]") && log.contains("退出原因 额度耗尽"));
+            assert!(!is_recoverable_step_error(&error) && !is_step_timeout_error(&error));
+            assert!(error.starts_with(if pooled { CODEX_QUOTA_ERROR_PREFIX } else { CODEX_FINISH_ERROR_PREFIX }));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_idle_distinguishes_fragmented_stdout_slow_io_spin_and_silence() {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let cfg = AppConfig { permission_mode: PermissionMode::FullControl, ..Default::default() };
+        let policy = StepTimeoutPolicy { idle_timeout: Duration::from_secs(3), watchdog_enabled: false,
+            max_duration: Duration::from_secs(12), ..Default::default() };
+        for (case, work, advances) in [
+            ("fragments", r#"
+                [Console]::Out.Write('{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"')
+                for ($i=0; $i -lt 40; $i++) {
+                    [Console]::Out.Write('x'); [Console]::Out.Flush(); Start-Sleep -Milliseconds 180
+                }
+                [Console]::Out.WriteLine('"}}')
+            "#, true),
+            ("slow-io", r#"
+                $file = [IO.File]::OpenRead([object].Assembly.Location)
+                $buf = [byte[]]::new(4096)
+                for ($i=0; $i -lt 40; $i++) {
+                    [void]$file.Read($buf,0,4096); Start-Sleep -Milliseconds 100
+                }
+                $file.Dispose()
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"final"}}'
+            "#, true),
+            ("spin", "$timer=[Diagnostics.Stopwatch]::StartNew(); while ($timer.Elapsed.TotalSeconds -lt 7) {}", false),
+            ("silence", "Start-Sleep -Seconds 7", false),
+        ] {
+            let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+            let script = format!("{work}\n'{{\"type\":\"turn.completed\"}}'");
+            spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script];
+            let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let capture = logs.clone();
+            let hooks = StepHooks { on_log: Some(Arc::new(move |l| capture.lock().unwrap().push(l))), ..Default::default() };
+            let start = Instant::now();
+            let result = spawn_and_verify(None, 1, AgentKind::Gpt, case, Path::new("powershell.exe"),
+                &spec, Path::new(env!("CARGO_MANIFEST_DIR")), &hooks, policy).await;
+            let log = logs.lock().unwrap().join("\n");
+            eprintln!("{case} {:?}\n{log}", start.elapsed());
+            assert_eq!(log.contains("仍在推进"), case == "slow-io");
+            if advances {
+                let out = result.unwrap();
+                assert!(out.success && out.has_final_reply);
+                assert_eq!(out.text, if case == "fragments" { "x".repeat(40) } else { "final".into() });
+            } else {
+                let error = result.err().unwrap();
+                eprintln!("{error}");
+                assert!(is_step_timeout_error(&error) && error.contains("连续 3 秒"));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_slow_io_between_idle_samples_survives_multiple_deadlines() {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let cfg = AppConfig { permission_mode: PermissionMode::FullControl, ..Default::default() };
+        let policy = StepTimeoutPolicy { idle_timeout: Duration::from_secs(3), watchdog_enabled: false,
+            max_duration: Duration::from_secs(12), ..Default::default() };
+        let hooks = StepHooks { on_log: Some(Arc::new(|line| eprintln!("{line}"))), ..Default::default() };
+        // Only report timestamps after all transfers, so neither pipe keeps the process alive.
+        let script = r#"
+            $ErrorActionPreference = 'Stop'
+            if ($writing) {
+                $file = [IO.FileStream]::new([IO.Path]::GetTempFileName(), 'Open', 'Write', 'None', 4096, 'DeleteOnClose')
+            } else {
+                $file = [IO.File]::OpenRead([object].Assembly.Location)
+            }
+            $buf = [byte[]]::new(4096)
+            $times = foreach ($ms in $schedule) {
+                $remaining = $ms - ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - START_MS)
+                if ($remaining -gt 0) { Start-Sleep -Milliseconds $remaining }
+                if ($writing) {
+                    $file.Write($buf,0,4096)
+                    $file.Flush()
+                } elseif ($file.Read($buf,0,4096) -ne 4096) { exit 1 }
+                [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - START_MS
+            }
+            $file.Dispose()
+            [Console]::Error.WriteLine(($times -join ','))
+            '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"final"}}'
+            '{"type":"turn.completed"}'
+        "#;
+        for (writing, schedule) in [(false, "700,2500,4300,6100,7900"), (true, "1300,4100,6900,9700")] {
+            let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+            let start = Instant::now();
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+            let script = format!("$writing=${writing}\n$schedule={schedule}\n{script}");
+            spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                script.replace("START_MS", &stamp.to_string())];
+            let result = spawn_and_verify(None, 1, AgentKind::Gpt, "sparse I/O", Path::new("powershell.exe"),
+                &spec, Path::new(env!("CARGO_MANIFEST_DIR")), &hooks, policy).await;
+            eprintln!("sparse writing={writing} {:?} {:?}", start.elapsed(),
+                result.as_ref().map(|o| (o.success, o.has_final_reply, &o.text, &o.stderr)));
+            let out = result.unwrap();
+            assert!(out.success && out.has_final_reply && out.text == "final");
+            assert_eq!(out.stderr.split(',').count(), schedule.split(',').count());
+            assert!(out.process_events.iter().filter(|ev| ev.title == "长任务仍在运行").count() >= 2);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_session_callback_during_reads() {
+        check_session_callback_io(false, 4550, 1000, false).await;
+        check_session_callback_io(false, 4550, 0, false).await;
+        check_session_callback_io(false, 4050, 1000, false).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_session_callback_during_writes() {
+        check_session_callback_io(true, 5250, 450, false).await;
+        check_session_callback_io(true, 5250, 0, false).await;
+        check_session_callback_io(true, 4850, 450, false).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn codex_session_callback_then_stopped_io_times_out() {
+        check_session_callback_io(false, 4550, 1000, true).await;
+    }
+
+    #[cfg(windows)]
+    async fn check_session_callback_io(writing: bool, event_ms: u64, delay_ms: u64, stop: bool) {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let cfg = AppConfig { permission_mode: PermissionMode::FullControl, ..Default::default() };
+        let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+        let policy = StepTimeoutPolicy { idle_timeout: Duration::from_secs(3), watchdog_enabled: false,
+            max_duration: Duration::from_secs(18), codex_finish_timeout: Duration::from_millis(400),
+            ..Default::default() };
+        let callback = Arc::new(std::sync::Mutex::new(None));
+        let capture = callback.clone();
+        let stopped_at = Arc::new(std::sync::Mutex::new(None));
+        let stopped = stopped_at.clone();
+        let hooks = StepHooks {
+            on_native_session_id: Some(Arc::new(move |_| {
+                let start = chrono::Utc::now().timestamp_millis();
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                *capture.lock().unwrap() = Some((start, chrono::Utc::now().timestamp_millis()));
+            })),
+            on_log: Some(Arc::new(move |line| {
+                let now = chrono::Utc::now().timestamp_millis();
+                if line.contains("未观测到进程树推进") {
+                    *stopped.lock().unwrap() = Some(now);
+                }
+                eprintln!("{now} {line}");
+            })),
+            ..Default::default()
+        };
+        // No progress output between the session event and the final transfer.
+        let trace = std::env::temp_dir().join(format!("harness-io-{}-{writing}-{stop}.txt", std::process::id()));
+        spec.envs.insert("IO_TRACE".into(), trace.display().to_string());
+        let gap = if writing { 2800 } else { 2650 };
+        let script = r#"
+            $ErrorActionPreference = 'Stop'
+            if ($writing) {
+                $file = [IO.FileStream]::new([IO.Path]::GetTempFileName(), 'Open', 'Write', 'None', 4096, 'DeleteOnClose')
+            } else {
+                $file = [IO.File]::OpenRead([object].Assembly.Location)
+            }
+            $buf = [byte[]]::new(4096)
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $times = foreach ($ms in @(0, $gap, $eventMs, (2*$gap), (3*$gap), (4*$gap))) {
+                $remaining = $ms - $clock.ElapsedMilliseconds
+                if ($remaining -gt 0) { Start-Sleep -Milliseconds $remaining }
+                if ($ms -eq $eventMs) {
+                    [Console]::Out.WriteLine('{"type":"thread.started","thread_id":"io-session"}')
+                    [Console]::Out.Flush()
+                    continue
+                }
+                if ($writing) { $file.Write($buf,0,4096); $file.Flush() }
+                elseif ($file.Read($buf,0,4096) -ne 4096) { exit 1 }
+                [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                if ($stop -and $ms -eq 2*$gap) { break }
+            }
+            $file.Dispose()
+            [IO.File]::WriteAllText($env:IO_TRACE, ($times -join ','))
+            if ($stop) { Start-Sleep -Seconds 16 }
+            '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"final"}}'
+            '{"type":"turn.completed"}'
+        "#;
+        spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+            format!("$writing=${writing}; $gap={gap}; $eventMs={event_ms}; $stop=${stop}\n{script}")];
+        let result = spawn_and_verify(None, 1, AgentKind::Gpt, "session I/O", Path::new("powershell.exe"),
+            &spec, Path::new(env!("CARGO_MANIFEST_DIR")), &hooks, policy).await;
+        let end = chrono::Utc::now().timestamp_millis();
+        let (start, finish) = callback.lock().unwrap().unwrap();
+        eprintln!("writing={writing} stop={stop} event={event_ms} delay={delay_ms} callback={start}..{finish} end={end} {:?}",
+            result.as_ref().map(|o| (o.success, o.has_final_reply, &o.text)));
+        if !stop {
+            let out = result.as_ref().unwrap();
+            assert!(out.success && out.has_final_reply && out.text == "final");
+        }
+        let times = std::fs::read_to_string(&trace).unwrap();
+        std::fs::remove_file(trace).unwrap();
+        let times: Vec<i64> = times.split(',').map(|s| s.parse().unwrap()).collect();
+        eprintln!("transfers={times:?}");
+        assert_eq!(times.len(), if stop { 3 } else { 5 });
+        assert!(times[2] > start);
+        assert_eq!(times[2] < finish, event_ms + delay_ms > 2 * gap);
+        if stop {
+            let error = result.err().unwrap();
+            assert!(is_step_timeout_error(&error) && error.contains("连续 3 秒"));
+            assert!(stopped_at.lock().unwrap().unwrap() - times[2] >= 3000);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn silent_cli_doing_io_survives_idle_check_without_watchdog() {
+        let step = mk_step(AgentKind::Gpt, None, EffortLevel::Medium, None);
+        let cfg = AppConfig { permission_mode: PermissionMode::FullControl, ..Default::default() };
+        let mut spec = build_invocation(&step, "test", &cfg, None, None, None, &[], &[]).unwrap();
+        let script = r#"
+            'start'
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while ($timer.Elapsed.TotalSeconds -lt 4) {
+                [void][IO.File]::ReadAllBytes([object].Assembly.Location)
+                Start-Sleep -Milliseconds 100
+            }
+            '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"final"}}'
+            '{"type":"turn.completed"}'
+        "#;
+        spec.args = vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()];
+        let policy = StepTimeoutPolicy { idle_timeout: Duration::from_secs(3),
+            watchdog_enabled: false, ..StepTimeoutPolicy::default() };
+        let out = spawn_and_verify(None, 1, AgentKind::Gpt, "quiet I/O", Path::new("powershell.exe"),
+            &spec, Path::new(env!("CARGO_MANIFEST_DIR")), &StepHooks::default(), policy).await.unwrap();
+        assert!(out.success && out.has_final_reply);
+        assert!(out.process_events.iter().any(|ev| ev.title == "长任务仍在运行"));
     }
 
     #[cfg(windows)]
@@ -7490,7 +8717,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-active-1","sta
         let seen_sid_clone = seen_sid.clone();
         let hooks = StepHooks {
             on_native_session_id: Some(Arc::new(move |sid| {
-                *seen_sid_clone.lock().unwrap() = Some(sid);
+                *seen_sid_clone.lock().unwrap() = Some(sid.session_id);
             })),
             ..StepHooks::default()
         };
@@ -7623,7 +8850,7 @@ Start-Sleep -Seconds 60
         let seen_sid_clone = seen_sid.clone();
         let hooks = StepHooks {
             on_native_session_id: Some(Arc::new(move |sid| {
-                *seen_sid_clone.lock().unwrap() = Some(sid);
+                *seen_sid_clone.lock().unwrap() = Some(sid.session_id);
             })),
             ..StepHooks::default()
         };
@@ -8406,8 +9633,8 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-nostack","stat
         let cid_clone = captured_cid.clone();
         let hooks1 = StepHooks {
             on_native_session_id: Some(Arc::new(move |sid| {
-                println!("[E2E R1] captured native conversation_id in real time: {sid}");
-                *cid_clone.lock().unwrap() = Some(sid);
+                println!("[E2E R1] captured native conversation_id in real time: {}", sid.session_id);
+                *cid_clone.lock().unwrap() = Some(sid.session_id);
             })),
             ..StepHooks::default()
         };
@@ -8504,7 +9731,7 @@ Write-Output '{"event":"result","result":{"conversation_id":"conv-nostack","stat
             r2.resumed_native_session, r2.native_session_id, r2.output
         );
         assert!(r2.resumed_native_session, "Round 2 MUST resume native session");
-        assert_eq!(r2.native_session_id.as_deref(), Some(cid.as_str()));
+        assert_eq!(r2.native_session_id.as_ref().map(|n| n.session_id.as_str()), Some(cid.as_str()));
         assert!(
             r2.output.contains("COBALT-8842"),
             "Resumed CLI conversation must remember Round 1's codeword COBALT-8842, got: {}",

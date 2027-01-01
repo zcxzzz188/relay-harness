@@ -119,6 +119,11 @@ pub(super) fn reset_changed_model(
     let pos = before.failed_step_pos;
     let original = &before.task.steps[pos];
     let replacement = &after.steps[pos];
+    // A custom step can switch back to the preceding step's model. Keep its
+    // handle until the ordinary per-invocation model check decides whether to resume.
+    if after.mode == ExecutionMode::Custom {
+        return;
+    }
     // These attempts never lease the conversation's native handle. In particular,
     // changing reviewer must not detach a same-agent executor's thread.
     if after.mode == ExecutionMode::Loop
@@ -131,6 +136,7 @@ pub(super) fn reset_changed_model(
     }
     if original.agent != replacement.agent || original.model != replacement.model {
         session.native_sessions.remove(replacement.agent.key_name());
+        session.invalidate_context(replacement.agent);
     }
 }
 
@@ -208,10 +214,18 @@ impl StepReply {
             result.process_events.len(), attachments.len(), result.output
         ));
         let mut meta = collaboration::metadata(p, &step, "completed");
-        if meta.mode.is_some() {
-            meta.reported_model = reported.clone();
-            meta.reported_effort = acp_effort.as_ref().and_then(|e| e.reported.clone());
+        if result.used_fallback_model {
+            let request = step.model.as_deref().unwrap_or("默认");
+            let note = match reported.as_deref().filter(|name| collaboration::concrete_model(Some(name)).is_some()) {
+                Some(model) => format!("原请求模型 {request} 不可用，本次已自动回退并使用实际模型 {model} 执行。"),
+                None => format!("原请求模型 {request} 不可用，本次已自动回退至工具默认模型执行（执行端未回报具体模型名，后续步骤不会按 {request} 续接此线程）。"),
+            };
+            r.logs.push(format!("[{ts}] {note}"));
+            notice(s, &r.task_id, note);
+            meta.model = step.model.clone();
         }
+        meta.reported_model = reported.clone();
+        meta.reported_effort = acp_effort.as_ref().and_then(|e| e.reported.clone());
         if p.task.mode.paired() && step.role == Some(StepRole::Review) {
             meta.review = Some(collaboration::outcome(
                 &s.messages,
@@ -232,14 +246,9 @@ impl StepReply {
             &id,
             result.has_final_reply.then_some(text),
         );
-        if let Some(native) = result.native_session_id.filter(|_| save_native) {
-            s.native_sessions.insert(
-                step.agent.key_name().into(),
-                AgentNativeSession {
-                    session_id: native,
-                    last_synced_message_id: Some(id.clone()),
-                },
-            );
+        if let Some(mut native) = result.native_session_id.filter(|_| save_native) {
+            native.last_synced_message_id = Some(id.clone());
+            s.native_sessions.insert(step.agent.key_name().into(), native);
         }
         s.updated_at = ts.clone();
         s.messages.push(ChatMessage {
@@ -312,25 +321,48 @@ enum Delivery {
     Mail(PendingDoneEmail),
 }
 
+fn move_bundle(source: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    if dest.try_exists()? {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    if let Err(err) = fs::rename(source, dest) {
+        if err.kind() != ErrorKind::CrossesDevices
+            && !(cfg!(windows) && err.raw_os_error() == Some(17)) // ERROR_NOT_SAME_DEVICE
+        {
+            return Err(err);
+        }
+        fs::copy(source, dest)?;
+        if let Err(err) = fs::remove_file(source) {
+            append_poller_log_lines(&[format!("[DONE] 已归档，删除临时文件 {} 失败：{err}", source.display())]);
+        }
+    }
+    Ok(())
+}
+
 // Keep a generated archive for retrieval. The transport owns any unmoved temp file.
 pub(super) fn archive(pending: &mut PendingDoneEmail) {
     if let Some(sid) = pending.session_id.as_deref() {
         for file in pending.attachments.iter_mut().filter(|a| a.is_temp) {
             let dir = config::session_attachments_dir(sid).join("returns");
             let path = dir.join(format!("{}.zip", next_attachment_id()));
-            if fs::create_dir_all(&dir).is_ok()
-                && !path.exists()
-                && fs::rename(&file.file_path, &path).is_ok()
+            if let Err(err) = fs::create_dir_all(&dir)
+                .and_then(|_| move_bundle(Path::new(&file.file_path), &path))
             {
-                file.file_path = path.to_string_lossy().into_owned();
-                file.is_temp = false;
+                append_poller_log_lines(&[format!("[DONE] 归档 {} 到 {} 失败：{err}", file.file_path, path.display())]);
+                continue;
             }
+            file.file_path = path.to_string_lossy().into_owned();
+            file.is_temp = false;
         }
     }
 }
 
 #[derive(Clone)]
 struct Job {
+    // Scoped to this execution, including parallel siblings. Only the matching
+    // reply/checkpoint transaction can move a reading into the conversation.
+    context_usage: Arc<Mutex<HashMap<usize, ContextUsageSnapshot>>>,
     allowed: Vec<AgentKind>,
     config: AppConfig,
     workdir: PathBuf,
@@ -338,6 +370,15 @@ struct Job {
     trigger: Option<String>,
     auto_resume: bool,
     generation: u64,
+}
+
+impl Job {
+    fn attach_context(&self, session: &mut Session, step: usize) {
+        let Some(msg) = session.messages.last_mut() else { return };
+        let Some(meta) = msg.turn_meta.as_mut().filter(|m| m.step == step) else { return };
+        meta.context_usage = self.context_usage.lock().unwrap().remove(&step)
+            .filter(|u| ChatSender::from(u.agent) == msg.sender);
+    }
 }
 
 pub(super) fn remaining(p: &PausedTaskState) -> Vec<usize> {
@@ -409,6 +450,59 @@ impl SharedInner {
 }
 
 impl AppController {
+    // A dropped worker has no CLI monitor left. A held session slot also covers
+    // legitimate quiet intervals between runs, approvals and final persistence.
+    pub(super) fn check_stalled_tasks(&self) {
+        let cutoff = (Local::now() - chrono::Duration::seconds(agent::DEFAULT_STEP_IDLE_TIMEOUT_SECS as i64))
+            .format("%Y-%m-%d %H:%M:%S").to_string();
+        let mut g = self.inner.lock().unwrap();
+        let mut changed = Vec::new();
+        for i in 0..g.persisted.tasks.len() {
+            let r = &g.persisted.tasks[i];
+            if r.status != TaskStatus::Running || r.updated_at > cutoff || r.pending_done.is_some()
+                || g.execution_notices.contains_key(&r.task_id)
+                || g.live_runs.iter().any(|run| run.task_id == r.task_id)
+            {
+                continue;
+            }
+            let sid = r.session_id.clone().unwrap_or_default();
+            let Some(_slot) = self.session_locks.try_acquire(&sid) else { continue };
+            let mut record = r.clone();
+            let step = record.batches.last().map_or(1, |b| b.control.step);
+            let mut reason = format!("步骤 {step} 已超过 10 分钟无事件或输出，执行线程已离开，无法确认工作是否完成。");
+            if let Some(mut p) = record.paused_state.take().filter(|p| !remaining(p).is_empty() && !record.batches.is_empty()) {
+                reason.push_str("请核实进度后点“接手”。");
+                p.quota_wait = None;
+                p.pause_reason = PauseReason::StepFailed;
+                p.failure_reason.clone_from(&reason);
+                mobile::boundary(&mut record, p);
+            } else {
+                reason.push_str("没有可接续的步骤，请核实结果后重新派发。");
+                record.status = TaskStatus::Interrupted;
+                Batch::finish(&mut record, "interrupted");
+            }
+            record.current_step.clone_from(&reason);
+            record.updated_at = now_str();
+            record.logs.push(format!("[空运行自检] {reason}"));
+            let tid = record.task_id.clone();
+            let mut next = g.persisted.clone();
+            next.tasks[i] = record;
+            if let Some(s) = next.sessions.iter_mut().find(|s| s.id == sid) {
+                notice(s, &tid, reason.clone());
+            }
+            match config::save_state(&next) {
+                Ok(()) => g.persisted = next,
+                Err(e) => g.execution_notice(&sid, &tid, format!("{reason} 状态保存失败：{e}")),
+            }
+            changed.push(tid);
+        }
+        drop(g);
+        if !changed.is_empty() {
+            for tid in changed { self.flush_task_log_file(&tid); }
+            self.emit_snapshot();
+        }
+    }
+
     pub(super) fn execution_error(&self, sid: &str, tid: &str, reason: String) {
         let mut g = self.inner.lock().unwrap();
         g.execution_notice(sid, tid, reason);
@@ -479,6 +573,7 @@ impl AppController {
             Err(reason) => return self.pause_unavailable(p, reason),
         };
         let job = Job {
+            context_usage: Default::default(),
             origin,
             config,
             workdir,
@@ -534,7 +629,7 @@ impl AppController {
                 Ok(reply) => {
                     advance(p, &reply);
                     if p.task.mode == ExecutionMode::Loop {
-                        if !self.save_loop_reply(p, reply, &job.workdir)? {
+                        if !self.save_loop_reply(p, reply, &job)? {
                             return Ok(());
                         }
                         continue;
@@ -542,7 +637,7 @@ impl AppController {
                     if remaining(p).is_empty() {
                         return self.finish_job(&job, p, Some(reply), None).await;
                     }
-                    self.save_progress(p, reply)?;
+                    self.save_progress(p, reply, &job)?;
                 }
                 Err(fail) => return self.fail_job(&job, p, pos, fail).await,
             }
@@ -576,6 +671,58 @@ impl AppController {
         p: &PausedTaskState,
         pos: usize,
         first: bool,
+    ) -> Result<StepReply, StepFailure> {
+        let mut fail = match self.run_position_once(job, p, pos, first).await {
+            Err(f) if !f.interrupted && !f.preempted && f.quota_wait.is_none()
+                && agent::is_recoverable_step_error(&f.error) => f,
+            result => return result,
+        };
+        // The failed CLI is gone. Keep this session slot and retry only its
+        // unfinished step, once. Parallel peers can have committed meanwhile.
+        let step = &p.task.steps[pos];
+        let mut retry = p.clone();
+        retry.failed_step_pos = pos;
+        retry.failure_reason.clone_from(&fail.error);
+        retry.partial_progress_summary = extract_partial_progress_from_events(&fail.process_events);
+        let message = format!("步骤 {} 中断（{}），自动接续本步骤。", step.index, truncate_single_line(&fail.error, 160));
+        {
+            let mut g = self.inner.lock().unwrap();
+            let db = &g.persisted;
+            let Some(r) = db.tasks.iter().find(|r| r.task_id == p.task.task_id) else { return Err(fail) };
+            if r.batches.last().is_some_and(|b| b.control.pause)
+                || g.latest_local_gen.get(&p.session_id).copied().unwrap_or(0) != job.generation
+            {
+                fail.preempted = true;
+                return Err(fail);
+            }
+            if fail.agent != step.agent || !job.workdir.is_dir()
+                || !db.sessions.iter().any(|s| s.id == p.session_id && s.allowed_agents.contains(&step.agent))
+                || !remaining(r.paused_state.as_ref().unwrap_or(p)).contains(&pos)
+            {
+                return Err(fail);
+            }
+            if let Err(e) = commit(&mut g.persisted, p, None, |r, s| {
+                r.paused_state.get_or_insert_with(|| p.clone());
+                r.current_step.clone_from(&message);
+                r.logs.push(message.clone());
+                notice(s, &r.task_id, message);
+            }, config::save_state) {
+                fail.error.push_str(&format!("，未能保存恢复状态：{e}"));
+                return Err(fail);
+            }
+        }
+        self.emit_snapshot();
+        let mut result = self.run_position_once(job, &retry, pos, first).await;
+        if let Err(next) = &mut result {
+            if !next.interrupted && !next.preempted && next.quota_wait.is_none() {
+                next.error = format!("自动接续后仍失败：{}", next.error);
+            }
+        }
+        result
+    }
+
+    async fn run_position_once(
+        &self, job: &Job, p: &PausedTaskState, pos: usize, first: bool,
     ) -> Result<StepReply, StepFailure> {
         let task = &p.task;
         let step = &task.steps[pos];
@@ -630,7 +777,7 @@ impl AppController {
         };
         // All parallel members see the same conversation as of the common trigger.
         // The reviewer receives the committed execution explicitly, once, outside the history budget.
-        let history = if local
+        let history = if (local || step.role.is_some())
             && (task.mode == ExecutionMode::Loop
                 || task.mode == ExecutionMode::Parallel
                 || task.mode == ExecutionMode::Collab && review)
@@ -646,7 +793,7 @@ impl AppController {
             .completed_outputs
             .iter()
             .filter(|o| {
-                local
+                (local || step.role.is_some())
                     && serial
                     && o.step_index < step.index
                     && (task.mode != ExecutionMode::Loop
@@ -671,6 +818,7 @@ impl AppController {
             prior_review,
             Some(job.generation),
             local,
+            &job.context_usage,
         )
         .await
     }
@@ -679,9 +827,10 @@ impl AppController {
         &self,
         p: &mut PausedTaskState,
         reply: StepReply,
-        root: &Path,
+        job: &Job,
     ) -> Result<bool, String> {
         let review = reply.step.role == Some(StepRole::Review);
+        let index = reply.step.index;
         {
             let mut g = self.inner.lock().unwrap();
             if !g.owns_loop_attempt(p) {
@@ -691,7 +840,10 @@ impl AppController {
                 &mut g.persisted,
                 p,
                 Some(reply),
-                |r, s| loop_mode::reply(r, s, p.clone(), root),
+                |r, s| {
+                    job.attach_context(s, index);
+                    loop_mode::reply(r, s, p.clone(), &job.workdir)
+                },
                 config::save_state,
             )?;
             let r = g
@@ -712,11 +864,17 @@ impl AppController {
             return Ok(true);
         }
         // Let a stop, amendment or restart see the committed verdict before claiming more work.
-        let next = loop_mode::decide(
-            &mut self.inner.lock().unwrap().persisted,
-            p,
-            config::save_state,
-        )?;
+        let (next, pending) = {
+            let mut g = self.inner.lock().unwrap();
+            let next = loop_mode::decide(&mut g.persisted, p, config::save_state)?;
+            let pending = g.persisted.tasks.iter().find(|r|r.task_id == p.task.task_id)
+                .and_then(|r|r.pending_done.clone())
+                .filter(|mail|mail.dispatch_email_id.as_ref() == Some(&p.task.email_id));
+            (next,pending)
+        };
+        if let Some(mail) = pending {
+            self.spawn_done_sender(p.task.task_id.clone(), mail, None);
+        }
         self.emit_snapshot();
         if let Some(next) = next {
             *p = next;
@@ -726,14 +884,15 @@ impl AppController {
         }
     }
 
-    fn save_progress(&self, p: &PausedTaskState, reply: StepReply) -> Result<(), String> {
+    fn save_progress(&self, p: &PausedTaskState, reply: StepReply, job: &Job) -> Result<(), String> {
         let index = reply.step.index;
         let mut g = self.inner.lock().unwrap();
         commit(
             &mut g.persisted,
             p,
             Some(reply),
-            |r, _| {
+            |r, s| {
+                job.attach_context(s, index);
                 let next = &p.task.steps[p.failed_step_pos];
                 mobile::next_step(r, &p.task, next);
                 r.paused_state = Some(p.clone());
@@ -812,13 +971,13 @@ impl AppController {
                     if remaining(p).is_empty() {
                         return self.finish_job(job, p, Some(reply), None).await;
                     }
-                    self.save_progress(p, reply)?;
+                    self.save_progress(p, reply, job)?;
                 }
                 Err(fail) => errors.push((pos, fail)),
             }
         }
         let preempted = errors.iter().any(|(_, f)| f.preempted);
-        let interrupted = errors.iter().any(|(_, f)| f.interrupted);
+        let interrupted = errors.iter().all(|(_, f)| f.interrupted);
         if let Some((pos, mut fail)) = quota_recovery::parallel_failure(errors, &p.task.steps) {
             fail.interrupted = interrupted;
             fail.preempted = preempted && !interrupted;
@@ -863,7 +1022,8 @@ impl AppController {
             None,
             |r, s| {
                 mobile::boundary(r, p.clone());
-                r.current_step = format!("步骤 {} 失败，等待接手", p.task.steps[pos].index);
+                r.current_step = format!("步骤 {} 失败（{}），请核对进度后点“接手”",
+                    p.task.steps[pos].index, truncate_single_line(&fail.error, 100));
                 r.logs.push(format!("{}：{}", r.current_step, fail.error));
                 notice(s, &r.task_id, reason);
                 let msg = s.messages.last_mut().unwrap();
@@ -872,6 +1032,7 @@ impl AppController {
                 msg.is_status = false;
                 msg.process_events = fail.process_events;
                 msg.process_duration_secs = fail.duration_secs;
+                job.attach_context(s, p.task.steps[pos].index);
             },
             config::save_state,
         )?;
@@ -929,6 +1090,7 @@ impl AppController {
                     }
                     m.process_events = f.process_events;
                     m.process_duration_secs = f.duration_secs;
+                    job.attach_context(s, step);
                 }
                 if pause {
                     let mut checkpoint = p.clone();
@@ -969,7 +1131,15 @@ impl AppController {
         failure: Option<StepFailure>,
     ) -> Result<(), String> {
         let interrupted = failure.is_some();
-        let delivery = self.prepare_delivery(job, p, interrupted).await;
+        let review = if p.task.mode == ExecutionMode::Collab && !interrupted {
+            p.completed_outputs.iter().rev().find(|o| o.is_review_step)
+                .map(|o| collaboration::verdict(&o.output))
+        } else {
+            None
+        };
+        let unclear = review.as_ref().filter(|d| d.verdict == "未明确");
+        let delivery = if unclear.is_some() { Delivery::Local }
+            else { self.prepare_delivery(job, p, interrupted).await };
         let index = reply.as_ref().map(|v| v.step.index);
         let mut pending = None;
         let mut g = self.inner.lock().unwrap();
@@ -978,10 +1148,9 @@ impl AppController {
             p,
             reply,
             |r, s| {
-                if !interrupted
-                    && p.task.mode == ExecutionMode::Collab
-                    && collaboration::pending_review(r, s, p)
-                {
+                if let Some(step) = index { job.attach_context(s, step); }
+                if let Some(decision) = unclear {
+                    collaboration::pause_unclear(r, p, &decision.reason);
                     return;
                 }
                 r.paused_state = None;
@@ -1021,6 +1190,7 @@ impl AppController {
                     }
                     m.process_events = f.process_events;
                     m.process_duration_secs = f.duration_secs;
+                    job.attach_context(s, p.task.steps[p.failed_step_pos].index);
                 }
                 match delivery {
                     Delivery::Local => Batch::finish(
@@ -1038,6 +1208,9 @@ impl AppController {
                         r.current_step = "正在发送 DONE 邮件".into();
                         pending = Some(mail);
                     }
+                }
+                if let Some(decision) = review.as_ref().filter(|_| pending.is_none()) {
+                    r.current_step = format!("已完成（审查{}）", decision.verdict);
                 }
             },
             config::save_state,
@@ -1077,26 +1250,15 @@ impl AppController {
         let outputs = &p.completed_outputs;
         let all_events = &p.collected_events;
         let mut notes = p.notes.clone();
-        let (mut review_conclusion, has_review_step) = resolve_done_review_conclusion(outputs);
-        let legacy_tuples = outputs
-            .iter()
-            .map(|o| (o.step_index, o.agent, o.output.clone()))
-            .collect::<Vec<_>>();
-        let artifact_location = extract_artifact_location(&legacy_tuples, workdir);
         let mut summary = summarize_outputs_preserving_review(task, outputs);
-        let bundle = if interrupted {
+        if interrupted {
             let step = task.steps[p.failed_step_pos].index;
             let agent = p.failed_agent.display_name();
             let reason = format!("步骤 {step}（{agent}）已被用户中断");
-            summary = if outputs.is_empty() {
-                reason
-            } else {
-                format!("{summary} | {reason}")
-            };
-            if !has_review_step {
-                review_conclusion = "未执行（用户中断）";
-            }
+            summary = if outputs.is_empty() { reason } else { format!("{summary} | {reason}") };
             notes.push(format!("用户中断（用户打断了步骤 {step} - {agent}）"));
+        }
+        let bundle = if interrupted && (task.mode != ExecutionMode::Parallel || outputs.is_empty()) {
             done_bundle::DoneBundleResult {
                 attachments: vec![],
                 attachments_line: "无".into(),
@@ -1123,7 +1285,7 @@ impl AppController {
                     });
                     let mut selected_paths = review_paths(&outputs, &workdir, phone);
 
-                    if selected_paths.is_empty() && allowed_agents.contains(&AgentKind::Gpt) {
+                    if !interrupted && selected_paths.is_empty() && allowed_agents.contains(&AgentKind::Gpt) {
                         let ws_files = done_bundle::list_workspace_files_for_review(&workdir, 120);
                         if !ws_files.is_empty() {
                             let (eff, model) = router::resolve_effort_and_model(
@@ -1232,47 +1394,116 @@ impl AppController {
                 }
             }
         };
-        notes.extend(bundle.notes);
-        if let Some(att_note) = format_dispatch_attachments_done_note(task) {
-            notes.insert(0, att_note);
-        }
-        if let Some(note) = &p.project_note {
-            notes.insert(0, note.clone());
-        }
-        notes.insert(
-            0,
-            format!("会话：{}", self.get_session_title(&p.session_id)),
-        );
-        let body = format_done_body(
-            &task_id,
-            &summary,
-            &artifact_location,
-            review_conclusion,
-            &bundle.attachments_line,
-            &bundle.omitted_files,
-            &notes.join("；"),
-        );
-        let mut mail = PendingDoneEmail {
-            reply_to: task.reply_to.clone(),
-            subject: format_done_subject(&task_id),
-            body,
-            summary,
-            review_conclusion: review_conclusion.to_string(),
-            has_gpt_review: has_review_step,
-            session_id: Some(p.session_id.clone()),
-            attachments: bundle.attachments,
-            final_status: Some(if interrupted {
-                TaskStatus::Interrupted
-            } else {
-                TaskStatus::Completed
-            }),
-            message_id: Some(dispatch_done_message_id(task)),
-            permanent_failure: false,
-            dispatch_email_id: Some(task.email_id.clone()),
-        };
-        archive(&mut mail);
-        Delivery::Mail(mail)
+        let title = self.inner.lock().unwrap().persisted.tasks.iter()
+            .find(|r|r.task_id == task_id).and_then(|r|r.batches.last())
+            .and_then(|b|b.mail_title.clone());
+        Delivery::Mail(build_pending(p, workdir, &self.get_session_title(&p.session_id),
+            title.as_deref(), summary, notes, bundle, interrupted, None))
     }
+}
+
+pub(super) fn build_pending(
+    p: &PausedTaskState, workdir: &Path, session: &str, title: Option<&str>,
+    summary: String, mut notes: Vec<String>, bundle: done_bundle::DoneBundleResult,
+    interrupted: bool, verdict: Option<&str>,
+) -> PendingDoneEmail {
+    let task = &p.task;
+    let task_id = &task.task_id;
+    let outputs = &p.completed_outputs;
+    let (conclusion, has_review_step) = resolve_done_review_conclusion(outputs);
+    let review_conclusion = verdict.unwrap_or_else(|| {
+        if interrupted && !has_review_step {
+            "未执行（用户中断）"
+        } else if task.mode == ExecutionMode::Collab && has_review_step {
+            collaboration::verdict(&outputs.iter().rev().find(|o|o.is_review_step).unwrap().output).verdict
+        } else {
+            conclusion
+        }
+    });
+    let tuples = outputs.iter().map(|o| (o.step_index, o.agent, o.output.clone())).collect::<Vec<_>>();
+    let artifact_location = extract_artifact_location(&tuples, workdir);
+    notes.extend(bundle.notes);
+    if let Some(att_note) = format_dispatch_attachments_done_note(task) {
+        notes.insert(0, att_note);
+    }
+    if let Some(note) = &p.project_note {
+        notes.insert(0, note.clone());
+    }
+    notes.insert(
+        0,
+        format!("会话：{}", session),
+    );
+    let body = format_done_body(
+        &task_id,
+        &summary,
+        &artifact_location,
+        review_conclusion,
+        &bundle.attachments_line,
+        &bundle.omitted_files,
+        &notes.join("；"),
+    );
+    let mut mail = PendingDoneEmail {
+        reply_to: task.reply_to.clone(),
+        subject: title.map_or_else(||format_done_subject(&task_id),
+            |title| format!("[HARNESS] {task_id} {title} DONE")),
+        body,
+        summary,
+        review_conclusion: review_conclusion.to_string(),
+        has_gpt_review: has_review_step,
+        session_id: Some(p.session_id.clone()),
+        attachments: bundle.attachments,
+        final_status: Some(if interrupted {
+            TaskStatus::Interrupted
+        } else {
+            TaskStatus::Completed
+        }),
+        message_id: Some(dispatch_done_message_id(task)),
+        permanent_failure: false,
+        dispatch_email_id: Some(task.email_id.clone()),
+    };
+    archive(&mut mail);
+    mail
+}
+
+#[test]
+fn archive_review_zip_from_cache_and_across_volumes() {
+    let mut paused = super::overhaul_tests::paused_record().paused_state.unwrap();
+    let sid = format!("archive-{}", next_attachment_id());
+    paused.session_id = sid.clone();
+    let upload = AttachmentUpload {
+        file_name: "example.txt".into(), mime_type: "text/plain".into(), data_base64: "YWJj".into(),
+    };
+    let file = save_uploaded_attachments(&sid, &[upload]).unwrap().remove(0);
+    let input = validate_attachment_path(&file.file_path).unwrap();
+    assert_eq!(fs::read(&input).unwrap(), b"abc");
+    let session = config::session_attachments_dir(&sid);
+    let returns = session.join("returns");
+    assert!(config::contains_attachment(&input, Some(&sid)));
+    assert!(!config::contains_attachment(&input, Some("another-session")));
+    // On a split installation TEMP and the configured attachment root are on different volumes.
+    for dir in [done_bundle::done_bundles_dir(), std::env::temp_dir()] {
+        let bundle = done_bundle::prepare_done_attachments_with_limits(
+            &sid, std::slice::from_ref(&file.file_path), &session, &dir, 0, 0, 1024 * 1024,
+        );
+        assert!(bundle.attachments[0].is_temp);
+        let source = dir.join(format!("{sid}_review.zip"));
+        let bytes = fs::read(&source).unwrap();
+        let mail = build_pending(&paused, &session, "test", None, String::new(), vec![], bundle, false, None);
+        let saved = &mail.attachments[0];
+        assert!(!saved.is_temp && !source.exists());
+        let dest = Path::new(&saved.file_path);
+        assert_eq!(dest.parent(), Some(returns.as_path()));
+        assert_eq!(dest.extension().unwrap(), "zip");
+        let path = validate_attachment_path(&saved.file_path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap().len(), 1);
+        println!("input={} source={} archived={} bytes={} source_removed=true",
+            file.file_path, source.display(), path.display(), bytes.len());
+        fs::remove_file(dest).unwrap();
+    }
+    fs::remove_file(input).unwrap();
+    fs::remove_dir(returns).unwrap();
+    fs::remove_dir(session).unwrap();
 }
 
 #[test]
@@ -1309,6 +1540,49 @@ fn local_prompt_and_handoff_only_include_the_users_identifiers() {
 }
 
 #[test]
+fn resident_usage_survives_isolated_reply_reload_and_invalidates_on_new_attempt() {
+    use serde_json::json;
+    let mut record = super::overhaul_tests::paused_record();
+    let p = record.paused_state.take().unwrap();
+    let mut session: Session = serde_json::from_value(json!({
+        "id":"session","title":"test","allowed_agents":["Gpt","Gemini"],"created_at":"a","updated_at":"b"
+    })).unwrap();
+    let job = Job {
+        context_usage: Default::default(), config: Default::default(), workdir: Default::default(),
+        allowed: AgentKind::all(), origin: Origin::LocalOnly, trigger: None, auto_resume:false, generation:0,
+    };
+    for (isolated, sid, used) in [(false, "native", 20000), (true, "review", 89000)] {
+        let mut step = p.task.steps[0].clone();
+        step.agent = AgentKind::Gemini;
+        let mut window = stream_parser::AcpWindow::default();
+        window.update(&json!({"used":used,"size":100000}));
+        let mut reading = window.finish(sid,&json!({"id":4,"result":{"stopReason":"end_turn"}}));
+        reading.isolated = isolated;
+        job.context_usage.lock().unwrap().insert(step.index, reading);
+        let reply = StepReply {
+            step:step.clone(), elapsed:1, attachments:vec![], reported:None, acp_effort:None, save_native:!isolated,
+            result:agent::AgentRunResult {
+                has_final_reply:true, output:"reply".into(), used_fallback_model:false, notes:vec![],
+                native_session_id:Some(AgentNativeSession {session_id:sid.into(),..Default::default()}),
+                resumed_native_session:false, process_events:vec![],
+            }
+        };
+        reply.append(&mut record,&mut session,&p);
+        job.attach_context(&mut session, step.index);
+        session = serde_json::from_value(json!(session)).unwrap();
+        let summary = SessionSummary::new(&session,0,0,0);
+        assert_eq!(summary.context_usage["Gemini"].used_tokens,Some(20000));
+        assert_eq!(session.native_sessions["Gemini"].session_id,"native");
+        let meta = session.messages.last().unwrap().turn_meta.as_ref().unwrap();
+        assert_eq!(meta.context_usage.as_ref().unwrap().used_tokens, Some(used));
+        assert_eq!(meta.context_usage.as_ref().unwrap().isolated, isolated);
+    }
+    session.invalidate_context(AgentKind::Gemini);
+    assert!(SessionSummary::new(&session,0,0,0).context_usage.is_empty());
+    assert_eq!(session.messages[1].turn_meta.as_ref().unwrap().context_usage.as_ref().unwrap().used_tokens,Some(89000));
+}
+
+#[test]
 fn failed_reply_save_rolls_back_history_index_native_and_checkpoint() {
     use serde_json::json;
     let mut r = super::overhaul_tests::paused_record();
@@ -1324,7 +1598,7 @@ fn failed_reply_save_rolls_back_history_index_native_and_checkpoint() {
     let reply=StepReply{
         step:p.task.steps[0].clone(),elapsed:5,reported:Some("model".into()),acp_effort:None,attachments:vec![],save_native:true,
         result:agent::AgentRunResult{has_final_reply:true,output:"written".into(),used_fallback_model:false,notes:vec![],
-            native_session_id:Some("native".into()),resumed_native_session:false,
+            native_session_id:Some(AgentNativeSession { session_id:"native".into(), ..Default::default() }),resumed_native_session:false,
             process_events:vec![serde_json::from_value(json!({"id":"e","kind":"Thinking","status":"Running","timestamp":"t","title":"核对"})).unwrap()]}
     };
     advance(&mut p, &reply);
@@ -1344,6 +1618,7 @@ fn failed_reply_save_rolls_back_history_index_native_and_checkpoint() {
             let session = &next.sessions[0];
             let m = &session.messages[0];
             assert_eq!(m.content, "written");
+            assert_eq!(m.turn_meta.as_ref().unwrap().reported_model.as_deref(), Some("model"));
             assert_eq!(m.process_events[0].seq, Some(1));
             assert_eq!(json!(r.batches[0])["steps"][0]["reply"], m.id);
             assert_eq!(

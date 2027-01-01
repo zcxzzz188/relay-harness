@@ -15,10 +15,13 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import app.tauri.plugin.JSObject
 import org.json.JSONObject
+import java.util.ArrayDeque
 
 private const val CHANNEL = "tasks"
 private const val JOB = 301
 private const val ALERT_LIMIT = 64
+private const val OPEN_TASK = "com.harness.mobile.OPEN_TASK"
+private val clicks = ArrayDeque<AlertTarget>()
 private val labels = mapOf(
     "completed" to "任务完成", "failed" to "任务失败", "partial" to "部分步骤失败",
     "interrupted" to "任务中断", "approval" to "需要审批", "takeover" to "等待接手",
@@ -34,9 +37,11 @@ internal fun alertText(kind: String, title: String?, body: String?): Pair<String
         "rejected" -> "尚未执行，请打开对话补充信息。"
         "delivery" -> "回信失败，请检查邮箱设置。"
         "interrupted" -> "已停止，点按查看进度。"
+        "failed" -> "执行失败，请打开对话查看原因和日志。"
+        "partial" -> "部分步骤失败，请查看结果和日志。"
         else -> "请打开对话查看结果和日志。"
     }
-    return (name + " · " + labels[kind]) to detail
+    return name to detail
 }
 
 internal fun canNotify(api: Int, permission: Boolean, app: Boolean, channel: Boolean) =
@@ -93,6 +98,76 @@ internal fun alertAction(action: String, id: String?, source: String?, scope: St
     return target
 }
 
+internal data class AlertPause(val batch: String, val step: Int, val revision: String)
+
+internal data class AlertTarget(
+    val id: String, val scope: String, val kind: String, val token: String,
+    val pause: AlertPause? = null, val request: String? = null, val message: String? = null,
+    val legacy: Boolean = false
+) {
+    val complete get() = !legacy && scope.isNotBlank() && token.isNotBlank() && kind in labels && when (kind) {
+        "takeover" -> pause != null && pause.step > 0 && pause.batch.matches(hex) && pause.revision.matches(hex)
+            && request == null && message == null
+        "approval" -> !request.isNullOrBlank() && pause == null && message == null
+        else -> !message.isNullOrBlank() && pause == null && request == null
+    }
+
+    fun matches(latest: AlertTarget?) = complete && this == latest
+
+    fun json(): JSONObject = JSONObject().put("id", id).put("scope", scope).put("kind", kind)
+        .put("token", token).put("legacy", !complete).put("request", request).put("message", message)
+        .put("pause", pause?.let { JSONObject().put("batch", it.batch).put("step", it.step).put("revision", it.revision) })
+
+    fun intent(base: Intent): Intent {
+        val uri = Uri.Builder().scheme("harness-task").authority(scope).appendPath(id)
+            .appendQueryParameter("v", "2").appendQueryParameter("kind", kind).appendQueryParameter("token", token)
+        pause?.let { uri.appendQueryParameter("batch", it.batch).appendQueryParameter("step", it.step.toString())
+            .appendQueryParameter("rev", it.revision) }
+        request?.let { uri.appendQueryParameter("req", it) }
+        message?.let { uri.appendQueryParameter("msg", it) }
+        if (!complete) uri.appendQueryParameter("legacy", "1")
+        return base.setAction(OPEN_TASK)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .setData(uri.build()).putExtra("alert", id).putExtra("scope", scope).putExtra("target", json().toString())
+    }
+
+    companion object {
+        private val hex = Regex("[0-9a-f]{64}")
+        private fun JSONObject.text(key: String) = optString(key).takeUnless { isNull(key) || it.isBlank() }
+
+        fun fromJson(data: JSONObject) = AlertTarget(data.optString("id"), data.optString("scope"),
+            data.optString("kind"), data.optString("token"),
+            data.optJSONObject("pause")?.let { AlertPause(it.optString("batch"), it.optInt("step"), it.optString("revision")) },
+            data.text("request"), data.text("message"), data.optBoolean("legacy"))
+
+        fun fromMeta(scope: String, event: String, data: JSONObject?): AlertTarget {
+            val (id, kind, token) = event.split('/')
+            val pause = if (kind == "takeover" && data != null)
+                AlertPause(data.optString("b"), data.optInt("s"), data.optString("r")) else null
+            return AlertTarget(id, scope, kind, token, pause, data?.text("q"), data?.text("m"), data == null)
+        }
+
+        fun parseClick(intent: Intent): AlertTarget? {
+            val uri = intent.data?.takeIf { it.scheme == "harness-task" && it.isHierarchical }
+            if (intent.action != OPEN_TASK && uri == null) return null
+            val id = (uri?.lastPathSegment ?: intent.getStringExtra("alert"))?.takeIf { it.matches(hex) } ?: "legacy"
+            val source = uri?.host ?: intent.getStringExtra("scope").orEmpty()
+            val legacy = AlertTarget(id, source, "", "", legacy = true)
+            if (id == "legacy" || uri == null || uri.host != source || uri.pathSegments != listOf(id) ||
+                uri.getQueryParameter("v") != "2" || uri.getQueryParameter("legacy") != null ||
+                uri.queryParameterNames.any { uri.getQueryParameters(it).size != 1 }) return legacy
+            val kind = uri.getQueryParameter("kind").orEmpty()
+            if (kind != "takeover" && uri.queryParameterNames.any { it in listOf("batch", "step", "rev") }) return legacy
+            val pause = if (kind == "takeover") AlertPause(uri.getQueryParameter("batch").orEmpty(),
+                uri.getQueryParameter("step")?.toIntOrNull() ?: 0, uri.getQueryParameter("rev").orEmpty()) else null
+            val target = AlertTarget(id, source, kind, uri.getQueryParameter("token").orEmpty(), pause,
+                uri.getQueryParameter("req"), uri.getQueryParameter("msg"))
+            val extra = intent.getStringExtra("target")?.let { runCatching { fromJson(JSONObject(it)) }.getOrNull() }
+            return if (target.matches(extra)) target else legacy
+        }
+    }
+}
+
 // Called on the main thread, including JobService results.
 internal class TaskAlerts(private val context: Context) {
     private val prefs = context.getSharedPreferences("task-alerts", Context.MODE_PRIVATE)
@@ -123,32 +198,35 @@ internal class TaskAlerts(private val context: Context) {
 
     fun reset() {
         clear(unread)
-        prefs.edit().remove("scope").remove("seen").remove("recent").apply()
+        prefs.edit().remove("scope").remove("seen").remove("recent").remove("targets").apply()
         cancelJob()
     }
 
-    fun status(intent: Intent?): JSObject {
-        if (enabled && !allowed()) enable(false)
-        val uri = intent?.data?.takeIf { it.scheme == "harness-task" }
-        val id = intent?.getStringExtra("alert") ?: uri?.lastPathSegment
-        val source = intent?.getStringExtra("scope") ?: uri?.host
-        // A background sync may already have removed a clicked notification from unread.
-        val target = openTarget(id, source, scope,
-            id != null || uri != null || intent?.action == "com.harness.mobile.OPEN_TASK")
-        if (target != null) {
-            intent?.removeExtra("alert")
-            intent?.data = null
-            intent?.action = Intent.ACTION_MAIN
+    companion object {
+        fun enqueue(intent: Intent): Boolean {
+            val target = AlertTarget.parseClick(intent) ?: return false
+            if (clicks.size >= ALERT_LIMIT) return false
+            clicks.addLast(target)
+            intent.removeExtra("target")
+            intent.removeExtra("alert")
+            intent.data = null
+            intent.action = Intent.ACTION_MAIN
+            return true
         }
+    }
+
+    fun status(take: Boolean = false): JSObject {
+        if (enabled && !allowed()) enable(false)
+        val target = if (take) clicks.pollFirst() else null
         return JSObject().apply {
             put("enabled", enabled)
             put("allowed", allowed())
             put("count", unread.size)
             put("unread", org.json.JSONArray(unread))
             put("scope", scope)
-            if (target != null) {
-                put("target", target)
-            }
+            put("more", clicks.isNotEmpty())
+            if (target != null) put("target", if (openTarget(target.id, target.scope, scope, true) == target.id)
+                target.json() else target.copy(id = "legacy", legacy = true).json())
         }
     }
 
@@ -158,8 +236,11 @@ internal class TaskAlerts(private val context: Context) {
         prefs.edit().putStringSet("unread", unread - ids).apply()
     }
 
-    fun read(instance: String, id: String) {
-        alertAction("read", id, instance, scope, unread, ::clear)
+    private fun targets() = JSONObject(prefs.getString("targets", "{}") ?: "{}")
+
+    fun read(receipt: AlertTarget) {
+        val latest = targets().optJSONObject(receipt.id)?.let { AlertTarget.fromJson(it) }
+        if (receipt.matches(latest)) alertAction("read", receipt.id, receipt.scope, scope, unread, ::clear)
     }
 
     fun sync(meta: JSONObject) {
@@ -185,14 +266,22 @@ internal class TaskAlerts(private val context: Context) {
         val known = previous.orEmpty() + recent
         clear(unread - remainingAlerts(unread, current, known, rows.length(), ignored))
         val pending = unread.toMutableSet()
+        // The popup key intentionally excludes the revision. Update the evidence even
+        // when an automatic quota refresh changes the card without a new popup.
+        val saved = targets()
+        val byEvent = current.associateWith { event ->
+            val id = event.substringBefore('/')
+            AlertTarget.fromMeta(instance, event, meta.optJSONObject("alert_targets")?.optJSONObject(id))
+                .also { saved.put(id, it.json()) }
+        }
+        val keep = pending + byEvent.values.map { it.id }
+        saved.keys().asSequence().toList().filter { it !in keep || it in ignored }.forEach { saved.remove(it) }
         for (event in newAlerts(if (previous == null) null else known, current, enabled)) {
-            val (id, kind) = event.split('/')
-            val intent = Intent(context, MainActivity::class.java)
-                .setAction("com.harness.mobile.OPEN_TASK")
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .setData(Uri.parse("harness-task://$instance/$id"))
-                .putExtra("alert", id).putExtra("scope", instance)
-            val click = PendingIntent.getActivity(context, 0, intent,
+            val target = byEvent.getValue(event)
+            val id = target.id
+            val kind = target.kind
+            val intent = target.intent(Intent(context, MainActivity::class.java))
+            val click = PendingIntent.getActivity(context, intent.dataString.hashCode(), intent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val (title, body) = alertText(kind, meta.optJSONObject("alert_titles")?.optString(id),
                 meta.optJSONObject("alert_bodies")?.optString(id))
@@ -214,7 +303,7 @@ internal class TaskAlerts(private val context: Context) {
         }
         val displaced = displacedAlerts(known, current, pending)
         prefs.edit().putString("scope", instance).putStringSet("seen", current).putStringSet("recent", displaced)
-            .putStringSet("unread", pending).apply()
+            .putString("targets", saved.toString()).putStringSet("unread", pending).apply()
     }
 
     fun schedule() {

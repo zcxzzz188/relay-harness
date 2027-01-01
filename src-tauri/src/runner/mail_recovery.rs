@@ -32,6 +32,7 @@ pub(super) fn reserve(
     task: DispatchTask,
     content: String,
     note: Option<String>,
+    request: Option<&dispatch_fallback::MailExecutionRequest>,
     save: impl FnOnce(&PersistedState) -> Result<(), String>,
 ) -> Result<PausedTaskState, String> {
     let mut next = persisted.clone();
@@ -52,8 +53,14 @@ pub(super) fn reserve(
     b.control.step = first.index;
     b.control.root = Some(root);
     b.control.admission = normalize_allowed_agents(Some(s.allowed_agents.clone()));
-    let p = mobile::checkpoint(task, s, &id, note);
+    b.mail_sender = request.map(|req| req.sender.clone()).filter(|v| !v.is_empty());
+    b.mail_title = request.and_then(|req| req.title.clone());
+    let mut p = mobile::checkpoint(task, s, &id, note);
     record.batches.push(b);
+    if p.task.mode == ExecutionMode::Loop {
+        let rounds = request.and_then(|req| req.max_rounds).ok_or("缺少循环轮数")?;
+        loop_mode::initialize(&mut record, &mut p, rounds);
+    }
     record.paused_state = Some(p.clone());
     s.updated_at = record.updated_at.clone();
     s.messages.push(ChatMessage {
@@ -81,7 +88,7 @@ pub(super) fn claim(
     persisted: &mut PersistedState,
     p: &PausedTaskState,
     save: impl FnOnce(&PersistedState) -> Result<(), String>,
-) -> Result<Option<Vec<AgentKind>>, String> {
+) -> Result<Option<(PausedTaskState, Vec<AgentKind>)>, String> {
     let mut next = persisted.clone();
     let db = &mut next;
     let sid = &p.session_id;
@@ -121,12 +128,17 @@ pub(super) fn claim(
         return Ok(None);
     };
     msg.is_queued = false;
-    execution::start(r, p);
-    // The initial mail command has no completed step to recover yet.
-    r.paused_state = None;
+    let mut claimed = r.paused_state.take().unwrap();
+    if r.loop_state.is_some() {
+        loop_mode::resume(r, &mut claimed);
+    }
+    execution::start(r, &claimed);
+    if r.loop_state.is_none() {
+        r.paused_state = None;
+    }
     save(db)?;
     *persisted = next;
-    Ok(Some(allowed))
+    Ok(Some((claimed, allowed)))
 }
 
 pub(super) fn queued(db: &PersistedState) -> Vec<PausedTaskState> {
@@ -323,7 +335,7 @@ impl AppController {
                 }
                 claim(&mut g.persisted, &p, config::save_state)
             };
-            let allowed = match result {
+            let (p, allowed) = match result {
                 Ok(Some(a)) => a,
                 other => {
                     if let Err(e) = other {
@@ -378,7 +390,7 @@ pub(super) mod tests {
         .0;
         let hold = c.session_locks.try_acquire(&sid).unwrap();
         c.enqueue_task(task).unwrap();
-        let raw="From: dispatch-test@example.invalid\r\nSubject: Re: T905\r\nMessage-ID: <last>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n发送方式：排队\n步骤：1. GPT：失败跟进不得执行";
+        let raw="From: dispatch-test@example.invalid\r\nSubject: [HARNESS] T905 DISPATCH\r\nIn-Reply-To: <T905@example.invalid>\r\nMessage-ID: <last>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n发送方式：排队\n步骤：1. GPT：失败跟进不得执行";
         let mut inbox = mail::PollOutcome::default();
         c.inner
             .lock()
@@ -390,11 +402,12 @@ pub(super) mod tests {
         let mail::RoutedDispatchEmail::Incoming(source) = route.clone() else {
             panic!()
         };
+        let states = mail_states(&c.inner.lock().unwrap(), &source);
         let effect = tauri::async_runtime::block_on(
             dispatch_fallback::MailDispatchCoordinator::interpret(
                 route,
                 None,
-                &[],
+                &states,
                 "test",
                 dispatch_fallback::SemanticMode::Online,
                 |_, _| async {
@@ -519,6 +532,7 @@ pub(super) mod tests {
             task.clone(),
             "test".into(),
             None,
+            None,
             |_| Err("disk".into())
         )
         .is_err());
@@ -533,6 +547,7 @@ pub(super) mod tests {
             r,
             task,
             "test".into(),
+            None,
             None,
             |_| Ok(()),
         )
@@ -840,6 +855,19 @@ pub(super) mod tests {
             "harness.config.json",
             "harness.state.json",
             "harness.state.lock",
+            "logs/T918.log", "done_sent/T918.json",
+            "logs/T919.log", "done_sent/T919.json",
+            "logs/T920.log", "done_sent/T920.json",
+            "logs/T921.log", "done_sent/T921.json",
+            "logs/T922.log", "done_sent/T922.json",
+            "logs/T923.log", "done_sent/T923.json",
+            "logs/T924.log", "done_sent/T924.json",
+            "logs/T925.log", "done_sent/T925.json",
+            "logs/T926.log", "done_sent/T926.json",
+            "logs/T927.log", "done_sent/T927.json",
+            "logs/T928.log", "done_sent/T928.json",
+            "logs/T929.log", "done_sent/T929.json",
+            "logs/T930.log", "done_sent/T930.json",
             "logs/T909.log", "done_sent/T909.json",
             "logs/T910.log", "done_sent/T910.json",
             "logs/T911.log", "done_sent/T911.json",

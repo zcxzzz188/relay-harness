@@ -52,7 +52,36 @@ async fn notification_tasks(controller: State<'_, AppController>) -> Result<Vec<
 }
 
 #[tauri::command]
-fn take_notification_target() -> Option<String> {
+async fn get_task_alert(controller: State<'_, AppController>, id: String, rejected_message: Option<String>) -> Result<serde_json::Value, String> {
+    let inner = controller.inner.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = inner.lock().map_err(|_| "任务状态不可用".to_string())?;
+        Ok(crate::mobile_access::tasks::lookup_task_alert(&state, &id, rejected_message.as_deref()))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NotificationActivation {
+    pub id: String,
+    pub kind: Option<String>,
+    pub token: Option<String>,
+    pub pause: Option<models::PauseTarget>,
+    pub request: Option<String>,
+    pub message: Option<String>,
+    #[serde(default)]
+    pub legacy: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct ToastItem {
+    #[serde(flatten)]
+    pub target: NotificationActivation,
+    pub title: String,
+    pub body: String,
+}
+
+#[tauri::command]
+fn take_notification_target() -> Option<NotificationActivation> {
     #[cfg(windows)]
     return crate::notifications::take_target();
     #[cfg(not(windows))]
@@ -60,7 +89,7 @@ fn take_notification_target() -> Option<String> {
 }
 
 #[tauri::command]
-fn task_notifications(window: tauri::WebviewWindow, count: usize, show: Vec<(String, String, String)>, clear: Vec<String>) -> Result<(), String> {
+fn task_notifications(window: tauri::WebviewWindow, count: usize, show: Vec<ToastItem>, clear: Vec<String>) -> Result<(), String> {
     #[cfg(windows)]
     return crate::notifications::update(window, count, show, clear);
     #[cfg(not(windows))]
@@ -364,7 +393,7 @@ fn save_model_settings(
 
 pub fn run() {
     #[cfg(windows)]
-    if crate::notifications::forward_activation() { return; }
+    let std::ops::ControlFlow::Continue(pipe) = crate::notifications::forward_activation() else { return };
     std::panic::set_hook(Box::new(|info| {
         let log_path = config::resolve_data_dir().join("harness_panic.log");
         let msg = format!(
@@ -384,7 +413,7 @@ pub fn run() {
 
     let builder = tauri::Builder::<tauri::Wry>::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .setup(|app| {
+        .setup(move |app| {
             let controller = AppController::new(app.handle().clone());
             app.manage(crate::mobile_access::MobileAccess::init(&controller));
             if controller.require_task_writer().is_ok() {
@@ -397,7 +426,7 @@ pub fn run() {
             app.manage(controller);
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(windows)]
-                crate::notifications::listen(window.clone());
+                crate::notifications::listen(window.clone(), pipe);
                 let _ = window.show();
                 let _ = window.set_focus();
             }
@@ -407,6 +436,7 @@ pub fn run() {
             network_restored,
             check_desktop_update,
             notification_tasks,
+            get_task_alert,
             take_notification_target,
             task_notifications,
             crate::mobile_access::mobile_access,

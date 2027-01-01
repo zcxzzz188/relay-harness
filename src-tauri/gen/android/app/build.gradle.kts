@@ -14,10 +14,51 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// Wry regenerates this client from its own Kotlin template. Compile the app's
+// version without changing Cargo's input or the rest of the WebView callbacks.
+val wryClient = file("src/main/java/com/harness/mobile/generated/RustWebChromeClient.kt")
+val clientSources = layout.buildDirectory.dir("generated/source/webChrome")
+val generateWebChromeClient = tasks.register("generateWebChromeClient") {
+    mustRunAfter(tasks.matching { it.name.startsWith("rustBuild") })
+    inputs.file(wryClient)
+    outputs.dir(clientSources)
+    doLast {
+        val source = wryClient.readText().replace("\r\n", "\n")
+        val start = source.lastIndexOf("  /**", source.indexOf("  override fun onJsAlert("))
+        val end = source.indexOf("  /**", source.indexOf("  override fun onJsPrompt("))
+        val client = source.replaceRange(start, end, """
+  override fun onJsAlert(view: WebView, url: String, message: String, result: JsResult): Boolean {
+    result.confirm()
+    return true
+  }
+
+  override fun onJsConfirm(view: WebView, url: String, message: String, result: JsResult): Boolean {
+    result.cancel()
+    return true
+  }
+
+  override fun onJsPrompt(view: WebView, url: String, message: String, defaultValue: String?, result: JsPromptResult): Boolean {
+    result.cancel()
+    return true
+  }
+
+""").replace("import android.app.AlertDialog\n", "")
+            .replace("import android.content.DialogInterface\n", "")
+            .replace("import android.widget.EditText\n", "")
+        clientSources.get().file(wryClient.name).asFile.writeText(client)
+    }
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    dependsOn(generateWebChromeClient)
+    exclude("**/generated/RustWebChromeClient.kt")
+}
+
 android {
     compileSdk = 37
     namespace = "com.harness.mobile"
     sourceSets.getByName("main").res.srcDir("../../../icons/android")
+    sourceSets.getByName("main").java.srcDir(clientSources.get().asFile)
     defaultConfig {
         applicationId = "com.harness.mobile"
         minSdk = 24

@@ -2,6 +2,34 @@ import type { AgentCapability, AgentKind, AgentModelSelection } from "./types";
 
 type Selections = Record<string, AgentModelSelection>;
 export const PROTOCOL_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export function friendlyModel(model: string) {
+  return model.trim().replace(/^(?:gpt|gemini)-(?=\d)/i, "").split("-")
+    .map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+}
+
+export function modelRows(models: string[], saved = "", chosen = "") {
+  const rows = new Map<string, string>();
+  for (const raw of [saved, chosen, ...models]) {
+    const value = raw.trim();
+    const key = friendlyModel(value).toLowerCase();
+    if (key && !rows.has(key)) rows.set(key, value);
+  }
+  const current: string[] = [], legacy: string[] = [];
+  for (const model of rows.values()) {
+    const version = /^(gpt|gemini)-(\d+)\b/i.exec(model);
+    const old = version && Number(version[2]) < (version[1].toLowerCase() === "gpt" ? 6 : 4);
+    (old ? legacy : current).push(model);
+  }
+  return {current, legacy};
+}
+
+export function effortLabel(value: string) {
+  const names: Record<string, string> = {
+    none: "关闭", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高", ultra: "极限",
+  };
+  return names[value] || value || "自动";
+}
+
 export type TakeoverQueryStatus = "idle" | "loading" | "ready" | "error";
 
 export function settingsEfforts(cap: AgentCapability, model: string): string[] {

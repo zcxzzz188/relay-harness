@@ -1498,7 +1498,7 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
     let id = list["items"][0]["id"].as_str().unwrap();
     assert_eq!(info["alerts"], json!([[id, "completed", "0"]]));
     assert!(info["alert_titles"][id].is_string());
-    assert!(info["alert_bodies"][id].as_str().unwrap().contains("已完成"));
+    assert_eq!(info["alert_bodies"][id], "审查通过，点按查看答复。");
     let conditional = format!("{token}\r\nIf-None-Match: \"{}\"", digest(list.to_string()));
     assert_eq!(
         https(

@@ -1,0 +1,184 @@
+/* Limit native control theming and typography to the new primitives. */
+.ui-control, .ui-popup, .ui-tab-panel, .ui-fold-panel {
+  box-sizing: border-box;
+  color-scheme: var(--ui-scheme);
+  color: var(--text-primary);
+  font: var(--font-control);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* Legacy desktop pages can still be white when the system is dark. */
+.ui-control, .ui-tab-list, .ui-tab-panel, .ui-fold-panel {
+  background: var(--ui-control-bg, var(--bg-canvas));
+}
+
+.ui-control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-width: var(--target-size);
+  min-height: var(--target-size);
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  vertical-align: middle;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: none;
+}
+
+.ui-control svg { display: block; flex-shrink: 0; }
+.ui-control:where(:hover, :active, [data-highlighted], [data-popup-open]) {
+  background: var(--bg-hover);
+}
+
+.ui-control:focus-visible, .ui-popup:focus-visible, .ui-tab-panel:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -3px;
+}
+
+.ui-control:is([data-disabled], :disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-muted-on-subtle);
+  cursor: not-allowed;
+}
+
+.ui-select {
+  max-width: 100%;
+  justify-content: space-between;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+}
+.ui-select:not([data-disabled]):where(:hover, [data-popup-open]) { border-color: var(--accent); }
+.ui-select-value { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ui-select[data-placeholder]:not([data-disabled]) { color: var(--text-tertiary); }
+
+.ui-menu {
+  min-width: min(var(--anchor-width), var(--available-width));
+  max-width: var(--available-width);
+  max-height: min(20rem, var(--available-height));
+  padding: var(--space-1);
+}
+.ui-option { display: flex; justify-content: space-between; }
+.ui-option[data-selected]:not([data-disabled]) { color: var(--accent); font-weight: 600; }
+
+.ui-switch { min-width: 48px; padding: 0; }
+.ui-switch-track {
+  display: flex;
+  box-sizing: border-box;
+  width: 36px;
+  padding: 3px;
+  border-radius: var(--radius-full);
+  background: var(--text-secondary);
+}
+.ui-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--bg-canvas);
+  transition: transform var(--motion-fold);
+}
+.ui-switch[data-checked] .ui-switch-track { background: var(--accent); }
+.ui-switch[data-checked] .ui-switch-thumb { transform: translateX(14px); }
+.ui-switch[data-disabled] .ui-switch-track { background: var(--border-strong); }
+.ui-switch[data-disabled] .ui-switch-thumb { background: var(--text-secondary); }
+
+.ui-fold { padding-inline: var(--space-2); text-align: start; }
+.ui-fold > svg { transition: transform var(--motion-fold); }
+.ui-fold[data-panel-open] > svg { transform: rotate(90deg); }
+.ui-fold-panel {
+  height: var(--collapsible-panel-height);
+  overflow: hidden;
+  transition: height var(--motion-fold);
+}
+.ui-fold-panel:is([data-starting-style], [data-ending-style]) { height: 0; }
+
+.ui-tab-list {
+  display: flex;
+  overflow-x: auto;
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ui-tab {
+  flex: none;
+  color: var(--text-secondary);
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+}
+.ui-tab[data-active] { color: var(--accent); border-bottom-color: currentColor; font-weight: 600; }
+.ui-tab-panel { padding-block: var(--space-3); }
+
+.ui-progress-track {
+  overflow: hidden;
+  height: 4px;
+  background: var(--border-strong);
+  border-radius: var(--radius-xs);
+}
+.ui-progress-fill { height: 100%; background: var(--accent); }
+.ui-progress-fill[data-indeterminate] { background: none; }
+.ui-progress-track[data-indeterminate] { background: none; border-top: 2px dashed var(--border-strong); }
+
+/* Each portal stacks its own backdrop and popup, including nested overlays. */
+.ui-portal { position: relative; z-index: 60; }
+.ui-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--backdrop);
+  transition: opacity var(--motion-popup);
+}
+.ui-backdrop:is([data-starting-style], [data-ending-style]) { opacity: 0; }
+.ui-popup {
+  --ui-control-bg: var(--bg-surface);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popup);
+  transition: opacity var(--motion-popup), transform var(--motion-popup);
+}
+.ui-popup:is([data-starting-style], [data-ending-style]) {
+  opacity: 0;
+  transform: translateY(4px);
+}
+.ui-popover {
+  max-width: min(22rem, var(--available-width));
+  max-height: var(--available-height);
+  padding: var(--space-4);
+}
+.ui-dialog, .ui-sheet {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(440px, 100% - var(--space-8));
+  height: fit-content;
+  max-height: calc(100% - var(--space-8));
+  padding: var(--space-5);
+  border-radius: var(--radius-lg);
+}
+.ui-sheet {
+  top: auto;
+  width: min(100%, 560px);
+  padding-bottom: calc(var(--space-5) + env(safe-area-inset-bottom, 0px));
+  border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+  transition: transform var(--motion-sheet), opacity var(--motion-sheet);
+}
+.ui-sheet:is([data-starting-style], [data-ending-style]) { transform: translateY(100%); }
+.ui-dialog-heading, .ui-dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.ui-dialog-heading {
+  justify-content: space-between;
+  margin: calc(-1 * var(--space-2)) calc(-1 * var(--space-2)) var(--space-2) 0;
+}
+.ui-dialog-title { margin: 0; font: var(--font-title); letter-spacing: -0.015em; }
+.ui-close { flex: none; padding: 0; color: var(--text-secondary); }
+.ui-description { margin: var(--space-2) 0 var(--space-4); font: var(--font-detail); color: var(--text-secondary); }
+.ui-dialog-actions { flex-wrap: wrap; justify-content: flex-end; margin-top: var(--space-4); }
+.ui-confirm { background: var(--accent); color: var(--text-on-accent); }
+.ui-confirm:hover { background: var(--accent-hover); }
+.ui-confirm:focus-visible { outline-color: var(--text-on-accent); }

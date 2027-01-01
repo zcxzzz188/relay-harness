@@ -10,7 +10,8 @@ const LEGACY_FEATURES: &[&str] = &["tasks", "task_control", "accounts"];
 const EXTENSIONS: &[&str] = &[
     "overview", "workspace", "chat_options", "grant_tasks", "results", "files",
     "extended", "interrupt", "message", "correct", "pause", "resume", "takeover", "approval",
-    "reverse_serial", "project_browser", "sync_usage", "submit_turn", "turn_receipts", "live_pause", "collab", "loop_mode",
+    "reverse_serial", "project_browser", "sync_usage", "submit_turn", "turn_receipts", "live_pause", "collab", "loop_mode", "custom_steps",
+    "alert_targets",
 ];
 
 fn supported(minor: u16) -> impl Iterator<Item = &'static str> {
@@ -863,6 +864,21 @@ struct TaskFile {
     size: u64,
 }
 
+// Compact, optional evidence for the matching (id, kind, token) tuple in meta.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct AlertTargetMeta {
+    #[serde(rename = "b", skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    #[serde(rename = "s", skip_serializing_if = "Option::is_none")]
+    pub step: Option<usize>,
+    #[serde(rename = "r", skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(rename = "q", skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+    #[serde(rename = "m", skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DesktopMeta {
     // Task detail key, state and opaque transition key. Never send prompt text.
@@ -872,6 +888,8 @@ pub struct DesktopMeta {
     pub alert_titles: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub alert_bodies: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub alert_targets: std::collections::BTreeMap<String, AlertTargetMeta>,
     pub desktop_version: String,
     pub protocol_major: u16,
     #[serde(default, skip_serializing_if = "legacy_minor")]
@@ -1199,7 +1217,7 @@ mod tests {
     #[test]
     fn only_protocol_major_can_require_an_upgrade() {
         let mut meta = DesktopMeta {
-            alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(),
+            alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(), alert_targets: Default::default(),
             desktop_version: env!("CARGO_PKG_VERSION").into(),
             protocol_major: PROTOCOL_MAJOR,
             protocol_minor: PROTOCOL_MINOR,
@@ -1210,15 +1228,17 @@ mod tests {
         };
         assert_eq!(meta.compatibility(), Compatibility::Compatible);
         meta = meta.negotiate(Some(&ClientHello::current())).unwrap();
-        for extension in ["reverse_serial", "project_browser", "sync_usage", "submit_turn", "turn_receipts", "live_pause", "collab", "loop_mode"] {
+        for extension in ["reverse_serial", "project_browser", "sync_usage", "submit_turn", "turn_receipts", "live_pause", "collab", "loop_mode", "custom_steps"] {
             assert!(meta.features.iter().any(|name| name == extension));
         }
         let mut previous = ClientHello::current();
-        previous.features.retain(|feature| !matches!(feature.as_str(), "live_pause" | "collab" | "loop_mode"));
+        previous.features.retain(|feature| !matches!(feature.as_str(), "live_pause" | "collab" | "loop_mode" | "custom_steps"));
         meta = meta.negotiate(Some(&previous)).unwrap();
         assert!(!meta.features.iter().any(|name| name == "live_pause"));
         assert!(!meta.features.iter().any(|name| name == "collab"));
         assert!(!meta.features.iter().any(|name| name == "loop_mode"));
+        assert!(!meta.features.iter().any(|name| name == "custom_steps"));
+        assert!(meta.features.iter().any(|name| name == "reverse_serial"));
         assert!(meta.features.iter().any(|name| name == "pause"));
         meta = meta.negotiate(None).unwrap();
         assert_eq!(meta.features, LEGACY_FEATURES);

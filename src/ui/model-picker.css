@@ -1,0 +1,101 @@
+.ui-control:has(> .model-title) {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: var(--font-control);
+  cursor: pointer;
+}
+.ui-control:has(> .model-title):hover { background: var(--bg-subtle); }
+.model-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+.model-level { margin-left: auto; flex: none; color: var(--text-secondary); font: var(--font-detail); }
+.ui-popup:has(> .model-options) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 22px;
+  padding: 18px 20px 20px;
+  box-shadow: 0 18px 80px rgb(0 0 0 / 18%);
+  max-height: min(90dvh, 740px);
+}
+.ui-popup.ui-sheet:has(> .model-options) {
+  border-radius: 24px 24px 0 0;
+  padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+}
+.ui-popup.ui-sheet:has(.model-options)::before {
+  content: ""; width: 36px; height: 4px; flex: none;
+  margin: -8px auto 12px; border-radius: 10px; background: var(--border-strong);
+}
+.ui-popup:has(.model-options) .ui-dialog-title { font-size: 18px; }
+.model-options { min-height: 0; overflow: auto; overscroll-behavior: contain; margin-inline: -6px; }
+.model-options button, .model-reasoning button, .model-actions button {
+  cursor: pointer;
+  border: 0;
+  padding: 0;
+  color: var(--text-primary);
+  font: var(--font-control);
+  background: transparent;
+  min-height: var(--target-size);
+}
+.model-options .model-option {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 46px;
+  padding: 10px 12px;
+  gap: 10px;
+  border-radius: 13px;
+  text-align: left;
+  font-size: 15px;
+}
+.model-option:hover { background: var(--bg-subtle); }
+.model-option[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent); font-weight: 600; }
+.model-option svg { flex: none; }
+.model-options .model-legacy { color: var(--text-secondary); font: var(--font-control); }
+.model-legacy[aria-expanded=true] svg { transform: rotate(180deg); }
+.model-options input {
+  box-sizing: border-box; width: 96%; margin: 6px 2%; padding: 12px;
+  background: var(--bg-subtle); color: var(--text-primary); border: 1px solid var(--border-strong); border-radius: 12px;
+}
+.model-reasoning { border-top: 1px solid var(--border-subtle); margin-top: 10px; padding-top: 8px; }
+.model-reasoning > div:first-child { display: flex; gap: 10px; align-items: center; min-height: 40px; }
+.model-reasoning strong { font: var(--font-section); }
+.model-reasoning > div:first-child span { color: var(--accent); }
+.model-reasoning > div:first-child button { margin-left: auto; color: var(--text-secondary); }
+.model-slider { position: relative; padding-top: 30px; }
+.model-slider input[type=range] {
+  position: absolute; top: -4px; left: 8px; width: calc(100% - 16px); height: 38px;
+  margin: 0; opacity: 0; cursor: pointer; touch-action: pan-y;
+}
+.model-slider:has(input:focus-visible) { outline: var(--focus-ring); border-radius: 8px; }
+.model-track {
+  position: absolute; top: 13px; inset-inline: 16px; height: 4px;
+  border-radius: 4px; background: var(--border-strong); display: flex; justify-content: space-between; align-items: center;
+}
+.model-track i { position: absolute; height: 100%; background: var(--accent); border-radius: inherit; }
+.model-track span { z-index: 1; width: 0; display: grid; place-content: center; }
+.model-track span::after { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--border-strong); }
+.model-track span[data-filled=true]::after { background: var(--accent); }
+.model-track span[data-current=true]::after {
+  width: 15px; height: 15px; border: 3px solid var(--bg-surface);
+  box-shadow: 0 1px 6px rgb(0 0 0 / 24%), 0 0 0 1px var(--border-subtle);
+}
+.model-ticks, .model-actions { display: flex; align-items: center; justify-content: space-between; }
+.model-ticks button { width: 32px; font: var(--font-label); color: var(--text-secondary); min-height: 32px; }
+.model-ticks button[aria-pressed=true] { color: var(--accent); font-weight: 700; }
+.model-actions { gap: 18px; margin-top: 16px; }
+.model-actions .model-done {
+  flex: 1; min-height: 46px; border-radius: 999px; font-weight: 600;
+  background: var(--text-primary); color: var(--bg-surface);
+}
+.model-actions button:disabled { opacity: .5; cursor: default; }
+.model-actions .model-done:enabled:hover { opacity: .9; }
+.model-options button:focus-visible, .model-reasoning button:focus-visible, .model-actions button:focus-visible {
+  outline: var(--focus-ring); outline-offset: -3px;
+}

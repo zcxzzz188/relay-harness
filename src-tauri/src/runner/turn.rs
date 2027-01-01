@@ -161,6 +161,9 @@ pub(super) fn accept(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if mode.is_none() && turn.chat_options.as_ref().is_some_and(mobile::ChatOptions::custom) {
+        return Err("自定义需要指定执行成员".into());
+    }
     if let Some(target) = mode {
         if allowed.is_empty() {
             return Err("本会话没有可用的执行成员，请新建会话".into());
@@ -329,6 +332,7 @@ pub(super) fn accept(
     save(&db)?;
     g.persisted = db;
     if let Some(tid) = cancel {
+        g.execution_notices.remove(&tid);
         for entry in g
             .active_cancels
             .get(&sid)
@@ -440,6 +444,14 @@ impl FieldDefaultsResolver<'_> {
         options: &mobile::ChatOptions,
         instruction: &str,
     ) -> Vec<TaskStep> {
+        if let Some(steps) = &options.custom_steps {
+            return steps.iter().enumerate().map(|(i, choice)| {
+                let mut step = self.step(i + 1, choice.agent, instruction.into(), false,
+                    choice.selection.model.clone(), choice.selection.effort.clone());
+                step.role = Some(StepRole::Execute);
+                step
+            }).collect();
+        }
         if let Some(roles) = &options.roles {
             return collaboration::steps(self, roles, instruction);
         }

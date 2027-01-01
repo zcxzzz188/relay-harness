@@ -454,7 +454,7 @@ pub(super) fn reply(r: &mut TaskRecord, s: &Session, mut p: PausedTaskState, roo
     r.paused_state = Some(p);
 }
 
-fn complete(r: &mut TaskRecord, s: &mut Session, reason: Terminal) {
+fn complete(r: &mut TaskRecord, s: &mut Session, reason: Terminal, p: &PausedTaskState) {
     let l = r.loop_state.as_mut().unwrap();
     let round = l.rounds.last_mut().unwrap();
     if let Some(a) = l.active_attempt.take() {
@@ -503,16 +503,40 @@ fn complete(r: &mut TaskRecord, s: &mut Session, reason: Terminal) {
     if !artifacts.is_empty() {
         summary.push_str(&format!("\n产物与修改文件\n{}", artifacts.join("\n")));
     }
+    let verdict = l.rounds.last().and_then(|v|v.decision.as_ref())
+        .map(|d|d.verdict.clone()).unwrap_or_else(||"未明确".into());
     l.phase = Completed;
     l.terminal_reason = Some(reason);
     l.pending_next_round = None;
     r.status = TaskStatus::Completed;
-    r.paused_state = None;
+    let mail_origin = mobile::origin(r, Some(&p.task)) == mobile::Origin::MailDone;
     let b = r.batches.last_mut().unwrap();
     b.control.queued = false;
     b.control.serial = false;
     b.control.generation += 1;
     b.control.clear_takeover();
+    if mail_origin && r.pending_done.is_none() && b.done_message_id.is_none()
+        && b.matches(&s.id, &p.task) {
+        // The dispatch root was frozen at reservation. End, verdict and restart
+        // all commit the same fully formed outbox entry before dropping p.
+        let root = b.control.root.as_deref().unwrap_or(Path::new(""));
+        let paths = match &p.task.return_files {
+            Some(ReturnFilesSpec::Explicit(files)) => files.clone(),
+            Some(ReturnFilesSpec::ReviewNeeded) => {
+                let mut paths = review_paths(&p.completed_outputs, root, false);
+                if paths.is_empty() {paths = artifacts;}
+                paths
+            }
+            None => vec![],
+        };
+        let bundle = done_bundle::prepare_done_attachments(&r.task_id, &paths, root);
+        let text = format!("{summary}\n\n{}", summarize_outputs_preserving_review(&p.task,&p.completed_outputs));
+        let pending = execution::build_pending(p,root,&s.title,b.mail_title.as_deref(),
+            text,p.notes.clone(),bundle,false,Some(&verdict));
+        Batch::delivery(r,&pending,"sending");
+        r.pending_done = Some(pending);
+    }
+    r.paused_state = None;
     Batch::finish(r, "completed");
     execution::notice(s, &r.task_id, summary);
     r.updated_at = s.updated_at.clone();
@@ -556,9 +580,9 @@ pub(super) fn evaluate(r: &mut TaskRecord, s: &mut Session, restarting: bool) {
         p.completed_outputs
             .retain(|o| o.step_index != p.task.steps.len());
     } else if verdict == "通过" && l.pending_amendments.is_empty() {
-        return complete(r, s, Terminal::Approved);
+        return complete(r, s, Terminal::Approved, &p);
     } else if l.current_round == l.max_rounds {
-        return complete(r, s, Terminal::MaxRoundsReached);
+        return complete(r, s, Terminal::MaxRoundsReached, &p);
     } else if restarting || r.batches.last().unwrap().control.pause {
         l.phase = PausedPendingNextRound;
         p.pause_reason = PauseReason::PendingNextRound;
@@ -642,7 +666,7 @@ pub(super) fn control(
         } else {
             Terminal::UserEndedAfterPause
         };
-        complete(r, s, reason);
+        complete(r, s, reason, &p);
         mark_old(r, s);
         return Ok(false);
     }

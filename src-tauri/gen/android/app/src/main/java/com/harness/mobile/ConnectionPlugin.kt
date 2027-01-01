@@ -2,8 +2,16 @@ package com.harness.mobile
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
-import android.app.Dialog
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import androidx.core.app.NotificationCompat
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Handler
+import android.os.Looper
+import android.widget.FrameLayout
+import androidx.activity.addCallback
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -27,6 +35,60 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.Executors
 import javax.net.ssl.SSLException
+
+// Android blocks networking for cached activities. The active connection is
+// owned by the plugin worker. This service lasts only while the UI is away.
+class DesktopConnectionService : Service() {
+    companion object {
+        // Lifecycle and service callbacks are serialized on the main thread.
+        var requested = false
+        private var started: DesktopConnectionService? = null
+
+        private var online = false
+        internal val noticeTitle get() = if (online) "已连接到桌面端" else "请重新连接桌面端"
+
+        fun update(connected: Boolean) {
+            if (online == connected) return
+            online = connected
+            started?.let { service ->
+                service.getSystemService(NotificationManager::class.java).notify(521, service.notice())
+            }
+        }
+
+        fun release() {
+            requested = false
+            started?.stopSelf()
+            started = null
+        }
+    }
+
+    override fun onDestroy() {
+        if (started === this) started = null
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?) = null
+
+    private fun notice(): android.app.Notification {
+        val channel = "desktop_connection"
+        if (Build.VERSION.SDK_INT >= 26) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(channel, "桌面连接", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
+        }
+        return NotificationCompat.Builder(this, channel)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(noticeTitle)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSilent(true).setOngoing(true).build()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForeground(521, notice())
+        // A quick return may have happened before the service even started.
+        if (requested) started = this else stopSelf(startId)
+        return START_NOT_STICKY
+    }
+}
 
 private const val LOCAL = "android.permission.ACCESS_LOCAL_NETWORK"
 
@@ -148,16 +210,16 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                     alerts.enable(alerts.allowed())
                 }
                 "disable" -> alerts.enable(false)
-                "read" -> alerts.read(args.optString("scope"), args.optString("id"))
+                "read" -> alerts.read(AlertTarget.fromJson(args))
             }
-            invoke.resolve(alerts.status(if (args.getString("action") == "status") screen.intent else null))
+            invoke.resolve(alerts.status(args.getString("action") == "take"))
         }
     }
 
     @PermissionCallback
     fun alertsReady(invoke: Invoke) {
         alerts.enable(alerts.allowed())
-        invoke.resolve(alerts.status(null))
+        invoke.resolve(alerts.status())
     }
 
     private val connectionPrefs = screen.getSharedPreferences("connection", 0)
@@ -167,9 +229,76 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
     private val remoteLimit = RemoteLimit()
     @Volatile private var progress = "pending"
     @Volatile private var worker = Executors.newSingleThreadExecutor()
-    private var scanner: Dialog? = null
+    private var cancelScan: (() -> Unit)? = null
     private var scanned: JSONObject? = null
     private var busy = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val connectivity = screen.getSystemService(ConnectivityManager::class.java)
+    private var watching = false
+    private var network: Network? = null
+    private var hello: String? = null
+    private var protocol = 1
+    private var heartbeatPending = false
+    private val serviceIntent = Intent(initialScreen, DesktopConnectionService::class.java)
+    private var keepingConnection = false
+    private val handoff = RelayHandoff()
+    private fun discardLan() {
+        val old = lan
+        lan = null
+        old?.close()
+    }
+    private fun stopKeepingConnection() {
+        HeartbeatAlerts.active = false
+        if (keepingConnection) DesktopConnectionService.release()
+        keepingConnection = false
+    }
+    private var revoked = false
+    @Volatile private var pairing = false
+    @Volatile private var lan: DesktopLink? = null
+    private var lanSince = 0L
+
+    // Keep all JNI calls on the same worker, including during Activity STOPPED.
+    // A heartbeat only reads authenticated metadata for an existing grant.
+    private val heartbeat = Runnable {
+        if (!foreground && !worker.isShutdown && !heartbeatPending && !busy && hello != null &&
+            !connectionPrefs.getBoolean("disconnected", false) && vault.exists() && !candidate.exists()) {
+            heartbeatPending = true
+            connect(null, null, false)
+        }
+    }
+
+    private fun scheduleHeartbeat(delay: Long) {
+        handler.removeCallbacks(heartbeat)
+        if (!foreground && !worker.isShutdown) handler.postDelayed(heartbeat, delay)
+    }
+
+    private val networks = object : ConnectivityManager.NetworkCallback() {
+        private fun retireRoute() {
+            if (pairing) return
+            remote?.networkChanged()
+            current?.cancel()
+            worker.execute { discardLan() }
+        }
+
+        override fun onLost(lost: Network) {
+            handler.post {
+                if (!watching || network != lost) return@post
+                network = null
+                DesktopConnectionService.update(false)
+                retireRoute()
+            }
+        }
+
+        override fun onAvailable(next: Network) {
+            handler.post {
+                if (!watching || network == next) return@post
+                if (network != null) retireRoute()
+                network = next
+                if (foreground) (screen as? MainActivity)?.networkChanged()
+                else scheduleHeartbeat(0)
+            }
+        }
+    }
     @Volatile private var foreground = true
     @Volatile private var current: DesktopLink? = null
     @Volatile private var access: String? = null
@@ -181,17 +310,34 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
         put("paired", vault.exists() || candidate.exists())
     }
 
-    private fun finish(invoke: Invoke, response: JSObject) {
+    private fun finish(invoke: Invoke?, response: JSObject) {
         screen.runOnUiThread {
             runCatching {
                 if (response.optString("state") in listOf("unpaired", "revoked", "forbidden", "paired"))
                     alerts.reset()
-                if (foreground) response.optJSONObject("meta")?.let { alerts.sync(it) }
+                response.optJSONObject("meta")?.let { meta ->
+                    HeartbeatAlerts.deliver(foreground, alerts::shouldSync) { alerts.sync(meta) }
+                }
             }
-            busy = false
+            val state = response.optString("state")
+            DesktopConnectionService.update(state in listOf("online", "tasks", "paired"))
+            if (invoke == null) {
+                heartbeatPending = false
+                if (state == "revoked") revoked = true
+            } else {
+                busy = false
+                pairing = false
+                if (state == "paired" || state == "online") revoked = false
+            }
+            if (state !in listOf("revoked", "unpaired", "disconnected", "forbidden", "incompatible", "route_missing")) {
+                scheduleHeartbeat(heartbeatDelay(state, response.optInt("retry_after"), lan != null))
+            } else {
+                handler.removeCallbacks(heartbeat)
+                stopKeepingConnection()
+            }
             code = null
             progress = "pending"
-            invoke.resolve(response)
+            invoke?.resolve(response)
         }
     }
 
@@ -208,10 +354,12 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                 if (action == "disconnect") {
                     connectionPrefs.edit().putBoolean("disconnected", true).apply()
                     alerts.cancelJob()
+                    generation++
                     access = null
                     current?.cancel()
                     remote?.closeGracefully("disconnected")
                     worker.execute {
+                        discardLan()
                         remote?.close()
                         remote = null
                         finish(invoke, result("disconnected"))
@@ -225,26 +373,24 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                     return@runOnUiThread
                 }
                 if (candidate.exists() && action == "scan") {
-                    val confirm = AlertDialog.Builder(screen).setTitle("还有待核实的授权")
-                        .setMessage("请先在桌面核实。放弃后将删除待核实的候选记录，保留原手机记录。")
-                        .setNegativeButton("取消") { _, _ -> finish(invoke, result("verify_later")) }
-                        .setPositiveButton("放弃并重新扫码") { _, _ ->
-                            if (!foreground) finish(invoke, result("interrupted"))
-                            else try {
-                                candidate.clear()
-                                check(!candidate.exists())
-                                scan(invoke)
-                            } catch (_: Exception) { finish(invoke, result("storage")) }
-                        }.setOnCancelListener { finish(invoke, result("verify_later")) }.create()
-                    scanner = confirm
-                    confirm.setOnDismissListener { if (scanner === confirm) scanner = null }
-                    confirm.show()
+                    cancelScan = (screen as MainActivity).showChoice(
+                        "还有待核实的授权。请先在桌面核实。放弃后将删除待核实的候选记录，保留原手机记录。",
+                        "放弃并重新扫码", { cancelScan = null; finish(invoke, result("verify_later")) }
+                    ) {
+                        cancelScan = null
+                        if (!foreground) finish(invoke, result("interrupted"))
+                        else try {
+                            candidate.clear()
+                            check(!candidate.exists())
+                            scan(invoke)
+                        } catch (_: Exception) { finish(invoke, result("storage")) }
+                    }
                 } else if (action == "scan") {
                     scan(invoke)
                 } else if (candidate.exists() && action == "unlink") {
                     finish(invoke, result("verify_later"))
                 } else if (!vault.exists() && !candidate.exists()) {
-                    finish(invoke, result("unpaired"))
+                    finish(invoke, result(if (revoked) "revoked" else "unpaired"))
                 } else connect(invoke, null, action == "retry")
             }
         }
@@ -264,16 +410,29 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
         }
         val view = BarcodeView(screen)
         view.decoderFactory = DefaultDecoderFactory(listOf(BarcodeFormat.QR_CODE))
-        val dialog = Dialog(screen, android.R.style.Theme_Material_NoActionBar)
-        scanner = dialog
-        dialog.setContentView(view)
-        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.setOnCancelListener { finish(invoke, result("cancelled")) }
-        dialog.setOnDismissListener { view.pause(); if (scanner === dialog) scanner = null }
-        dialog.show()
+        val activity = screen as MainActivity
+        val root = activity.findViewById<FrameLayout>(android.R.id.content)
+        val secure = WindowManager.LayoutParams.FLAG_SECURE
+        val wasSecure = activity.window.attributes.flags and secure != 0
+        activity.window.addFlags(secure)
+        view.isClickable = true
+        root.addView(view, FrameLayout.LayoutParams(-1, -1))
+        fun closeCamera() {
+            view.pause()
+            root.removeView(view)
+            if (!wasSecure) activity.window.clearFlags(secure)
+            cancelScan = null
+        }
+        val back = activity.onBackPressedDispatcher.addCallback(activity) {
+            remove()
+            closeCamera()
+            finish(invoke, result("cancelled"))
+        }
+        cancelScan = { back.handleOnBackPressed() }
         view.decodeSingle { barcode ->
-            if (!dialog.isShowing) return@decodeSingle
-            dialog.dismiss()
+            if (view.parent == null) return@decodeSingle
+            back.remove()
+            closeCamera()
             try {
                 val text = barcode.text
                 require(text.length <= 1024)
@@ -288,16 +447,14 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                     RelayLink(url, host)
                     val instance = ticket.getString("instance_id")
                     require(instance.matches(Regex("[a-f0-9]{32}")))
-                    val confirm = AlertDialog.Builder(screen).setTitle("确认远程配对")
-                        .setMessage("中继 $host\n桌面 ${instance.take(8)}")
-                        .setNegativeButton("取消") { _, _ -> finish(invoke, result("cancelled")) }
-                        .setPositiveButton("继续") { _, _ ->
-                            if (foreground) connect(invoke, ticket, true, text)
-                            else finish(invoke, result("interrupted"))
-                        }.setOnCancelListener { finish(invoke, result("cancelled")) }.create()
-                    scanner = confirm
-                    confirm.setOnDismissListener { if (scanner === confirm) scanner = null }
-                    confirm.show()
+                    cancelScan = activity.showChoice(
+                        "确认远程配对\n中继 $host\n桌面 ${instance.take(8)}", "继续",
+                        { cancelScan = null; finish(invoke, result("cancelled")) }
+                    ) {
+                        cancelScan = null
+                        if (foreground) connect(invoke, ticket, true, text)
+                        else finish(invoke, result("interrupted"))
+                    }
                 } else if (candidate.exists()) finish(invoke, result("verify_later"))
                 else if (ttl !in 1L..150L) finish(invoke, result("expired"))
                 else connect(invoke, ticket, true)
@@ -318,13 +475,23 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
         } else connect(invoke, ticket, false)
     }
 
-    private fun connect(invoke: Invoke, ticket: JSONObject?, prompt: Boolean, raw: String? = null) {
+    private fun connect(invoke: Invoke?, ticket: JSONObject?, prompt: Boolean, raw: String? = null) {
         val start = generation
-        val protocol = invoke.getArgs().getInt("protocol")
-        val action = invoke.getArgs().getString("action")
+        val args = invoke?.getArgs()
+        if (args != null) {
+            protocol = args.getInt("protocol")
+            hello = args.getJSONObject("hello").toString()
+        }
+        val action = args?.getString("action") ?: "refresh"
+        val setup = ticket != null || candidate.exists() || action == "unlink"
+        if (invoke != null) pairing = setup
+        val active = { start == generation && (!setup || foreground) }
         worker.execute {
             try {
+                if (!active() || (invoke == null && (setup || candidate.exists() || connectionPrefs.getBoolean("disconnected", false))))
+                    throw LinkError("interrupted")
                 val recovering = ticket == null && candidate.exists()
+                if (setup) { discardLan(); access = null }
                 val stored = ticket ?: try { if (recovering) candidate.read() else vault.read() }
                     catch (_: Exception) { throw LinkError("storage") }
                 val cached = remote
@@ -335,17 +502,14 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                 if (stored.getInt("v") == 2) {
                     access = null
                     remoteLimit.check()
-                    val active = { foreground && start == generation }
+                    discardLan()
                     val query = if (action == "tasks") {
                         if (recovering) throw LinkError("verify_later")
-                        val args = invoke.getArgs().getJSONObject("query")
+                        val args = requireNotNull(invoke).getArgs().getJSONObject("query")
                         checkRemoteBody(args.optString("operation"), args.optString("payload"))
                         args
                     } else null
-                    val retryableRead = (query == null && action == "refresh") ||
-                        (query != null && query.optString("operation") in listOf(
-                            "", "catalog", "receipt", "accounts", "models", "overview", "file"
-                        ))
+                    val retryableRead = retryableRead(action, query?.optString("operation"))
                     fun executeRemote(): ByteArray? {
                         val session = remote ?: RemotePair()
                         val meta = if (remote == null) {
@@ -356,10 +520,25 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                             remote = session
                             progress = "relay_connect"
                             val (client, request) = relay.connection(route, session.receiveBy)
-                            session.run(client, request, op, (raw ?: stored.toString()).toByteArray(), active,
-                                { state, value -> if (active()) { code = value; progress = state } },
-                                { candidate.save(JSONObject(String(it, Charsets.UTF_8))) },
-                                { vault.save(candidate.read()); candidate.clear() }, keep = true)
+                            var promotedRoute: String? = null
+                            val upgrade = if (op == 2 || op == 3) handoff.upgrade(request, route) else request
+                            try {
+                                session.run(client, upgrade, op, (raw ?: stored.toString()).toByteArray(), active,
+                                    { state, value -> if (active()) { code = value; progress = state } },
+                                    { candidate.save(JSONObject(String(it, Charsets.UTF_8))) },
+                                    {
+                                        val saved = candidate.read()
+                                        vault.save(saved)
+                                        candidate.clear()
+                                        promotedRoute = saved.getJSONObject("grant").getString("route_ticket")
+                                    }, keep = true)
+                            } finally {
+                                // During pairing the channel is promoted to the new device ticket.
+                                session.channel?.let { channel ->
+                                    val grant = if (raw == null) route else promotedRoute
+                                    if (grant != null) handoff.remember(request, grant, channel)
+                                }
+                            }
                         } else if (query == null) {
                             session.call(if (action == "unlink") 9 else 8, byteArrayOf(), current = active)
                         } else null
@@ -394,9 +573,20 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                     } else finish(invoke, result("online").apply { put("meta", JSONObject(String(data, Charsets.UTF_8))) })
                     return@execute
                 }
-                val link = DesktopLink(stored, protocol, invoke.getArgs().getJSONObject("hello").toString())
-                current = link
-                if (!foreground || start != generation) throw LinkError("offline")
+                // Rotate before the desktop's 135s connection deadline, retaining
+                // the bearer. A new pairing always constructs a new pinned client.
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lanSince >= 100_000L) discardLan()
+                val reused = lan != null
+                fun localLink(): DesktopLink {
+                    val link = lan ?: DesktopLink(stored, protocol, requireNotNull(hello)).also {
+                        if (!setup) { lan = it; lanSince = android.os.SystemClock.elapsedRealtime() }
+                    }
+                    current = link
+                    return link
+                }
+                val link = localLink()
+                if (!active()) throw LinkError("offline")
                 if (link.local && Build.VERSION.SDK_INT >= 37 &&
                     screen.checkSelfPermission(LOCAL) != PackageManager.PERMISSION_GRANTED) {
                     if (!prompt) throw LinkError("local")
@@ -404,7 +594,7 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                         if (!foreground || start != generation) finish(invoke, result("offline"))
                         else {
                             scanned = ticket
-                            requestPermissionForAlias("local", invoke, "localReady")
+                            requestPermissionForAlias("local", requireNotNull(invoke), "localReady")
                         }
                     }
                     return@execute
@@ -430,8 +620,11 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
                     access = null
                     finish(invoke, result("paired"))
                 } else {
-                    val query = if (action == "tasks") invoke.getArgs().getJSONObject("query") else null
-                    val response = authenticated(link, stored, action == "unlink", start, query)
+                    val query = if (action == "tasks") requireNotNull(invoke).getArgs().getJSONObject("query") else null
+                    val response = lanRequest(reused, retryableRead(action, query?.optString("operation")),
+                        active, ::discardLan) {
+                        authenticated(if (setup) link else localLink(), stored, action == "unlink", active, query)
+                    }
                     finish(invoke, response)
                 }
             } catch (e: LinkError) {
@@ -443,6 +636,7 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
             } catch (_: Exception) {
                 finish(invoke, result("invalid"))
             } finally {
+                if (setup) current?.close()
                 current = null
                 if (remote?.available != true) {
                     remote?.close()
@@ -452,10 +646,10 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
         }
     }
 
-    private fun authenticated(link: DesktopLink, record: JSONObject, unlink: Boolean, start: Int, query: JSONObject?): JSObject {
+    private fun authenticated(link: DesktopLink, record: JSONObject, unlink: Boolean, active: () -> Boolean, query: JSONObject?): JSObject {
         val meta = authenticatedRequest(
             cached = access,
-            current = { foreground && generation == start },
+            current = active,
             cache = { access = it },
             exchange = { link.exchange(record) },
             meta = { token -> if (query == null) link.meta(token) else link.tasks(token, query) },
@@ -466,39 +660,67 @@ class ConnectionPlugin(initialScreen: Activity) : Plugin(initialScreen) {
         return result("online").apply { put("meta", meta) }
     }
 
+    override fun onPause(activity: AppCompatActivity) {
+        // Start while the paired activity is still visible. A denied start
+        // leaves the ordinary resume path intact.
+        if (!keepingConnection && !pairing && hello != null
+            && !connectionPrefs.getBoolean("disconnected", false) && vault.exists() && !candidate.exists()) {
+            DesktopConnectionService.requested = true
+            keepingConnection = runCatching {
+                if (Build.VERSION.SDK_INT >= 26) activity.startForegroundService(serviceIntent)
+                else activity.startService(serviceIntent)
+            }.getOrNull() != null
+            if (!keepingConnection) DesktopConnectionService.requested = false
+        }
+    }
+
     override fun onStop(activity: AppCompatActivity) {
         foreground = false
+        HeartbeatAlerts.active = !pairing && hello != null && !worker.isShutdown
         if (!connectionPrefs.getBoolean("disconnected", false) && vault.exists() && !candidate.exists()) alerts.schedule()
-        generation++
-        access = null
         code = null
         scanned = null
-        scanner?.cancel()
-        remote?.let { session ->
-            session.closeGracefully()
-            worker.execute {
-                if (remote === session) {
-                    session.close(force = false)
-                    remote = null
-                }
-            }
+        cancelScan?.invoke()
+        if (pairing) {
+            generation++
+            remote?.closeGracefully()
+            current?.cancel()
         }
-        current?.cancel()
+        scheduleHeartbeat(0)
     }
 
     override fun onResume(activity: AppCompatActivity) {
         // Tauri keeps the plugin across Activity recreation, including during boot.
         screen = activity
+        stopKeepingConnection()
         if (worker.isShutdown) worker = Executors.newSingleThreadExecutor()
         foreground = true
+        handler.removeCallbacks(heartbeat)
+        if (!watching) {
+            network = connectivity.activeNetwork
+            connectivity.registerDefaultNetworkCallback(networks)
+            watching = true
+        }
         alerts.cancelJob()
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
+        if (activity.isChangingConfigurations) return
+        stopKeepingConnection()
+        handler.removeCallbacks(heartbeat)
+        if (watching) connectivity.unregisterNetworkCallback(networks)
+        watching = false
+        generation++
         remote?.cancel()
         current?.cancel()
-        // onStop queued the thread-local JNI session cleanup and may still owe
-        // the WebView a completion. Dropping that queue leaves busy latched.
-        if (!activity.isChangingConfigurations) worker.shutdown()
+        access = null
+        if (!worker.isShutdown) {
+            worker.execute {
+                discardLan()
+                remote?.close(force = true)
+                remote = null
+            }
+            worker.shutdown()
+        }
     }
 }

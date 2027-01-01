@@ -16,6 +16,7 @@ pub enum ExecutionMode {
     Collab,
     Loop,
     Parallel,
+    Custom,
 }
 
 impl ExecutionMode {
@@ -27,6 +28,7 @@ impl ExecutionMode {
             ExecutionMode::Collab => "协作",
             ExecutionMode::Loop => "循环",
             ExecutionMode::Parallel => "并发",
+            ExecutionMode::Custom => "自定义",
         }
     }
 }
@@ -546,8 +548,64 @@ pub struct LiveBatchTarget {
     pub live_key: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextUsageAccuracy {
+    ExactOfficial,
+    UsageOnlyNoLimit,
+    EstimatedOfficial,
+    EstimatedLocal,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextUsageBreakdown {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_total_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsageSnapshot {
+    pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    #[serde(default)]
+    pub isolated: bool,
+    pub accuracy: ContextUsageAccuracy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<ContextUsageBreakdown>,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale_from_previous_turn: bool,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveStepRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsageSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_meta: Option<MessageTurnMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -587,6 +645,8 @@ pub struct ReviewOutcome {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MessageTurnMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsageSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) loop_attempt: Option<crate::runner::loop_mode::Attempt>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -606,9 +666,24 @@ pub struct MessageTurnMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     pub step: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<usize>,
     pub role: String,
     pub requested: String,
     pub mapped: Option<String>,
+}
+
+impl MessageTurnMeta {
+    pub(crate) fn completed_review(&self) -> Option<&ReviewOutcome> {
+        self.review.as_ref().filter(|r| self.mode == Some(ExecutionMode::Collab)
+            && !self.superseded && matches!(r.verdict.as_str(), "通过" | "不通过"))
+    }
+}
+
+impl ReviewOutcome {
+    pub(crate) fn completion_label(&self) -> String {
+        format!("已完成（审查{}）", self.verdict)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -637,11 +712,17 @@ pub struct ChatMessage {
     pub is_queued: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentNativeSession {
     pub session_id: String,
     #[serde(default)]
     pub last_synced_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub used_fallback_model: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -688,6 +769,40 @@ pub struct Session {
     pub project_id: Option<String>,
 }
 
+impl Session {
+    // The reply and its native binding are committed together. Project the resident
+    // map from this durable copy so an isolated reply can never replace its owner.
+    pub fn context_usage(&self) -> HashMap<String, ContextUsageSnapshot> {
+        let mut result = HashMap::new();
+        for agent in self.allowed_agents.iter().copied().filter(|a| a.executable()) {
+            let Some((msg, usage)) = self.messages.iter().rev().find_map(|m| {
+                let meta = m.turn_meta.as_ref()?;
+                let usage = meta.context_usage.as_ref()?;
+                (!usage.isolated && !meta.superseded && usage.agent == agent
+                    && m.sender == ChatSender::from(agent)).then_some((m, usage))
+            }) else { continue };
+            if usage.stale_from_previous_turn { continue; }
+            if usage.accuracy != ContextUsageAccuracy::Unknown && !self.native_sessions.get(agent.key_name())
+                .is_some_and(|native| native.last_synced_message_id.as_ref() == Some(&msg.id)
+                    && usage.native_session_id.as_ref() == Some(&native.session_id))
+            {
+                continue;
+            }
+            result.insert(agent.key_name().into(), usage.clone());
+        }
+        result
+    }
+
+    pub fn invalidate_context(&mut self, agent: AgentKind) {
+        if let Some(previous) = self.messages.iter_mut().rev()
+            .filter_map(|m| m.turn_meta.as_mut()?.context_usage.as_mut())
+            .find(|u| u.agent == agent && !u.isolated)
+        {
+            previous.stale_from_previous_turn = true;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -717,6 +832,10 @@ pub struct TaskRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<String>,
     #[serde(default)]
     pub gmail_account: String,
     #[serde(default)]
@@ -756,6 +875,8 @@ pub fn default_context_quota_percent() -> usize {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            attachments_dir: None,
+            cache_dir: None,
             gmail_account: String::new(),
             done_recipients: None,
             gmail_app_password: String::new(),
@@ -862,7 +983,7 @@ pub fn default_watchdog_enabled() -> bool {
 }
 
 pub fn default_llm_parser_fallback_enabled() -> bool {
-    true
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -879,6 +1000,10 @@ pub struct SendMessageResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_status: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub context_usage: HashMap<String, ContextUsageSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) active_loop: Option<crate::runner::loop_mode::LoopSummary>,
     #[serde(default)]
@@ -904,6 +1029,8 @@ pub struct SessionSummary {
 impl SessionSummary {
     pub fn new(s: &Session, running_count: usize, queued_count: usize, message_edits: u64) -> Self {
         Self {
+            review_status: None,
+            context_usage: s.context_usage(),
             id: s.id.clone(),
             title: s.title.clone(),
             search_aliases: vec![s.title.clone()],

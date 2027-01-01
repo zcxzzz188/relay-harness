@@ -13,8 +13,8 @@ use tauri::Manager;
     rename_all_fields = "camelCase"
 )]
 pub(super) enum Command {
-    GetSnapshot,
-    GetTaskAlert { id: String },
+    GetSnapshot { session_id: Option<String>, count: Option<usize>, edits: Option<u64>, loop_revision: Option<String> },
+    GetTaskAlert { id: String, rejected_message: Option<String> },
     BrowseProjects { path: String },
     SyncUsage,
     Dispatch { key: String, payload: String },
@@ -241,10 +241,16 @@ fn clean_event(config: &AppConfig, event: &mut ProcessEvent) {
     }
 }
 
-fn snapshot(mut snap: AppSnapshot, permissions: &[String]) -> Value {
+fn clean_usage(config: &AppConfig, usage: &mut crate::models::ContextUsageSnapshot) {
+    usage.native_session_id = None;
+    if let Some(model) = &mut usage.model { *model = tasks::clean(config, model); }
+}
+
+fn snapshot(mut snap: AppSnapshot, permissions: &[String], session: Option<&str>) -> Value {
     // The desktop pause panel needs completed step numbers, not a second
     // copy of every response, input attachment and accumulated process log.
     for summary in &mut snap.sessions {
+        for usage in summary.context_usage.values_mut() { clean_usage(&snap.config, usage); }
         if let Some(title) = summary.mobile_title.take() { summary.title = title; }
         if let (Some(alias), Some(original)) = (summary.mobile_alias.take(), summary.search_aliases.first_mut()) {
             *original = alias;
@@ -269,6 +275,13 @@ fn snapshot(mut snap: AppSnapshot, permissions: &[String]) -> Value {
         }
     }
     for run in &mut snap.live_runs {
+        if let Some(usage) = &mut run.context_usage { clean_usage(&snap.config, usage); }
+        // Keep control/approval targets globally. Only the open timeline needs
+        // full commands and output, including when several steps run in parallel.
+        if Some(run.session_id.as_str()) != session {
+            run.events.clear();
+            continue;
+        }
         for event in &mut run.events {
             clean_event(&snap.config, event);
         }
@@ -281,6 +294,7 @@ fn snapshot(mut snap: AppSnapshot, permissions: &[String]) -> Value {
     }
     let mut value = json!(snap);
     value["chat_options"] = json!(true);
+    value["context_meter"] = json!(true);
     value
 }
 
@@ -296,7 +310,7 @@ impl Command {
                     | Manage::RemotePair
                     | Manage::RemoteDecide { .. },
             } => &["tasks", "accounts"],
-            SyncUsage | GetTaskAlert { .. } | GetSnapshot | GetSessionMessages { .. } | GetSessionBatches { .. } | ReadAttachmentDataUrl { .. } | OpenAttachment { .. } | TaskLogs { .. } => &["view"],
+            SyncUsage | GetTaskAlert { .. } | GetSnapshot { .. } | GetSessionMessages { .. } | GetSessionBatches { .. } | ReadAttachmentDataUrl { .. } | OpenAttachment { .. } | TaskLogs { .. } => &["view"],
             SaveSettings { .. }
             | GetModelSettings { .. }
             | SaveModelSettings { .. }
@@ -317,29 +331,30 @@ impl Command {
         device: &str,
     ) -> Result<Value, String> {
         use Command::*;
-        if let GetTaskAlert { id } = &self {
+        if let GetTaskAlert { id, rejected_message } = &self {
             let inner = source.upgrade().ok_or("任务列表不可用")?;
             let g = inner.lock().map_err(|_| "无法读取任务")?;
-            return Ok(json!(tasks::task_alerts(&g, usize::MAX).into_iter().find(|a| &a.id == id)));
+            return Ok(tasks::lookup_task_alert(&g, id, rejected_message.as_deref()));
         }
         if let TaskLogs { batch } = &self {
             let inner = source.upgrade().ok_or("任务列表不可用")?;
             let g = inner.lock().map_err(|_| "无法读取任务")?;
             return Ok(json!(tasks::task_logs(&g, batch)?));
         }
-        if let GetSnapshot | GetSessionMessages { .. } | GetSessionBatches { .. } = &self {
+        if let GetSnapshot { .. } | GetSessionMessages { .. } | GetSessionBatches { .. } = &self {
             let state = source.upgrade().ok_or("工作区不可用")?;
             let g = state.lock().map_err(|_| "工作区不可用")?;
             if let GetSessionBatches { session_id } = &self {
                 let control = permissions.iter().any(|p| p == "tasks");
                 return Ok(json!(tasks::session_batches(&g, session_id, control)));
             }
-            if let GetSessionMessages { session_id } = &self {
-                let mut messages = g.notice_view().sessions.iter().find(|s| s.id == *session_id)
+            let messages_for = |session_id: &str| {
+                let mut messages = g.notice_view().sessions.iter().find(|s| s.id == session_id)
                     .map(|s| s.messages.clone()).unwrap_or_default();
                 for message in &mut messages {
                     message.content = tasks::clean(&g.config, &message.content);
                     if let Some(meta) = &mut message.turn_meta {
+                        if let Some(usage) = &mut meta.context_usage { clean_usage(&g.config, usage); }
                         for text in [&mut meta.reported_model, &mut meta.reported_effort, &mut meta.model].into_iter().flatten() {
                             *text = tasks::clean(&g.config, text);
                         }
@@ -352,18 +367,32 @@ impl Command {
                         clean_event(&g.config, event);
                     }
                 }
-                return Ok(json!(messages));
+                json!(messages)
+            };
+            if let GetSessionMessages { session_id } = &self {
+                return Ok(messages_for(session_id));
             }
+            let GetSnapshot { session_id, count, edits, loop_revision } = &self else { unreachable!() };
             let ctrl = app.as_ref().and_then(|app| app.try_state::<AppController>());
             let mut value = snapshot(AppController::state_snapshot(&g, true, |id|
-                ctrl.as_ref().map_or(0, |c| c.session_locks.queued_count(id))), permissions);
+                ctrl.as_ref().map_or(0, |c| c.session_locks.queued_count(id))), permissions, session_id.as_deref());
+            // Use the same locked state and redaction as the normal history read.
+            if let Some(id) = session_id {
+                if let Some(s) = value["sessions"].as_array().and_then(|rows| rows.iter().find(|s| s["id"] == *id)) {
+                    if s["message_count"] != json!(count) || s["message_edits"] != json!(edits)
+                        || s["active_loop"]["target"]["revision"] != json!(loop_revision)
+                    {
+                        value["history"] = json!({"id": id, "messages": messages_for(id)});
+                    }
+                }
+            }
             value["alert_lookup"] = json!(true);
             value["alerts"] = json!(tasks::task_alerts(&g, 64));
             return Ok(value);
         }
         let app = app.ok_or("桌面尚未启动")?;
         let c = app.try_state::<AppController>().ok_or("桌面正在初始化")?;
-        let snap = |s| snapshot(s, permissions);
+        let snap = |s| snapshot(s, permissions, None);
         if let GetTurnReceipt { client_request_key } = &self {
             return Ok(match c.get_turn_receipt(device, client_request_key) {
                 Some(r) => json!({"session_id":r.session_id,"snapshot":snap(r.snapshot)}),
@@ -372,7 +401,7 @@ impl Command {
         }
         c.require_task_writer()?;
         Ok(match self {
-            GetTaskAlert { .. } | TaskLogs { .. } | GetSnapshot | GetTurnReceipt { .. } | GetSessionMessages { .. } | GetSessionBatches { .. } | Dispatch { .. } | OpenAttachment { .. } => unreachable!(),
+            GetTaskAlert { .. } | TaskLogs { .. } | GetSnapshot { .. } | GetTurnReceipt { .. } | GetSessionMessages { .. } | GetSessionBatches { .. } | Dispatch { .. } | OpenAttachment { .. } => unreachable!(),
             SaveSettings { config, fields } => snap(c.edit_config(|old| merge_config(config, old, fields))?),
             GetModelSettings { refresh } => {
                 let mut payload = c.get_model_settings(refresh).await;
@@ -622,14 +651,20 @@ mod tests {
         let source = std::sync::Arc::new(Mutex::new(state));
         let permissions = ["view".to_string()];
         let run = |cmd: Command| cmd.run(None, std::sync::Arc::downgrade(&source), &permissions, "test");
-        let snap = run(Command::GetSnapshot).await.unwrap();
+        let snap = run(Command::GetSnapshot { session_id: None, count: None, edits: None, loop_revision: None }).await.unwrap();
         assert_eq!(snap["alerts"].as_array().unwrap().len(), 64);
         assert!(!snap["alerts"].as_array().unwrap().iter().any(|a| a["id"] == id));
-        let target = run(Command::GetTaskAlert { id: id.clone() }).await.unwrap();
+        let lookup = || serde_json::from_value(json!({"cmd":"get_task_alert","id":id})).unwrap();
+        let target = run(lookup()).await.unwrap();
         assert_eq!(target["session"], "s");
         assert_eq!(target["message"], "m");
-        source.lock().unwrap().persisted.sessions.clear();
-        assert!(run(Command::GetTaskAlert { id }).await.unwrap().is_null());
+        // Retain another conversation, including when its task number is reused.
+        {
+            let mut g = source.lock().unwrap();
+            g.persisted.sessions[0].id = "other".into();
+            g.persisted.tasks[0].session_id = Some("other".into());
+        }
+        assert_eq!(run(lookup()).await.unwrap(), json!({"deleted": true}));
     }
 
     #[test]
@@ -641,7 +676,7 @@ mod tests {
         let (desktop, mobile) = crate::runner::derive_new_session_titles(&state.config, None, &title, &[]);
         state.persisted.sessions[0].title = desktop;
         state.persisted.sessions[0].mobile_title = Some(mobile);
-        let summary = snapshot(AppController::state_snapshot(&state, true, |_|0), &[]);
+        let summary = snapshot(AppController::state_snapshot(&state, true, |_|0), &[], None);
         assert!(!summary["sessions"].to_string().contains("abcdefgh"));
         let raw = format!("{}{}\n{}", "文".repeat(74), state.config.gmail_app_password, "尾".repeat(3000));
         let mut event: ProcessEvent = serde_json::from_value(json!({
@@ -651,6 +686,51 @@ mod tests {
         clean_event(&state.config, &mut event);
         assert!(!event.title.contains("abcdef"));
         assert_eq!(event.detail.unwrap(), raw.replace(&state.config.gmail_app_password, "[已隐藏]"));
+    }
+
+    #[tokio::test]
+    async fn workspace_reads_resident_live_and_isolated_windows_without_native_handles() {
+        let mut state = crate::runner::SharedInner::default();
+        state.persisted = tasks::tests::fixture();
+        let mut window = crate::stream_parser::AcpWindow::default();
+        window.update(&json!({"used":20000,"size":100000}));
+        let reading = window.finish("private-thread", &json!({"id":4,"result":{"stopReason":"end_turn","usage":{"totalTokens":90000}}}));
+        let session = &mut state.persisted.sessions[0];
+        session.allowed_agents = crate::models::AgentKind::all();
+        let reply = &mut session.messages[0];
+        reply.sender = crate::models::ChatSender::Gemini;
+        reply.turn_meta = Some(crate::models::MessageTurnMeta {step:1,context_usage:Some(reading.clone()),..Default::default()});
+        session.native_sessions.insert("Gemini".into(),crate::models::AgentNativeSession {
+            session_id:"private-thread".into(),last_synced_message_id:Some(reply.id.clone()),..Default::default()
+        });
+        let mut isolated = reply.clone();
+        isolated.id = "review".into();
+        let usage = isolated.turn_meta.as_mut().unwrap().context_usage.as_mut().unwrap();
+        usage.isolated = true;
+        usage.used_tokens = Some(85000);
+        session.messages.push(isolated);
+        state.live_runs.push(serde_json::from_value(json!({"run_id":"live","session_id":"s","task_id":"T103",
+            "step_index":1,"agent":"Gemini","label":"test","elapsed_secs":1,"context_usage":reading})).unwrap());
+        let source = std::sync::Arc::new(Mutex::new(state));
+        let run = |cmd: Command| cmd.run(None, std::sync::Arc::downgrade(&source), &[], "test");
+        let snap = run(Command::GetSnapshot { session_id: None, count: None, edits: None, loop_revision: None }).await.unwrap();
+        assert_eq!(snap["context_meter"],true);
+        let resident = &snap["sessions"][0]["context_usage"]["Gemini"];
+        assert_eq!(resident["used_tokens"],20000);
+        assert_eq!(resident["breakdown"]["reference_total_tokens"],90000);
+        assert_eq!(snap["live_runs"][0]["context_usage"],*resident);
+        let history = run(Command::GetSessionMessages {session_id:"s".into()}).await.unwrap();
+        assert_eq!(history.as_array().unwrap().last().unwrap()["turn_meta"]["context_usage"]["used_tokens"],85000);
+        assert!(!snap.to_string().contains("private-thread") && !history.to_string().contains("private-thread"));
+        let resume = |count| serde_json::from_value::<Command>(json!({
+            "cmd":"get_snapshot", "sessionId":"s", "count":count,"edits":0
+        })).unwrap();
+        let fresh = run(resume(1)).await.unwrap();
+        assert_eq!(fresh["history"]["messages"],history);
+        assert_eq!(fresh["live_runs"],snap["live_runs"]);
+        assert_eq!(history.as_array().unwrap().len(), 3);
+        assert!(run(resume(3)).await.unwrap().get("history").is_none());
+        assert!(run(serde_json::from_value(json!({"cmd":"get_snapshot"})).unwrap()).await.unwrap().get("history").is_none());
     }
 
     #[tokio::test]
@@ -678,12 +758,44 @@ mod tests {
             "agent":"Gpt","label":"测试","elapsed_secs":1,"events":[running]})).unwrap());
         let source = std::sync::Arc::new(Mutex::new(state));
         let run = |cmd: Command| cmd.run(None, std::sync::Arc::downgrade(&source), &[], "test");
-        assert_eq!(run(Command::GetSnapshot).await.unwrap()["live_runs"][0]["events"][0]["detail"],full);
+        assert_eq!(run(Command::GetSnapshot { session_id: Some("s".into()), count: None, edits: None, loop_revision: None }).await.unwrap()["live_runs"][0]["events"][0]["detail"],full);
         for _ in 0..2 {
             let history = run(Command::GetSessionMessages { session_id:"s".into() }).await.unwrap();
             assert!(history.is_array());
             assert_eq!(history[0]["turn_meta"], json!({"step":1,"role":"execute","requested":"xhigh","mapped":"high"}));
             assert_eq!(history[0]["process_events"][0], json!(event));
+        }
+    }
+
+    #[tokio::test]
+    async fn background_commands_do_not_inflate_phone_snapshots() {
+        let mut state = crate::runner::SharedInner::default();
+        let command = |id:&str, detail:&str| json!({
+            "id":id,"kind":"Command","status":"Done","title":"Ran command: test","timestamp":"t","detail":detail
+        });
+        for (sid, events) in [("open", vec![command("one", "$ test\nok")]),
+            ("busy", vec![command("big", &"x".repeat(450_000)); 32])] {
+            state.live_runs.push(serde_json::from_value(json!({
+                "run_id":sid,"session_id":sid,"task_id":"T103","step_index":2,
+                "agent":"Gpt","label":"test","elapsed_secs":45,"events":events,
+                "pending_approval":{"request_id":"approve","run_id":sid,"session_id":sid,
+                    "agent":"Gpt","tool_name":"test","summary":"check","detail":"why"}
+            })).unwrap());
+        }
+        let source = std::sync::Arc::new(Mutex::new(state));
+        for sid in [None, Some("open"), Some("busy")] {
+            let snap = Command::GetSnapshot { session_id:sid.map(String::from), count:None, edits:None, loop_revision:None }
+                .run(None, std::sync::Arc::downgrade(&source), &[], "test").await.unwrap();
+            let runs = &snap["live_runs"];
+            assert_eq!(runs[1]["pending_approval"]["request_id"], "approve");
+            assert_eq!(runs[1]["step_index"], 2);
+            assert_eq!(runs[0]["events"].as_array().unwrap().len(), usize::from(sid == Some("open")));
+            if sid == Some("busy") {
+                assert_eq!(runs[1]["events"][31]["detail"].as_str().unwrap().len(), 450_000);
+            } else {
+                assert_eq!(runs[1]["events"],json!([]));
+                assert!(snap.to_string().len() < 16_384);
+            }
         }
     }
 
@@ -786,7 +898,7 @@ mod tests {
     fn chat_options_survive_snapshot_refresh_and_require_task_control() {
         let state = crate::runner::SharedInner::default();
         let snap = AppController::state_snapshot(&state, true, |_| 0);
-        assert_eq!(snapshot(snap, &["view".into()])["chat_options"], true);
+        assert_eq!(snapshot(snap, &["view".into()], None)["chat_options"], true);
         let command: Command = serde_json::from_value(json!({
             "cmd":"send_chat_message", "content":"整理测试结果", "selectedAgent":"All",
             "newSessionAllowedAgents":["Gpt","Gemini"], "newSessionProjectId":"p",

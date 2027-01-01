@@ -4,6 +4,21 @@ use crate::mobile_protocol::transport::{Headers, Request};
 use tls::phone::{Event, Phone};
 const CH: Channel = [91; 16];
 
+#[test]
+fn relay_frame_spacing_leaves_room_across_second_boundaries() {
+    // Delay up to 200 ms of traffic just before one fixed-second boundary.
+    assert!(FRAME_GAP * 24 >= Duration::from_secs(1));
+    for offset in 0..1000 {
+        let mut count = 0;
+        for i in 0..80 {
+            let sent = offset + i * FRAME_GAP.as_millis() as usize;
+            let arrived = if sent < 1000 { sent + 200 } else { sent };
+            if arrived / 1000 == 1 { count += 1; }
+        }
+        assert!(count < 32);
+    }
+}
+
 thread_local! {
     static DESKTOP_OFFSET: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
 }

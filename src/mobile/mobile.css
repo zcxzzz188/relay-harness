@@ -1,9 +1,6 @@
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  background: #f6f8fb;
-  color: #15243d;
-  font: 16px/1.6 system-ui, sans-serif;
+/* Scope the tool pages to avoid changing the mounted conversation. */
+html:has(.mobile-shell), body:has(.mobile-shell), #root:has(.mobile-shell) {
+  background: var(--bg-canvas);
 }
 .mobile-shell {
   min-height: 100vh;
@@ -14,64 +11,70 @@ body {
   display: flex;
   flex-direction: column;
 }
-.mobile-shell header, .mobile-shell nav {
+/* The legacy dark theme assigns its own text color to disabled main buttons. */
+.mobile-shell .ui-control:disabled { color: var(--text-muted-on-subtle); }
+.mobile-shell > header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  min-height: 52px;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  font: var(--font-title);
 }
-.mobile-shell header { padding: 20px; font-size: 21px; }
-.status {
-  padding: 3px 12px;
-  border-radius: 20px;
-  background: #e8edf4;
-  color: #485972;
-  font-size: 14px;
+.mobile-shell header .return-chat {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--target-size);
+  min-height: var(--target-size);
+  padding: var(--space-1);
+  color: var(--accent);
+  background: none;
+  border: 0;
+  border-radius: var(--radius-sm);
+  font: var(--font-control);
+  cursor: pointer;
 }
-.mobile-shell main { margin: auto 0; text-align: center; padding: 24px 20px 48px; }
-.devices {
+.mobile-shell header .return-chat:hover { background: var(--bg-hover); }
+.mobile-shell:is(.tasks, .connection-page) > header .status {
+  color: var(--text-secondary);
+  background: transparent;
+  font: var(--font-detail);
+}
+.mobile-shell h1 { font: 600 21px/1.4 var(--font-sans); margin: var(--space-4) 0 var(--space-2); }
+.mobile-shell p { font: var(--font-body); color: var(--text-secondary); margin: var(--space-3) 0; }
+.mobile-shell small { display: block; font: var(--font-detail); color: var(--text-secondary); margin-top: var(--space-1); }
+.mobile-shell .phone-nav { position: sticky; bottom: 0; z-index: 2; }
+.mobile-shell.accounts .phone-nav button:not([aria-current]) { color: var(--text-secondary); }
+.mobile-shell.accounts .phone-nav button[aria-current]:enabled {
+  color: var(--accent);
+  background: transparent;
+  border-radius: 0;
+}
+#connect {
+  padding: var(--space-5) var(--space-5) calc(var(--space-5) + env(safe-area-inset-bottom));
+  text-align: start;
+}
+#connect .devices {
+  display: block;
+  margin: var(--space-6) auto;
   width: min(62%, 224px);
-  stroke: #315d9f;
+  stroke: var(--accent);
   stroke-width: 3;
   stroke-linecap: round;
 }
-.mobile-shell h1 { font-size: 26px; margin: 20px 0 8px; }
-.mobile-shell p { font-size: 15px; color: #54657e; margin: 0 0 28px; }
-.mobile-shell button { border: 0; background: none; font: inherit; }
-.mobile-shell main button {
-  border-radius: 12px;
-  width: min(100%, 300px);
-  min-height: 48px;
-  background: #dde6f3;
-  color: #536581;
+#connect > .tool-button { margin-block: var(--space-1); }
+#connect .secondary { margin-inline-end: var(--space-2); }
+#connect .ag-btn-primary { width: 100%; }
+#connect .check-code { display: block; margin-block: var(--space-3); font: var(--font-title); letter-spacing: 2px; }
+#connect .connection-settings, #connect .connection-version {
+  margin-top: var(--space-5);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
 }
-.mobile-shell main button:not(:disabled) { color: #fff; background: #23559f; }
-.mobile-shell main button + button { margin-top: 10px; }
-.check-code { display: block; margin: 10px 0; font-size: 22px; letter-spacing: 2px; }
-.mobile-shell small { display: block; margin-top: 14px; color: #62728b; }
-#connect button.secondary,
-#connect button.check-update {
-  width: auto;
-  padding: 0 12px;
-  background: transparent;
-}
-#connect button.secondary:not(:disabled),
-.mobile-shell main button.check-update:not(:disabled) { color: #23559f; }
-.mobile-shell nav { position: sticky; bottom: 0; z-index: 2; }
-.mobile-shell nav button:not(:disabled) { color: #194f9b; }
-.mobile-shell nav button:disabled { opacity: .58; }
-.mobile-shell header .return-chat { font-size: 16px; color: #23559f; min-height: 44px; }
-#connect {padding: 12px 20px 22px;}
-.mobile-shell nav {
-  background: white;
-  border-top: 1px solid #dfe5ed;
-  padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
-  font-size: 14px;
-}
-.mobile-shell nav > * { flex: 1; text-align: center; line-height: 44px; color: #718096; }
-.mobile-shell nav a {
-  background: #e6effe;
-  color: #194f9b;
-  font-weight: 600;
-  text-decoration: none;
-  border-radius: 12px;
-}
+#connect .connection-version { display: flex; align-items: center; justify-content: space-between; }
+#connect .check-update { color: var(--accent); border: 0; }
+#connect button.secondary:enabled { color: var(--accent); }
+#connect p[role=status] { color: var(--text-primary); background: none; }

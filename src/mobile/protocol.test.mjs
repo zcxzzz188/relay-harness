@@ -15,6 +15,29 @@ test("启动时原生状态回调丢失可超时重查，迟到的回调不能�
   await assert.rejects(stale,/查询超时/);
 });
 
+test("回前台先核对快照，已加载且未变化的对话不重复请求，隐藏的对话不抢连接",()=>{
+  const history={id:"a",count:4,edits:1};
+  const session={id:"a",message_count:4,message_edits:1};
+  assert.equal(shouldReloadHistory(history,"a",session),false);
+  assert.equal(shouldReloadHistory(history,undefined,{...session,message_count:5}),false);
+  assert.equal(shouldReloadHistory(null,undefined,session),false);
+  assert.equal(shouldReloadHistory(null,"a",session),true);
+  assert.equal(shouldReloadHistory({...history,error:"offline"},"a",session),true);
+});
+
+test("后台中断读取后，消息增删、原位编辑和循环步骤变化都能补读",()=>{
+  const history={id:"a",count:4,edits:1};
+  const session={id:"a",message_count:4,message_edits:1};
+  for(const change of [{message_count:5},{message_count:3},{message_edits:2}]) {
+    assert.equal(shouldReloadHistory(history,"a",{...session,...change}),true);
+  }
+  const loop={...session,active_loop:{target:{revision:"r2"}}};
+  assert.equal(shouldReloadHistory(history,"a",loop),true);
+  assert.equal(shouldReloadHistory({...history,loopRevision:"r1"},"a",loop),true);
+  assert.equal(shouldReloadHistory({...history,loopRevision:"r2"},"a",loop),false);
+  assert.equal(shouldReloadHistory({...history,loopRevision:"r2"},"a",session),true);
+});
+
 test("回执只移除已发送的正文，保留前插、中间修改、末尾续写及新表情",()=>{
   let text="首条消息", sent=Array.from(text,()=>true);
   for (const [next,expected] of [["首条消息续写","续写"],["前首条消息续写","前续写"],["前首条🐈消息续写","前🐈续写"],
@@ -35,6 +58,15 @@ test("首次忙碌和后续临时断网保留配对，明确撤权才清除",()=
     assert.equal(mergeConnection(connected,{state,paired:false}),connected);
   }
   assert.deepEqual(mergeConnection(connected,{state:"revoked",paired:false}),{state:"revoked",paired:false});
+});
+
+test("后台撤权后的空配对查询保留撤权原因，重新扫码仍能建立连接",()=>{
+  const revoked={state:"revoked",paired:false};
+  const cleared={state:"unpaired",paired:false};
+  assert.equal(mergeConnection(revoked,cleared),revoked);
+  assert.equal(mergeConnection({state:"busy",paired:false},cleared),cleared);
+  const connected={state:"online",paired:true,meta:full};
+  assert.equal(mergeConnection(revoked,connected),connected);
 });
 
 test("两种串行顺序共用串行开关，不选中并发",()=>{
@@ -566,6 +598,45 @@ test("对话停止、运行中暂停、排队暂停和接手都发送同一批�
     assert.throws(() => batchAction({...target,live_key:""}, action), /缺少当前运行步骤/);
   }
   assert.throws(() => batchAction(target, "takeover"), /请选择接手成员/);
+});
+
+test("自定义步骤独立协商，单成员一到多步保留每次选的模型与档位", () => {
+  const choices = [{agent:"Gpt",model:"model-a",effort:"high"}, {agent:"Gpt",model:"model-b",effort:"medium"},
+    {agent:"Gpt",model:"model-a",effort:"max"}];
+  for (const reverse of [false,true]) for (const receipt of [false,true]) {
+    const features = [...full.features, ...(reverse ? ["reverse_serial"] : []),
+      ...(receipt ? ["submit_turn","turn_receipts"] : [])];
+    const current = mobileCapabilities({...full,features:[...features,"custom_steps"]});
+    const old = mobileCapabilities({...full,features});
+    assert.equal(current.customSteps,true);
+    assert.equal(old.customSteps,false);
+    assert.equal(mobileCapabilities({...full,features:[...features,"custom_steps"],permissions:["view"]}).customSteps,false);
+    for (const count of [1,2,3]) {
+      const payload = {selectedAgent:"All",newSessionAllowedAgents:["Gpt"],content:"审查页面",attachments:[{file_name:"图.png"}],
+        chatOptions:{mode:"Custom",selections:{},custom_steps:choices.slice(0,count)}};
+      const before = structuredClone(payload);
+      const request = chatRequest(current,"Custom",payload,"once");
+      assert.equal(request.command,receipt ? "submit_turn" : "send_chat_message");
+      assert.deepEqual(receipt ? request.args.turn : request.args,before);
+      assert.throws(()=>chatRequest(old,"Custom",payload,"once"),/草稿已保留/);
+      assert.throws(()=>chatRequest(old,"Custom",{selectedAgent:"Auto"},"once"),/草稿已保留/);
+      assert.deepEqual(payload,before);
+    }
+  }
+});
+
+test("旧手机正反序都用 All 和 Serial，旧桌面无工作区不降级提交新模式", () => {
+  const old = mobileCapabilities({...full,features:[...full.features,"reverse_serial"]});
+  for (const reverse of [false,true]) {
+    const payload = {selectedAgent:"All",content:"按原顺序",chatOptions:{mode:"Serial",selections:{},...(reverse && {reverse})}};
+    assert.deepEqual(chatRequest(old,reverse?"ReverseSerial":"Serial",payload,"k").args,payload);
+  }
+  const form = mobileCapabilities({...full,permissions:["view","tasks"],features:["tasks","task_control","extended"]});
+  assert.ok(form.canDispatch && form.extended && !form.composer && !form.workspace && !form.uploads);
+  for (const mode of ["Custom","Collab","Loop"]) {
+    const payload = {selectedAgent:"All",content:"保留",attachments:[{file_name:"图.png"}]};
+    assert.throws(()=>chatRequest(form,mode,payload,"once"),/草稿已保留/);
+  }
 });
 
 test("同一成员的执行和审查独立发送，旧工作区不把协作当成全员并发", () => {

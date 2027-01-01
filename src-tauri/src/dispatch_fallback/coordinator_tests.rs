@@ -6,7 +6,7 @@ fn route(subject: &str, body: &str, id: u32) -> RoutedDispatchEmail {
     let raw=format!("From: user@example.org\r\nSubject: {subject}\r\nMessage-ID: <m{id}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}");
     let mut out = PollOutcome::default();
     PollFilter::default()
-        .accept(7, id, raw.as_bytes(), &mut out)
+        .decode_candidate(7, id, raw.as_bytes(), &mut out)
         .unwrap();
     out.emails.remove(0)
 }
@@ -19,18 +19,16 @@ fn response(v: Value) -> semantic_router::SemanticOutput {
 }
 async fn run(route: RoutedDispatchEmail, prior: Option<&Draft>, v: Value) -> Interpretation {
     let mut calls = 0;
-    let r = MailDispatchCoordinator::interpret(
-        route,
-        prior,
-        &[],
-        "test",
-        SemanticMode::Online,
-        |_, _| {
-            calls += 1;
-            async move { Ok(response(v)) }
-        },
-    )
-    .await;
+    // Exercise model decoding directly, including inputs now handled locally.
+    let mail = match route {
+        RoutedDispatchEmail::Incoming(m) | RoutedDispatchEmail::FastControl { mail: m, .. } => m,
+        _ => panic!(),
+    };
+    let r = semantic::online(mail, prior, &[], "test", |_, _| {
+        calls += 1;
+        let output = response(v.clone());
+        async move { Ok(output) }
+    }).await;
     assert_eq!(calls, 1);
     r
 }
@@ -277,7 +275,7 @@ async fn compact_dispatch_and_misplaced_file_list_keep_the_plan() {
 }
 
 #[tokio::test]
-async fn online_failures_never_run_the_embedded_protocol() {
+async fn m2_online_failures_never_run_ambiguous_embedded_protocol() {
     for error in [
         "timeout",
         "error",
@@ -287,7 +285,7 @@ async fn online_failures_never_run_the_embedded_protocol() {
         "bounds",
     ] {
         let mut calls = 0;
-        let r = route("[HARNESS] T900 DISPATCH", "步骤：1. GPT：汇总", 1);
+        let r = route("[HARNESS] T900 DISPATCH", "背景材料，是否执行待定\n步骤：1. GPT：汇总", 1);
         let result = MailDispatchCoordinator::interpret(
             r,
             None,
@@ -310,7 +308,7 @@ async fn online_failures_never_run_the_embedded_protocol() {
             },
         )
         .await;
-        assert_eq!(calls, 1);
+        assert_eq!(calls, if matches!(error,"timeout"|"length"){2}else{1});
         assert!(matches!(result.outcome, Outcome::TechnicalUnavailable(_)) && !result.cancel)
     }
 }
@@ -688,17 +686,15 @@ async fn expand_whole_table_and_middle_slot_then_reindex_remaining_holes() {
     for mode in [SemanticMode::Disabled, SemanticMode::Unavailable] {
         for base in [&blank, &d] {
             let r = route("Re: 表", "步骤：1. GPT：甲\n2. Gemini：乙", 2);
-            let next = work(
-                MailDispatchCoordinator::interpret(
-                    r,
-                    Some(base),
-                    &[],
-                    "test",
-                    mode,
-                    |_, _| async { panic!() },
-                )
-                .await,
-            );
+            let result = MailDispatchCoordinator::interpret(
+                r, Some(base), &[], "test", mode, |_, _| async { panic!() },
+            ).await;
+            if mode == SemanticMode::Disabled && matches!(base.pending_slot, Some(Slot::StepSlot(_))) {
+                assert!(matches!(result.outcome, Outcome::TechnicalUnavailable(_)));
+                assert!(!result.cancel);
+                continue;
+            }
+            let next = work(result);
             assert!(next.request.independent_steps);
             let tail = if base.chain_key == d.chain_key && !base.step_slots.is_empty() {
                 1
@@ -1010,4 +1006,67 @@ async fn semantic_fallback_rejects_ultra_step_requesting_subagent() {
         .await,
     );
     assert!(ok.pending_slot.is_none());
+}
+
+
+#[tokio::test]
+async fn m2_semantic_goal_maps_to_five_modes() {
+    for (line, mode, count, rounds) in [
+        ("单次 GPT",ExecutionMode::Serial,1,None),
+        ("协作 GPT -> Gemini",ExecutionMode::Collab,2,None),
+        ("并行 GPT + Gemini",ExecutionMode::Parallel,2,None),
+        ("循环 4轮 Gemini -> GPT",ExecutionMode::Loop,2,Some(4)),
+        ("自定义 1.GPT(high) -> 2.Gemini -> 3.GPT",ExecutionMode::Custom,3,None)
+    ] {
+        let d = work(run(route("核账","请复核这笔账",1),None,json!({
+            "intent_note":"办理","action":"dispatch","task":"核对金额","execution_mode":line
+        })).await);
+        assert!(d.pending_slot.is_none(),"{:?}",d.pending_issues);
+        assert_eq!((d.request.task.mode,d.request.task.steps.len(),d.request.max_rounds),(mode,count,rounds));
+        assert!(d.request.task.steps.iter().all(|s|s.instruction=="核对金额" && s.role.is_some()));
+        println!("M2 {line} steps={count} rounds={rounds:?}");
+    }
+    for line in ["循环 2轮 GPT -> Gemini","自定义 1.GPT -> 3.Gemini","并行 GPT + GPT","协作 GPT"] {
+        let r = run(route("核账","请核账",2),None,json!({
+            "intent_note":"办理","action":"dispatch","task":"核对金额","execution_mode":line
+        })).await;
+        assert!(matches!(r.outcome,Outcome::TechnicalUnavailable(_)));
+    }
+}
+
+
+#[tokio::test]
+async fn m2_invalid_explicit_step_keeps_valid_rows_and_files_without_model() {
+    let r = route("核对", "步骤：1. GPT：核对\n2. Unknown：复查\n返回文件：D:\\核对.txt", 3);
+    let d = work(MailDispatchCoordinator::interpret(r,None,&[],"test",SemanticMode::Online,
+        |_,_| async {panic!("explicit protocol called model")}).await);
+    assert_eq!(d.pending_slot,Some(Slot::StepSlot(1)));
+    assert_eq!(d.request.task.steps.len(),1);
+    assert_eq!(d.files, [r"D:\核对.txt"]);
+}
+
+#[tokio::test]
+async fn m2_quota_no_retry_truncated_once_and_malformed_never_dispatches() {
+    for (reason,expected) in [("Gemini 额度耗尽或限流，请等待重置，已暂停语义调用。",1),
+        ("invalid",1), ("conflicting_notify",1), ("MAX_TOKENS",2), ("truncated",2)] {
+        let mut calls=0;
+        let result=MailDispatchCoordinator::interpret(route("核对","请复核金额",1),None,&[],"test",
+            SemanticMode::Online,|_,_| {
+                calls+=1;
+                async move {
+                    let mut r=response(json!({"intent_note":"办理","action":"dispatch","task":"核对"}));
+                    match reason {
+                        "invalid"=>r.content="{}".into(),
+                        "conflicting_notify"=>r.content=json!({"intent_note":"办理","action":"notify"}).to_string(),
+                        "MAX_TOKENS"=>r.finish_reason=Some(reason.into()),
+                        "truncated"=>r.content.pop().map(|_|()).unwrap(),
+                        _=>return Err(reason.into()),
+                    }
+                    Ok(r)
+                }
+            }).await;
+        assert_eq!(calls,expected);
+        assert!(matches!(result.outcome,Outcome::TechnicalUnavailable(_)));
+        println!("M2 {reason} calls={calls} starts=0");
+    }
 }

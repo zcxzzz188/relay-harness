@@ -1,18 +1,27 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { reconcile, type TaskAlert, type Inbox } from "./taskAlerts";
+import { jumpQueue, reconcile, type ActiveJump, type NotificationClickTarget, type TaskAlert, type Inbox } from "./taskAlerts";
 
-export function useTaskAlerts(refresh: unknown, approvals: string, open: (target: TaskAlert | null) => void, mobile = false) {
+export function useNotificationClicks(take:()=>Promise<NotificationClickTarget | null | undefined>, failed:(error:unknown)=>void) {
+  const [activeJump,setActiveJump]=useState<ActiveJump>();
+  const [queue]=useState(()=>jumpQueue(take,setActiveJump,failed));
+  return {activeJump,...queue};
+}
+
+export function useTaskAlerts(refresh: unknown, approvals: string, mobile = false) {
   const [enabled, setEnabled] = useState(() => localStorage.getItem("task-alerts") !== "off");
   const [unread, setUnread] = useState<TaskAlert[]>([]);
   const tasks = useRef<TaskAlert[]>([]);
   const inbox = useRef<Inbox | null>(null);
   const ready = useRef(false);
-  const handler = useRef(open);
-  handler.current = open;
+  const clicks=useNotificationClicks(()=>invoke<NotificationClickTarget|null>("take_notification_target"),console.error);
+  const sequence = useRef(0);
+  const applied = useRef(0);
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
 
-  function update(rows: TaskAlert[], on: boolean, read: string[] = []) {
+  function update(rows: TaskAlert[], on: boolean, read: NotificationClickTarget[] = []) {
     if (!ready.current) {
       try { inbox.current = JSON.parse(localStorage.getItem("task-inbox") || "null"); }
       catch { inbox.current = null; }
@@ -25,30 +34,31 @@ export function useTaskAlerts(refresh: unknown, approvals: string, open: (target
     if (!changed) return;
     setUnread(rows.filter(t => next.unread.includes(t.id)));
     void invoke("task_notifications", {count: next.unread.length, show, clear}).catch(console.error);
-    localStorage.setItem("task-inbox", JSON.stringify(next));
+    // A failed persistence write must not strand the next native click.
+    try { localStorage.setItem("task-inbox", JSON.stringify(next)); }
+    catch (error) { console.error(error); }
+  }
+  async function refreshAlerts(current:()=>boolean) {
+    const ticket=++sequence.current;
+    const rows=await invoke<TaskAlert[]>("notification_tasks");
+    if (current() && applied.current<ticket) {
+      applied.current=ticket;
+      update(rows,enabledRef.current);
+    }
+    return tasks.current;
   }
   useEffect(() => {
     let stale = false;
-    if (refresh) void invoke<TaskAlert[]>("notification_tasks").then(rows => {
-      if (!stale) update(rows, enabled);
-    }).catch(console.error);
-    return () => { stale = true; };
+    if (refresh) void refreshAlerts(()=>!stale).catch(console.error);
+    return () => { stale=true; };
   }, [refresh, approvals, enabled]);
   useEffect(() => {
     if (mobile) return;
     if (!refresh) return;
     // Drain after subscribing. A cold-start click can precede both WebView and inbox.
     let stale = false;
-    const drain = async (payload?: string) => {
-      if (stale) return;
-      const id = payload || await invoke<string | null>("take_notification_target");
-      if (!id) return;
-      const rows = await invoke<TaskAlert[]>("notification_tasks");
-      handler.current(rows.find(t => t.id === id) ?? null);
-    };
-    const stop = listen<string | null>("harness:open-task", ({payload}) => {
-      void drain(payload || undefined).catch(console.error);
-    });
+    const drain = () => { if (!stale) void clicks.drain(); };
+    const stop = listen("harness:open-task", drain);
     void stop.then(()=>drain()).catch(console.error);
     return () => { stale = true; void stop.then(unlisten => unlisten()); };
   }, [mobile, Boolean(refresh)]);
@@ -58,11 +68,11 @@ export function useTaskAlerts(refresh: unknown, approvals: string, open: (target
     setEnabled(on);
   }
   function readSession(session: string) {
-    if (ready.current) update(tasks.current, enabled, unread.filter(t => t.session === session).map(t => t.id));
+    if (ready.current) update(tasks.current, enabled, unread.filter(t => t.session === session));
   }
-  function readAlert(target: TaskAlert) {
-    if (inbox.current?.seen[target.id] === target.kind + "/" + target.token)
-      update(tasks.current, enabled, [target.id]);
+  function readAlert(target: NotificationClickTarget) {
+    if (ready.current) update(tasks.current, enabledRef.current, [target]);
   }
-  return {enabled, toggle, unread, readSession, readAlert};
+  const currentAlert=(id:string)=>tasks.current.find(t=>t.id===id);
+  return {enabled, toggle, unread, readSession, readAlert, refreshAlerts, currentAlert, ...clicks};
 }

@@ -84,10 +84,18 @@ pub(crate) struct Batch {
     pub(crate) control: runner::mobile::Control,
     session: String,
     dispatch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) done_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mail_sender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mail_title: Option<String>,
     pub(crate) local: bool,
     at: i64,
     steps: Vec<Step>,
     outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_note: Option<String>,
     delivery: Option<String>,
     #[serde(default)]
     pub(crate) explicit_files: bool,
@@ -124,6 +132,20 @@ struct Step {
 }
 
 impl Batch {
+    // Only the reply that advanced this handle can identify a legacy thread.
+    // A request alone may have fallen back to an unreported CLI default.
+    pub(crate) fn native_models(&self, mode: ExecutionMode, session: &str, agent: AgentKind, reply: &str)
+        -> Option<(Option<&str>, &str)>
+    {
+        if self.session != session || mode == ExecutionMode::Loop
+            || (self.local && mode == ExecutionMode::Parallel && self.steps.len() == 1)
+        {
+            return None;
+        }
+        let step = self.steps.iter().find(|s| s.agent == agent && !s.review && s.reply.as_deref() == Some(reply))?;
+        Some((step.model.as_deref(), step.reported.as_deref()?))
+    }
+
     pub(crate) fn local_chat(session: &str, trigger: &str, task_id: &str, steps: &[TaskStep]) -> Self {
         Self::new(session, trigger, &format!("local:{task_id}"), steps, true)
     }
@@ -139,6 +161,9 @@ impl Batch {
             control: runner::mobile::Control::new(local),
             session: session.into(),
             dispatch: digest(dispatch),
+            done_message_id: None,
+            mail_sender: None,
+            mail_title: None,
             local,
             at: chrono::Utc::now().timestamp_millis(),
             active: true,
@@ -159,6 +184,7 @@ impl Batch {
                 })
                 .collect(),
             outcome: None,
+            failure_note: None,
             delivery: None,
             explicit_files: false,
             files: vec![],
@@ -248,6 +274,7 @@ impl Batch {
             batch.control.step = task.steps.get(start).map(|s| s.index).unwrap_or_default();
             batch.control.generation += 1;
             batch.outcome = None;
+            batch.failure_note = None;
             let completed = record.paused_state.as_ref().map(|p|p.completed_outputs.as_slice()).unwrap_or_default();
             batch.sync_steps(task, start, completed);
         }
@@ -258,7 +285,19 @@ impl Batch {
             // Local quota retries may cover only one participant of a parallel run.
             let partial = record.mode != ExecutionMode::Loop && b.local
                 && outcome == "completed" && b.steps.iter().any(|s| s.reply.is_none());
-            b.outcome = Some(if partial { "partial" } else { outcome }.into());
+            let outcome = if partial { "partial" } else { outcome };
+            b.outcome = Some(outcome.into());
+            // A step error belongs to this dispatch only while its failed checkpoint
+            // still identifies the same unfinished step. Never borrow the task log.
+            b.failure_note = if matches!(outcome, "failed" | "partial") {
+                record.paused_state.as_ref().filter(|p| {
+                    matches!(p.pause_reason, PauseReason::StepFailed)
+                        && p.task.task_id == record.task_id && b.matches(&p.session_id, &p.task)
+                        && p.task.steps.get(p.failed_step_pos).is_some_and(|step|
+                            b.steps.iter().any(|s| s.number == step.index && s.reply.is_none()))
+                        && !p.failure_reason.trim().is_empty()
+                }).map(|p| p.failure_reason.clone())
+            } else { None };
         }
     }
     pub fn report(&mut self, step: usize, model: Option<String>, acp_effort: Option<crate::agent::AcpEffort>) {
@@ -313,6 +352,9 @@ impl Batch {
                 }
                 .into(),
             );
+            if b.done_message_id.is_none() {
+                b.done_message_id.clone_from(&pending.message_id);
+            }
             b.delivery = Some(delivery.into());
             b.files = pending
                 .attachments
@@ -388,8 +430,18 @@ impl ReturnFile {
     pub(super) fn read(&self,key:&str,offset:u64)->Option<Value>{
         use std::io::{Read,Seek,SeekFrom};
         use base64::Engine;
-        if key!=self.key || offset>self.size || self.path.canonicalize().ok()?!=self.path {return None}
-        let mut f=std::fs::File::open(&self.path).ok()?;
+        if key!=self.key || offset>self.size {return None}
+        let path = self.path.canonicalize().ok()?;
+        if path != self.path {
+            // A stored canonical path may predate the attachment root junction.
+            // Only the root may change, never the path beneath it.
+            let root = crate::config::legacy_attachments_dir();
+            let saved = self.path.to_str()?;
+            let relative = std::path::Path::new(saved.strip_prefix(r"\\?\").unwrap_or(saved))
+                .strip_prefix(&root).ok()?;
+            if path != root.canonicalize().ok()?.join(relative) { return None }
+        }
+        let mut f=std::fs::File::open(path).ok()?;
         let unchanged=|f:&std::fs::File| f.metadata().is_ok_and(|m|m.is_file() && m.len()==self.size && m.modified().ok()==Some(self.modified));
         if !unchanged(&f){return None}
         f.seek(SeekFrom::Start(offset)).ok()?;
@@ -403,6 +455,45 @@ pub(super) fn return_file(db:&PersistedState,id:&str,key:&str)->Option<ReturnFil
     let rows=rows(db,&[],&[]);
     let row=rows.iter().find(|r|r.id==id)?;
     row.files(row.batch?).into_iter().find_map(|(_,_,f)|f.filter(|f|f.key==key))
+}
+
+#[test]
+#[ignore = "requires an existing attachment root junction and archived returns"]
+fn read_migrated_attachments_and_returns() {
+    use crate::{config, runner::validate_attachment_path};
+    let db: PersistedState = serde_json::from_slice(&std::fs::read(config::state_path()).unwrap()).unwrap();
+    let root = config::legacy_attachments_dir();
+    let mut opened = 0;
+    let mut prefixed = 0;
+    for session in &db.sessions {
+        for a in session.messages.iter().flat_map(|m| &m.attachments) {
+            let raw = a.file_path.strip_prefix(r"\\?\").unwrap_or(&a.file_path);
+            if !std::path::Path::new(raw).starts_with(root.join(&session.id)) || !std::path::Path::new(raw).is_file() {
+                continue;
+            }
+            let path = validate_attachment_path(&a.file_path).unwrap();
+            assert!(config::contains_attachment(&path, Some(&session.id)));
+            let bound = ReturnFile::bind("test", 0, &a.file_path, path.metadata().unwrap().len()).unwrap();
+            bound.read(&bound.key, 0).unwrap();
+            opened += 1;
+            prefixed += usize::from(raw != a.file_path);
+        }
+    }
+    let mut archives = 0;
+    for batch in db.tasks.iter().flat_map(|t| &t.batches) {
+        for f in &batch.returns {
+            let raw = f.path.to_str().unwrap();
+            if !std::path::Path::new(raw.strip_prefix(r"\\?\").unwrap_or(raw))
+                .starts_with(root.join(&batch.session).join("returns")) { continue }
+            let path = validate_attachment_path(raw).unwrap();
+            let result = return_file(&db, &batch.id, &f.key).unwrap().read(&f.key, 0).unwrap();
+            assert_eq!(result["total"], f.size);
+            println!("mobile return {raw} -> {} bytes={}", path.display(), f.size);
+            archives += 1;
+        }
+    }
+    println!("readable session attachments={opened} prefixed={prefixed} returns={archives}");
+    assert!(opened > 0 && archives > 0);
 }
 
 struct Row<'a> {
@@ -428,15 +519,42 @@ fn review_verdict(message: &ChatMessage) -> &str {
 }
 
 impl Row<'_> {
+    fn batch_messages(&self) -> &[ChatMessage] {
+        let Some(b) = self.batch else { return &[] };
+        let messages = &self.session.messages;
+        let Some(start) = messages.iter().rposition(|m| key(&b.session, &m.id) == b.id) else {
+            return &[];
+        };
+        let next = self.record.and_then(|r| r.batches.iter().skip_while(|other| other.id != b.id)
+            .skip(1).find(|other| other.session == b.session));
+        let tail = &messages[start + 1..];
+        let end = next.map_or(tail.len(), |next| tail.iter()
+            .position(|m| key(&b.session, &m.id) == next.id).unwrap_or(0));
+        &tail[..end]
+    }
+
+    fn failed_message(&self) -> Option<&ChatMessage> {
+        let b = self.batch?;
+        self.batch_messages().iter().rev().find(|m| {
+            m.task_id.as_deref() == Some(self.task) && m.sender != ChatSender::Me && !m.is_queued
+                && !b.steps.iter().any(|s| s.reply.as_ref() == Some(&m.id))
+                && m.turn_meta.as_ref().is_some_and(|meta|
+                    !meta.superseded && meta.status.as_deref() == Some("failed"))
+        })
+    }
+
     fn notification_message(&self, kind: &str) -> Option<String> {
         let messages = &self.session.messages;
         let Some(b) = self.batch else {
             return messages.iter().rev().find(|m| m.task_id.as_deref() == Some(self.task)).map(|m| m.id.clone());
         };
         if kind == "completed" {
-            if self.record.is_some_and(|r| r.loop_state.is_some()) {
-                return messages.iter().rev()
-                    .find(|m| m.task_id.as_deref() == Some(self.task) && m.is_status)
+            if self.record.is_some_and(|r| r.loop_state.is_some() && r.batches.last().is_some_and(|last| last.id == b.id)) {
+                return self.batch_messages().iter().rev()
+                    .find(|m| m.task_id.as_deref() == Some(self.task) && !m.is_status &&
+                        m.turn_meta.as_ref().is_some_and(|meta| !meta.superseded && meta.review.is_some()))
+                    .or_else(|| self.batch_messages().iter().rev()
+                        .find(|m| m.task_id.as_deref() == Some(self.task) && m.is_status))
                     .map(|m| m.id.clone());
             }
             if let Some(review) = b.steps.iter().rev().find(|s| s.review).and_then(|s| s.reply.clone()) {
@@ -446,23 +564,14 @@ impl Row<'_> {
         let reply = b.steps.iter().rev().find_map(|s| s.reply.clone());
         let trigger = || messages.iter().rposition(|m| key(&self.session.id, &m.id) == b.id);
         if matches!(kind, "failed" | "partial" | "interrupted") {
-            if b.local {
-                if let Some(m) = messages.iter().rev().find(|m| {
-                    m.task_id.as_deref() == Some(self.task)
-                        && m.turn_meta.as_ref().is_some_and(|meta| meta.mode == Some(ExecutionMode::Parallel)
-                            && matches!(meta.status.as_deref(), Some("stopped" | "failed")))
-                }) {
+            if kind != "interrupted" {
+                if let Some(m) = self.failed_message() {
                     return Some(m.id.clone());
                 }
             }
             // A failed step has no verified reply. Only look within this dispatch.
             if let Some(start) = trigger() {
-                let next = self.record.and_then(|r| r.batches.iter().skip_while(|other| other.id != b.id)
-                    .skip(1).find(|other| other.session == b.session));
-                let tail = &messages[start + 1..];
-                let end = next.map_or(tail.len(), |next| tail.iter()
-                    .position(|m| key(&b.session, &m.id) == next.id).unwrap_or(0));
-                if let Some(m) = tail[..end].iter().rev().find(|m| {
+                if let Some(m) = self.batch_messages().iter().rev().find(|m| {
                     m.task_id.as_deref() == Some(self.task) && m.sender != ChatSender::Me &&
                         !m.is_queued && !b.steps.iter().any(|s| s.reply.as_ref() == Some(&m.id))
                 }) {
@@ -493,8 +602,17 @@ impl Row<'_> {
             && m.sender == ChatSender::from(step.agent))
         .then_some(m)
     }
+    fn completed_review(&self) -> Option<&crate::models::ReviewOutcome> {
+        if self.status != "completed" { return None; }
+        let step = self.batch?.steps.iter().rev().find(|s| s.review)?;
+        self.reply(step)?.turn_meta.as_ref()?.completed_review()
+    }
+
     fn view(&self, cfg: &AppConfig, project: &str, detail: bool) -> Value {
-        let summary = if let Some(r) = self.record.filter(|r| r.loop_state.is_some() && self.status == "completed") {
+        let review = self.completed_review();
+        let summary = if let Some(result) = review {
+            Some(label(cfg, &result.reason))
+        } else if let Some(r) = self.record.filter(|r| r.loop_state.is_some() && self.status == "completed") {
             Some(label(cfg, &r.current_step))
         } else if self.status == "completed" {
             self.batch
@@ -513,7 +631,7 @@ impl Row<'_> {
         let mut data = json!({
             "id":self.id,"task":label(cfg,self.task),"session":session,"session_id":self.session.id,
             "project":label(cfg,project),"status":self.status,"source":self.source,"at":self.at,
-            "note":clean(cfg,&self.note),"summary":summary,
+            "note":clean(cfg,&self.note),"summary":summary,"review_status":review.map(|r| r.completion_label()),
             "title":self.batch.and_then(|b|b.phone_title.as_ref()).map(|v|label(cfg,v)),
             "mode":self.record.map(|r|r.mode.as_zh()),
             "progress":self.batch.map(|b|(b.steps.iter().filter(|s|s.reply.is_some()).count(),b.steps.len())) ,
@@ -578,8 +696,7 @@ impl Row<'_> {
             for a in &m.attachments {
                 if files.iter().any(|(name,size,_)|name==&a.file_name && *size==a.size_bytes){continue}
                 let bound=ReturnFile::bind(&b.id,files.len(),&a.file_path,a.size_bytes)
-                    .filter(|f|crate::config::session_attachments_dir(&self.session.id).canonicalize()
-                        .is_ok_and(|root|f.path.starts_with(root)));
+                    .filter(|f|crate::config::contains_attachment(&f.path, Some(&self.session.id)));
                 files.push((a.file_name.clone(),a.size_bytes,bound));
             }
         }
@@ -816,6 +933,8 @@ fn rows<'a>(db: &'a PersistedState, queue: &'a [Waiting], live: &'a [LiveStepRun
 
 #[derive(Serialize)]
 pub(crate) struct TaskAlert {
+    #[serde(skip)]
+    updated: String,
     title: String,
     body: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -827,6 +946,28 @@ pub(crate) struct TaskAlert {
     task: String,
     message: Option<String>,
     request: Option<String>,
+}
+
+// Match the execution metadata stripped by cleanReply before taking a preview.
+static REPLY_FIELD: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"^(?:(?:本次(?:会话)?)?实际(?:执行)?模型(?:(?:与|及|和|、)?(?:实际)?(?:生效)?(?:推理)?(?:档位|强度))?",
+        r"|实际(?:生效)?(?:推理)?(?:档位|强度)|独立性待核实|本次审查回报模型)(?:[：:（]|均为|为执行端未提供|$)"
+    )).unwrap()
+});
+
+fn reply_summary(text: &str) -> &str {
+    text.lines().find_map(|line| {
+        let line = line.trim().trim_start_matches(['#', '*', '>', '•', '-', ' '])
+            .trim_end_matches(['*', '：', ':', ' ']);
+        if line.starts_with("```") || line.starts_with("~~~")
+            || matches!(line, "" | "提示词要求的" | "任务完成" | "已完成" | "执行结果" | "结果"
+                | "执行信息" | "执行端信息" | "模型与推理强度")
+            || REPLY_FIELD.is_match(&line.replace("**", "")) {
+            return None;
+        }
+        Some(line)
+    }).unwrap_or_default()
 }
 
 // Use the same batch identity and outcome rules as the phone detail page.
@@ -842,42 +983,91 @@ fn notification_body(cfg: &AppConfig, row: &Row<'_>, kind: &str) -> String {
     };
     match kind {
         "completed" => {
-            if let Some(r) = row.record.filter(|r| r.loop_state.is_some()) {
+            let summary = |m: &ChatMessage| {
+                let clean_text = clean(cfg, &m.content);
+                reason(reply_summary(&clean_text))
+            };
+            let steps = row.batch.map(|b| b.steps.as_slice()).unwrap_or_default();
+            let last = |review| steps.iter().rev().filter(|s| s.review == review)
+                .find_map(|s| row.reply(s));
+            let execution = last(false).map(summary).filter(|s| !s.is_empty());
+            let decision = |verdict: &str, why: &str| {
+                let detail = if verdict == "通过" {
+                    execution.clone().unwrap_or_else(|| reason(why))
+                } else {
+                    reason(why)
+                };
+                if detail.is_empty() || detail == "未提供结构化理由" {
+                    format!("审查{verdict}，点按查看答复。")
+                } else {
+                    format!("审查{verdict}，{detail}")
+                }
+            };
+            if let Some(r) = row.record.filter(|r| r.loop_state.is_some() && r.batches.last().is_some_and(|b| b.id == row.id)) {
+                let messages = row.batch_messages();
+                if let Some(review) = messages.iter().rev().filter(|m| m.task_id.as_deref() == Some(row.task))
+                    .filter_map(|m| m.turn_meta.as_ref()).filter(|meta| !meta.superseded)
+                    .find_map(|meta| meta.review.as_ref()) {
+                    return decision(&review.verdict, &review.reason);
+                }
                 return reason(&r.current_step);
             }
-            if let Some(step) = row.batch.and_then(|b| b.steps.iter().rev().find(|s| s.review)) {
-                return match row.reply(step).map(review_verdict) {
-                    Some("通过") => "已完成，审查通过。".into(),
-                    Some("不通过") => "审查未通过，请查看审查意见并决定如何修改。".into(),
-                    _ => "已完成，审查结论未明确，请核对答复。".into(),
-                };
+            if let Some(step) = steps.iter().rev().find(|s| s.review) {
+                if let Some(reply) = row.reply(step) {
+                    if let Some(review) = reply.turn_meta.as_ref().and_then(|m| m.review.as_ref()) {
+                        return decision(&review.verdict, &review.reason);
+                    }
+                    let review = runner::extract_review_verdict_details(&reply.content);
+                    if review.verdict != "未明确" {
+                        return decision(review.verdict, &review.reason);
+                    }
+                }
+                return "已完成，审查结论未明确，请核对答复。".into();
             }
-            "已完成，点按查看答复。".into()
+            execution.unwrap_or_else(|| "已完成，点按查看答复。".into())
         }
         "approval" => "需要你的确认，请查看操作并选择批准或拒绝。".into(),
         "takeover" => {
-            let paused = row.record.and_then(|r| r.paused_state.as_ref());
+            let paused = row.record.filter(|r| runner::mobile::pause_target(r, row.session)
+                .is_some_and(|target| row.batch.is_none_or(|b| b.id == target.batch)))
+                .and_then(|r| r.paused_state.as_ref())
+                .filter(|p| row.batch.is_none_or(|b| b.matches(&p.session_id, &p.task)));
+            let step = paused.and_then(|p| p.task.steps.get(p.failed_step_pos))
+                .map(|s| format!("步骤 {}（{}）", s.index, s.agent.display_name())).unwrap_or_default();
             if paused.is_some_and(|p| p.quota_wait.is_some()) {
-                return "额度耗尽，已暂停。可等待自动恢复或选择成员接手。".into();
+                return format!("{step}额度耗尽，恢复后自动继续。可打开对话点“接手”更换成员。");
             }
             if paused.is_some_and(|p| p.task.mode == ExecutionMode::Collab && matches!(p.pause_reason, PauseReason::StepBoundary)) {
                 if let Some(review) = row.batch.and_then(|b| b.steps.iter().find(|s| s.review))
                     .and_then(|s| row.reply(s)).and_then(|m| m.turn_meta.as_ref()?.review.as_ref()) {
-                    return format!("审查{}，{}。请打开对话接手。", review.verdict, reason(&review.reason));
+                    return format!("审查{}，{}。已暂停，请打开对话接手。", review.verdict, reason(&review.reason));
                 }
+            }
+            if paused.is_some_and(|p| matches!(p.pause_reason, PauseReason::PendingNextRound)) {
+                return "已暂停，请确认是否继续下一轮。".into();
             }
             let why = paused.map(|p| match p.pause_reason {
                 PauseReason::ManualStop => "已手动停止等待".to_owned(),
                 PauseReason::StepBoundary => "已按请求暂停执行".to_owned(),
+                PauseReason::UnclearVerdict => "审查结论未明确，请核对答复".to_owned(),
+                PauseReason::RecoveryInterrupted => "自动恢复中断，请先回电脑核实进度".to_owned(),
                 _ => reason(&p.failure_reason),
             }).filter(|s| !s.is_empty())
-                .unwrap_or_else(|| reason(&row.note));
-            if why.is_empty() { "已暂停，请打开对话选择接手。".into() }
-            else { format!("已暂停待接手，{why}。请打开对话选择接手。") }
+                .unwrap_or_default();
+            let action = if paused.is_some_and(|p| p.task.mode == ExecutionMode::Loop) { "继续" } else { "接手" };
+            let why = if why.is_empty() { "进度待核实" } else { &why };
+            format!("请打开对话点“{action}”。{step}已暂停，{why}。")
         }
         "delivery" => "结果回信失败，请检查邮箱设置和日志。".into(),
         "interrupted" => "已停止，已完成的操作保留。点按查看进度。".into(),
-        "partial" => "部分步骤失败，请查看结果和日志。".into(),
+        "failed" | "partial" => {
+            let why = row.batch.and_then(|b| b.failure_note.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| row.failed_message().map(|m| m.content.as_str()))
+                .map(reason).filter(|s| !s.is_empty()).unwrap_or_else(|| "原因未提供".into());
+            if kind == "partial" { format!("部分步骤失败（{why}），请查看结果和日志。") }
+            else { format!("执行失败（{why}），请查看对话和日志。") }
+        }
         "rejected" => "尚未执行，请查看待补内容并补充信息。".into(),
         _ => "执行失败，请查看失败原因和日志。".into(),
     }
@@ -896,7 +1086,7 @@ pub(crate) fn task_alerts(state: &SharedInner, limit: usize) -> Vec<TaskAlert> {
         let title = runner::mobile_conversation_title(&state.config, r.session, r.record);
         if r.record.is_none() {
             let n=db.mail_notices.iter().find(|n| n.id==r.id)?;
-            return Some(TaskAlert {title,body:notification_body(&state.config,&r,"rejected"),pause:None,id:r.id,kind:"rejected",token:n.token.clone(),session:n.session_id.clone(),
+            return Some(TaskAlert {updated: r.session.updated_at.clone(),title,body:notification_body(&state.config,&r,"rejected"),pause:None,id:r.id,kind:"rejected",token:n.token.clone(),session:n.session_id.clone(),
                 task:label(&state.config,&n.task_label),message:Some(n.message_id.clone()),request:None});
         }
         let record = r.record?;
@@ -916,9 +1106,10 @@ pub(crate) fn task_alerts(state: &SharedInner, limit: usize) -> Vec<TaskAlert> {
         let generation = r.batch.map(|b| b.control.generation).or(record.legacy_generation).unwrap_or(0);
         let token = approval.map(|p| digest(&p.request_id)[..16].to_string())
             .unwrap_or_else(|| generation.to_string());
-        let message = r.notification_message(kind);
+        let message = if matches!(kind, "takeover" | "approval") { None } else { r.notification_message(kind) };
         let pause = (kind == "takeover").then(|| runner::mobile::pause_target(record, r.session)).flatten();
         Some(TaskAlert {
+            updated: record.updated_at.clone(),
             title, body: notification_body(&state.config, &r, kind), pause,
             id: r.id, kind, token, session: r.session.id.clone(), task: r.task.into(),
             message, request: approval.map(|p| p.request_id.clone()),
@@ -926,17 +1117,59 @@ pub(crate) fn task_alerts(state: &SharedInner, limit: usize) -> Vec<TaskAlert> {
     }).take(limit).collect()
 }
 
+// Old clicks carry the batch id, not the conversation id. A running batch can
+// disappear from task_alerts without its conversation having been deleted.
+pub(crate) fn lookup_task_alert(state: &SharedInner, id: &str, rejected_message: Option<&str>) -> Value {
+    if let Some(alert) = task_alerts(state, usize::MAX).into_iter().find(|a| a.id == id) {
+        return json!(alert);
+    }
+    let db = state.notice_view();
+    let owner = db.tasks.iter().find_map(|task| {
+        if task.batches.is_empty() {
+            let sid = task.session_id.as_deref()?;
+            return (key(sid, &format!("legacy:{}", task.task_id)) == id).then_some(sid);
+        }
+        task.batches.iter().find(|b| b.id == id).map(|b| b.session.as_str())
+    });
+    let deleted = match owner {
+        Some(sid) => !db.sessions.iter().any(|s| s.id == sid),
+        // Settling a mail notice removes its row but keeps the original message.
+        None => rejected_message.is_some_and(|message| !message.is_empty()
+            && !db.sessions.iter().any(|s| s.messages.iter().any(|m| m.id == message))),
+    };
+    if deleted { json!({"deleted": true}) } else { Value::Null }
+}
+
 pub(super) fn with_alerts(mut meta: crate::mobile_protocol::DesktopMeta, source: &Weak<Mutex<SharedInner>>)
     -> crate::mobile_protocol::DesktopMeta {
     // A busy writer must not block the relay or appear to clear the inbox.
     let Some(source) = source.upgrade() else { return meta };
     let Ok(state) = source.try_lock() else { return meta };
-    let alerts = task_alerts(&state, 64);
+    let mut alerts = task_alerts(&state, 64);
     drop(state);
     meta.alerts = Some(alerts.iter().map(|a| (a.id.clone(), a.kind.into(), a.token.clone())).collect());
     if !meta.permissions.iter().any(|p| p == "view") { return meta; }
-    // Preserve every legacy tuple. Add presentation data in priority order within the LAN limit.
+    // Preserve the pending-first inbox, but spend the limited metadata bytes
+    // on new events first. Old pauses must not crowd out today's answer.
+    alerts.sort_by(|a,b| b.updated.cmp(&a.updated));
+    let targets = meta.protocol_minor >= 1 && meta.features.iter().any(|f| f == "alert_targets");
     for alert in alerts {
+        if targets {
+            use crate::mobile_protocol::AlertTargetMeta;
+            let target = if let Some(p) = &alert.pause {
+                AlertTargetMeta {
+                    batch: Some(p.batch.clone()), step: Some(p.step), revision: Some(p.revision.clone()),
+                    ..Default::default()
+                }
+            } else if alert.request.is_some() || alert.message.is_some() {
+                AlertTargetMeta { request: alert.request.clone(), message: alert.message.clone(), ..Default::default() }
+            } else { continue };
+            meta.alert_targets.insert(alert.id.clone(), target);
+            if serde_json::to_vec(&meta).map_or(true, |wire| wire.len() > 8192) {
+                meta.alert_targets.remove(&alert.id);
+                break;
+            }
+        }
         meta.alert_titles.insert(alert.id.clone(), alert.title.chars().take(48).collect());
         meta.alert_bodies.insert(alert.id.clone(), alert.body);
         if serde_json::to_vec(&meta).map_or(true, |wire| wire.len() > 8192) {
@@ -953,7 +1186,7 @@ pub(super) fn with_alerts(mut meta: crate::mobile_protocol::DesktopMeta, source:
 #[cfg(test)]
 fn phone_alerts(source: &Weak<Mutex<SharedInner>>) -> Option<Vec<(String,String,String)>> {
     with_alerts(crate::mobile_protocol::DesktopMeta {
-        alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(),
+        alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(), alert_targets: Default::default(),
         desktop_version: "test".into(), protocol_major: 1, protocol_minor: 0, instance_id: "test".into(),
         receipt_scope: None, permissions: vec!["view".into()], features: vec![],
     }, source).alerts

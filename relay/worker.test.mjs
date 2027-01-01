@@ -11,6 +11,7 @@ test("only verified upgrades reach the configured DO; client headers stay outsid
   const room = randomId()
   const host = "relay.probe.invalid"
   const calls = []
+  let forwarded
   const env = {
     RELAY_HOST: host, ROOM_ID: room, VERIFY_KEY: enc(await crypto.subtle.exportKey("raw", key.publicKey)),
     ROOM: {
@@ -19,7 +20,8 @@ test("only verified upgrades reach the configured DO; client headers stay outsid
         assert.equal(name, room)
         return { fetch(_url, init) {
           assert.deepEqual(Object.keys(init.headers).sort(), ["Upgrade", "X-Route"])
-          assert.equal(JSON.parse(init.headers["X-Route"]).room, room)
+          forwarded = JSON.parse(init.headers["X-Route"])
+          assert.equal(forwarded.room, room)
           return new Response()
         } }
       }
@@ -44,6 +46,17 @@ test("only verified upgrades reach the configured DO; client headers stay outsid
   for (const token of [desktop, await ticket("device"), await ticket("candidate")])
     assert.equal((await request(token)).status, 200)
   assert.deepEqual(calls, [room, room, room])
+
+  await t.test("only a signed device upgrade can pass a well-formed previous channel", async () => {
+    const old = randomId()
+    for (const [role, value] of [["device",old],["device","bad"],["candidate",old],["desktop",old]]) {
+      const response = await worker.fetch(new Request("https://"+host+"/relay/v2", {headers:{
+        Upgrade:"websocket", Authorization:"Bearer "+await ticket(role), "Relay-Previous-Channel":value
+      }}),env)
+      assert.equal(response.status,200)
+      assert.equal(forwarded.previous, role==="device" && value===old ? old : undefined)
+    }
+  })
 
   await t.test("bounded early iat costs no Upgrade time and never extends expiry or signed TTL", async t => {
     calls.length = 0
@@ -340,7 +353,7 @@ test("multi-device slots coexist without eviction and revoke independently", t =
   assert.deepEqual(desk.sent.shift(), f2After)
 })
 
-function connectDevice(room, route) {
+function connectDevice(room, route, previous) {
   // Node's Response does not support the Workers 101 upgrade extension.
   const response = globalThis.Response
   const pair = globalThis.WebSocketPair
@@ -348,7 +361,7 @@ function connectDevice(room, route) {
     globalThis.WebSocketPair = class { 0 = socket(); 1 = socket() }
     globalThis.Response = class { constructor(_, options) { Object.assign(this, options) } }
     const result = room.fetch({ headers: { get: () => JSON.stringify({
-      role: "device", jti: route.route_id, exp: route.expires, generation: 0
+      role: "device", jti: route.route_id, exp: route.expires, generation: 0, previous
     }) } })
     assert.equal(result.status, 101)
   } finally {
@@ -357,6 +370,31 @@ function connectDevice(room, route) {
     else globalThis.WebSocketPair = pair
   }
 }
+
+test("switch routes immediately only with the current device channel, once", () => {
+  const { desk, phone, frame } = peers(now() + 3600)
+  const a = phone.deserializeAttachment()
+  const b = { ...a, channel: randomId(), route_id: randomId(), second: now() }
+  const other = socket(b)
+  const sockets = [desk, phone, other]
+  const room = new Room({getWebSockets: () => sockets, acceptWebSocket: ws => sockets.push(ws)})
+  desk.serializeAttachment({role:"desktop", generation:5, revision:1, slots:{devices:[a,b].map(({route_id,expires})=>({route_id,expires}))}})
+  const attempt = (previous, exp = a.expires) => room.fetch({headers:{get:()=>JSON.stringify({
+    role:"device", jti:a.route_id, exp, generation:0, previous
+  })}}).status
+  room.webSocketMessage(phone, frame.buffer)
+  assert.equal(attempt(b.channel),409)
+  assert.equal(attempt(a.channel,a.expires-1),403)
+  assert.equal(attempt(undefined),409)
+  desk.sent.length=0
+  connectDevice(room,a,a.channel)
+  assert.deepEqual(desk.sent.map(f=>f[1]),[5,2])
+  assert.equal(phone.readyState,3)
+  assert.equal(other.readyState,1)
+  assert.equal(attempt(a.channel),409)
+  room.webSocketClose(phone,4000)
+  assert.equal(sockets[3].readyState,1)
+})
 
 test("a verified reconnect replaces only its silent device channel after a network loss", t => {
   let clock = Date.now()

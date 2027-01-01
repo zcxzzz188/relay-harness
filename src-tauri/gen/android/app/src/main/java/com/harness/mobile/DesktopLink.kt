@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -88,7 +89,7 @@ internal class Vault(context: Context, candidate: Boolean = false) {
 
 // The QR fixes both the TLS name and the only allowed destination IP.
 // Even a DNS change between pairing and reconnect cannot select a different address.
-internal class DesktopLink(record: JSONObject, private val protocol: Int, private val hello: String? = null) {
+internal class DesktopLink(record: JSONObject, private val protocol: Int, private val hello: String) {
     private val ip = record.getString("ip")
     private val host = record.getString("host")
     val instance = record.getString("instance_id")
@@ -121,6 +122,8 @@ internal class DesktopLink(record: JSONObject, private val protocol: Int, privat
         }
         val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
         client = OkHttpClient.Builder()
+            // Retire idle sockets before the desktop's 8s header deadline.
+            .connectionPool(ConnectionPool(1, LAN_IDLE_SECONDS, TimeUnit.SECONDS))
             .proxy(Proxy.NO_PROXY)
             .dns(object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> {
@@ -140,10 +143,21 @@ internal class DesktopLink(record: JSONObject, private val protocol: Int, privat
 
     fun cancel() = client.dispatcher.cancelAll()
 
-    private fun request(path: String, data: JSONObject? = null, bearer: String? = null, etag: String = "", key: String = "", revision: String = ""): JSONObject {
+    fun close() {
+        cancel()
+        client.connectionPool.evictAll()
+        client.dispatcher.executorService.shutdown()
+    }
+
+    internal fun requestBuilder(path: String): Request.Builder {
         val builder = Request.Builder().url("https://$host:38473/api/v1/$path")
             .header("X-Harness-Protocol-Major", protocol.toString())
-        if (path == "meta" && hello != null) builder.header("X-Harness-Client", hello)
+        if (path == "meta") builder.header("X-Harness-Client", hello)
+        return builder
+    }
+
+    private fun request(path: String, data: JSONObject? = null, bearer: String? = null, etag: String = "", key: String = "", revision: String = ""): JSONObject {
+        val builder = requestBuilder(path)
         if (key.isNotEmpty()) builder.header("Idempotency-Key", key)
         if (revision.isNotEmpty()) builder.header("If-Match", "\"$revision\"")
         if (etag.isNotEmpty()) {

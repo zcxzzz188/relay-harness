@@ -88,6 +88,8 @@ export function interruptedNotice(pairing: boolean) {
 }
 
 export function mergeConnection<T extends {state:string;paired:boolean;meta?:DesktopMeta}>(prev:T,next:T):T {
+  // After revocation Android clears the pairing. Its next status adds no new information.
+  if (prev.state==="revoked" && next.state==="unpaired") return prev;
   if (next.state==="busy" || next.state==="limited") {
     return next.paired && !prev.paired ? {...prev,paired:true} : prev;
   }
@@ -157,6 +159,7 @@ export function mobileCapabilities(meta?: DesktopMeta) {
     chatOptions: workspace && canDispatch && (legacy || has("chat_options")),
     loopMode: workspace && canDispatch && has("loop_mode") && has("chat_options") && has("submit_turn") && has("turn_receipts"),
     collab: workspace && canDispatch && has("chat_options") && has("collab"),
+    customSteps: workspace && canDispatch && has("chat_options") && has("custom_steps"),
     reverseSerial: workspace && canDispatch && has("reverse_serial"),
     projectBrowser: workspace && canDispatch && has("project_browser"),
     syncUsage: overview && has("sync_usage"),
@@ -167,16 +170,24 @@ export function mobileCapabilities(meta?: DesktopMeta) {
   };
 }
 
-type TurnSupport = Pick<ReturnType<typeof mobileCapabilities>, "submitTurn" | "chatOptions" | "reverseSerial"> & {collab?: boolean; loopMode?: boolean};
+type TurnSupport = Pick<ReturnType<typeof mobileCapabilities>, "submitTurn" | "chatOptions" | "reverseSerial"> & {collab?: boolean; loopMode?: boolean; customSteps?: boolean};
 type ChatPayload = {
   selectedAgent: string | null;
-  chatOptions?: {mode?: string; reverse?: boolean; selections: object; roles?: object; max_rounds?: number};
+  chatOptions?: {mode?: string; reverse?: boolean; selections: object; roles?: object; max_rounds?: number; custom_steps?: object[]};
   [field: string]: unknown;
 };
 
 // The raw draft mode must be checked before unsupported controls disappear.
 export function chatRequest(support: TurnSupport, mode: string | null, payload: ChatPayload, clientRequestKey: string) {
   const {chatOptions, ...fields} = payload;
+  if (mode === "Custom" || chatOptions?.mode === "Custom" || chatOptions?.custom_steps) {
+    if (!support.customSteps || !support.chatOptions || chatOptions?.mode !== "Custom" ||
+        !chatOptions.custom_steps?.length || fields.selectedAgent !== "All")
+      throw Error("当前对话无法按自定义步骤执行，草稿已保留，请重新选择执行方式。");
+    return support.submitTurn
+      ? {command:"submit_turn", args:{clientRequestKey, turn:payload}}
+      : {command:"send_chat_message", args:payload};
+  }
   if (mode === "Loop" || mode === "loop" || chatOptions?.mode === "Loop") {
     if (!support.loopMode || !support.submitTurn || !support.chatOptions || !chatOptions?.roles || fields.selectedAgent !== "All")
       throw Error("当前桌面不支持循环，草稿已保留，请重新选择执行方式。");
@@ -439,11 +450,14 @@ export function selectSessionBatch(
 }
 
 export function shouldReloadHistory(
-  history: { id: string; error?: string } | null,
+  history: { id: string; count?: number; edits?: number; loopRevision?: string; error?: string } | null,
   historyId: string | undefined,
+  session?: Pick<Session, "id" | "message_count" | "message_edits" | "active_loop">,
 ): boolean {
   if (!historyId) return false;
-  return !history || history.id !== historyId || Boolean(history.error);
+  if (!history || history.id !== historyId || history.error) return true;
+  return session?.id === historyId && (history.count !== session.message_count ||
+    history.edits !== session.message_edits || history.loopRevision !== session.active_loop?.target.revision);
 }
 
 export type SavedScrollState = {

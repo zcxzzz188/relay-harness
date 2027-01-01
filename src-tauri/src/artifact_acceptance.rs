@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
-use crate::models::{DispatchTask, ReturnFilesSpec, TaskStep};
+use crate::models::{DispatchTask, ExecutionMode, ReturnFilesSpec, StepRole, TaskStep};
 
 struct InputFingerprint {
     path: PathBuf,
@@ -59,6 +59,58 @@ pub(crate) mod tests {
             input,
             gate,
         }
+    }
+
+    #[test]
+    fn collab_shared_goal_verifies_each_report_only_at_its_own_step() {
+        let fixture = fixture();
+        let report = fixture.dir.join("realdevice-fix-report.md");
+        let review = fixture.dir.join("realdevice-fix-review.md");
+        let goal = format!(
+            "报告 {}，审查 {}，含 APK 链接。",
+            report.display(),
+            review.display()
+        );
+        let task: DispatchTask = serde_json::from_value(serde_json::json!({
+            "task_id":"T-fix", "description":goal, "mode":"Collab",
+            "steps":[
+                {"index":1,"role":"execute","agent":"Gpt","instruction":goal,"effort":"High"},
+                {"index":2,"role":"review","agent":"Gpt","instruction":goal,"effort":"Max"}
+            ],
+            "requirements":"", "return_files":{"Explicit":[review, report]},
+            "expected_return":"报告与审查", "checkpoints":"", "reply_to":"", "email_id":"test"
+        }))
+        .unwrap();
+        let capture = |i: usize| {
+            ReportAcceptance::capture(&task, &task.steps[i], &fixture.dir)
+                .unwrap()
+                .unwrap()
+        };
+        let execute = capture(0);
+        assert_eq!(execute.paths, [report.clone()]);
+        assert!(execute.verify(false).is_err());
+        fs::write(&report, "执行记录").unwrap();
+        execute.verify(false).unwrap();
+        let check = capture(1);
+        assert_eq!(check.paths, [review.clone()]);
+        assert!(check.verify(false).is_err());
+        fs::write(&review, "审查记录").unwrap();
+        check.verify(false).unwrap();
+    }
+
+    #[test]
+    fn collab_labels_override_names_and_review_matches_a_filename_token() {
+        let goal = "执行报告：review.md，审查报告：check.md";
+        assert_eq!(collab_report_role(goal, "review.md"), StepRole::Execute);
+        assert_eq!(collab_report_role(goal, "check.md"), StepRole::Review);
+        assert_eq!(
+            collab_report_role("", "task-REVIEW-T1.md"),
+            StepRole::Review
+        );
+        assert_eq!(
+            collab_report_role("", "review/preview.md"),
+            StepRole::Execute
+        );
     }
 
     #[test]
@@ -177,6 +229,34 @@ pub struct ReportAcceptance {
     require_sha: bool,
 }
 
+fn collab_report_role(goal: &str, path: &str) -> StepRole {
+    let label = goal.split_once(path).map_or("", |(prefix, _)| {
+        prefix.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | '`'))
+    });
+    if ["审查", "审查报告", "评审", "评审报告", "复核", "复核报告"]
+        .iter()
+        .any(|s| label.ends_with(s))
+    {
+        return StepRole::Review;
+    }
+    if label.ends_with("执行报告") || label.ends_with("执行") {
+        return StepRole::Execute;
+    }
+    let stem = Path::new(path)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    if stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|s| s.eq_ignore_ascii_case("review"))
+        || ["审查", "评审", "复核"].iter().any(|s| stem.contains(s))
+    {
+        StepRole::Review
+    } else {
+        StepRole::Execute
+    }
+}
+
 pub fn report_paths_for_step(task: &DispatchTask, step: &TaskStep) -> Vec<String> {
     let Some(ReturnFilesSpec::Explicit(files)) = &task.return_files else {
         return Vec::new();
@@ -187,6 +267,23 @@ pub fn report_paths_for_step(task: &DispatchTask, step: &TaskStep) -> Vec<String
             Path::new(raw)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        })
+        .filter(|raw| {
+            // A shared goal names both outputs. Filter before explicit matching and
+            // agent-name fallback so neither can reintroduce the other role's file.
+            if let (ExecutionMode::Collab, Some(role)) = (task.mode, step.role) {
+                if task.description.contains(raw.as_str()) {
+                    return collab_report_role(&task.description, raw) == role;
+                }
+                if task
+                    .steps
+                    .iter()
+                    .all(|s| s.instruction.contains(raw.as_str()))
+                {
+                    return collab_report_role(&step.instruction, raw) == role;
+                }
+            }
+            true
         })
         .collect();
     let explicit: Vec<_> = reports

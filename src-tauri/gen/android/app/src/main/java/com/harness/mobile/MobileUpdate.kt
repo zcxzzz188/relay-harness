@@ -1,13 +1,12 @@
 package com.harness.mobile
 
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.widget.Toast
+import com.google.android.material.snackbar.Snackbar
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withResumed
@@ -142,7 +141,10 @@ internal class MobileUpdate(private val activity: MainActivity) {
     private var showResult = false
     private var downloading = false
 
-    private fun message(text: String) = Toast.makeText(activity, text, Toast.LENGTH_SHORT).show()
+    private var dismissRelease: (() -> Unit)? = null
+
+    private fun message(text: String) =
+        Snackbar.make(activity.findViewById(android.R.id.content), text, Snackbar.LENGTH_LONG).show()
 
     fun checkForUpdate(manual: Boolean, done: ((String) -> Unit)? = null) {
         if (downloading) {
@@ -167,12 +169,12 @@ internal class MobileUpdate(private val activity: MainActivity) {
                 listeners.forEach { it(status) }
                 listeners.clear()
                 if (release != null) {
-                    AlertDialog.Builder(activity)
-                        .setTitle("发现新版本 v${release.version}")
-                        .setMessage(release.notes)
-                        .setNegativeButton("取消", null)
-                        .setPositiveButton("下载并安装") { _, _ -> download(release) }
-                        .show()
+                    dismissRelease?.invoke()
+                    dismissRelease = activity.showChoice("$status\n${release.notes}", "下载并安装",
+                        { dismissRelease = null }) {
+                        dismissRelease = null
+                        download(release)
+                    }
                 } else if (showResult) {
                     message(status)
                 }

@@ -106,6 +106,9 @@ pub(crate) struct TakeoverRequest {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct MailExecutionRequest {
+    pub sender: String,
+    pub title: Option<String>,
+    pub max_rounds: Option<u8>,
     pub action: MailBusinessAction,
     pub task: DispatchTask,
     pub takeover_request: Option<TakeoverRequest>,
@@ -139,6 +142,10 @@ pub(crate) struct Draft {
     pub pending_issues: Vec<(Slot, String)>,
 }
 impl Draft {
+    pub(crate) fn unresolved(source: Source) -> Self {
+        let task = semantic::empty(&source);
+        Self::explicit(source, task)
+    }
     pub fn explicit(source: Source, mut task: DispatchTask) -> Self {
         let takeover_request = task.takeover.take().map(|v| TakeoverRequest {
             step_index: Some(v.step_index),
@@ -156,6 +163,9 @@ impl Draft {
             _ => vec![],
         };
         let request = MailExecutionRequest {
+            sender: source.sender.clone(),
+            title: None,
+            max_rounds: None,
             task,
             action,
             takeover_request,
@@ -218,9 +228,28 @@ impl MailDispatchCoordinator {
         invoke: F,
     ) -> Interpretation
     where
-        F: FnOnce(String, String) -> Fut,
+        F: FnMut(String, String) -> Fut,
         Fut: Future<Output = Result<semantic_router::SemanticOutput, String>>,
     {
+        let local = Self::local(route.clone(), prior, states, mode);
+        if mode != SemanticMode::Online || !matches!(local.outcome, Outcome::TechnicalUnavailable(_)) {
+            return local;
+        }
+        let mail = match route {
+            RoutedDispatchEmail::Incoming(mail) | RoutedDispatchEmail::FastControl { mail, .. } => mail,
+            _ => return local,
+        };
+        let result = semantic::online(mail.clone(), prior, states, model, invoke).await;
+        if matches!(result.outcome, Outcome::TechnicalUnavailable(_)) {
+            let fallback = semantic::parse_offline_explicit(mail, prior, mode, states);
+            if !matches!(fallback.outcome, Outcome::TechnicalUnavailable(_)) {
+                return fallback;
+            }
+        }
+        result
+    }
+
+    pub(crate) fn local(route: RoutedDispatchEmail, prior: Option<&Draft>, states: &[MailState], mode: SemanticMode) -> Interpretation {
         let mail = match route {
             RoutedDispatchEmail::FastControl { task, mail } if prior.is_none() => {
                 return Interpretation {
@@ -238,8 +267,16 @@ impl MailDispatchCoordinator {
                 mail
             }
         };
-        if mode == SemanticMode::Online {
-            return semantic::online(mail, prior, states, model, invoke).await;
+        if mail.uncertain_origin {
+            return Interpretation { cancel: false, outcome: Outcome::Work(Draft::unresolved(mail)) };
+        }
+        if mail.quotes.is_empty() {
+            if let Some(d) = mode_line::parse(&mail, prior) {
+                return Interpretation { cancel: false, outcome: Outcome::Work(d) };
+            }
+        }
+        if mode == SemanticMode::Online && prior.is_some() && matches!(mail.raw_body.trim().trim_end_matches('。'), "撤回" | "撤回待补稿" | "撤回原稿" | "取消待补稿") {
+            return Interpretation { cancel: true, outcome: Outcome::Notify(None) };
         }
         semantic::parse_offline_explicit(mail, prior, mode, states)
     }
@@ -247,3 +284,5 @@ impl MailDispatchCoordinator {
 #[cfg(test)]
 mod coordinator_tests;
 mod semantic;
+mod mode_line;
+pub(crate) use mode_line::has_mode_goal;

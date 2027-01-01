@@ -7,6 +7,8 @@ use dispatch_fallback::{
     MailExecutionRequest, Outcome, SemanticMode, Slot,
 };
 use sha2::{Digest, Sha256};
+use crate::config::{DeferredMail, MailBaseline, MailDisposition::{self, *}};
+use mail::{FailedDispatchEmail as Source, RoutedDispatchEmail as Route};
 
 #[derive(Clone)]
 pub(super) struct Pending {
@@ -43,12 +45,190 @@ impl PersistedState {
                 });
             }
         }
+        self.deferred_mail.retain(|id, _| !chain.contains(id));
         self.settled_note_chains
             .retain(|_, key| !chain.contains(key));
         self.mail_notices.retain(|n| !chain.contains(&n.chain_key));
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Link<'a> {
+    Draft(&'a str),
+    Batch(usize, usize),
+    Unclear,
+}
+
+fn context_hash(m: &Source) -> String {
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(&(&m.sender, &m.subject, &m.reply_to, &m.in_reply_to,
+        &m.references, &m.raw_body, &m.quotes, m.uncertain_origin)).unwrap());
+    for a in &m.raw_attachments {
+        digest.update(serde_json::to_vec(&(&a.file_name, &a.mime_type, a.data.len())).unwrap());
+        digest.update(&a.data);
+    }
+    format!("{:x}", digest.finalize())
+}
+
 impl SharedInner {
+    fn hold(&mut self, m: &Source, key: &str, disposition: MailDisposition, error: &str,
+        save: impl FnOnce(&PersistedState) -> Result<(),String>) -> Result<(),String> {
+        // An offline note is independent of a locally parsed dispatch or correction.
+        let key = if matches!(disposition, DeferredOffline | LegacyUnverified)
+            && self.active(key).is_some_and(|p| p.draft.request.fallback_audit.is_none())
+        { &m.email_id } else { key };
+        let action = match disposition {
+            LegacyUnverified => "升级前来信待核对，请回复原信续办或重发。",
+            DeferredOffline => "邮件语义已关闭，请开启后回复原信续办或重发。",
+            DeferredTechnical => "本次未能理解，完整取信并核对变更后再试。",
+            DeferredQuota => "Gemini 订阅暂停，恢复后请关闭再开启所用的语义功能。",
+        };
+        let summary = format!("邮件暂留 · 未执行 · {}\n{action}\n{error}", m.subject);
+        let label = self.persisted.mail_notices.iter().find(|n|n.chain_key == key)
+            .map(|n|n.task_label.clone()).unwrap_or_else(||m.subject.clone());
+        let n = mail_notice(self, &m.email_id, &m.email_id, label, MailNoticeKind::Clarify, summary);
+        let record = DeferredMail {
+            account: self.config.gmail_account.trim().to_lowercase(), sender: m.sender.clone(),
+            subject: m.subject.clone(), bound_key: key.to_owned(), disposition,
+            aliases: ids(m), context_hash: context_hash(m),
+        };
+        if self.persisted.deferred_mail.get(&m.email_id) != Some(&record)
+            || !self.persisted.mail_notices.iter().any(|old| old.id == n.id && old.token == n.token) {
+            let mut db = self.persisted.clone();
+            db.deferred_mail.insert(m.email_id.clone(), record);
+            db.store_notice(&n);
+            save(&db)?;
+            self.persisted = db;
+        }
+        self.block(key, m.clone());
+        Ok(())
+    }
+
+    fn known_dispatch(&self, id: &str) -> bool {
+        self.persisted.tasks.iter().any(|r| {
+            r.batches.iter().any(|b| b.owns(None, id))
+                || r.paused_state.as_ref().is_some_and(|p| p.task.email_id == id)
+                || r.pending_done.as_ref().and_then(|p| p.dispatch_email_id.as_deref()) == Some(id)
+        }) || self.persisted.sent_done_tasks.values().any(|s| s.dispatch_email_id.as_deref() == Some(id))
+    }
+
+    fn begin_poll(&mut self, out: &mut mail::PollOutcome,
+        save: impl Copy + Fn(&PersistedState) -> Result<(),String>) -> Result<HashSet<String>,String> {
+        if self.config.gmail_account.trim().to_lowercase() != out.account {
+            return Err("取信期间邮箱已变更，等待新邮箱轮询".into());
+        }
+        let mut base = self.persisted.mail_baseline.clone()
+            .filter(|b| b.account == out.account && b.uid_validity == out.uid_validity)
+            .unwrap_or_else(|| MailBaseline { account: out.account.clone(), uid_validity: out.uid_validity,
+                initial_max_uid: out.max_uid, established_at: now_str(), incomplete_uids: vec![] });
+        base.incomplete_uids = out.incomplete_uids.iter().map(|v| v.uid).collect();
+        if self.persisted.mail_baseline.as_ref() != Some(&base) {
+            let mut db = self.persisted.clone();
+            db.mail_baseline = Some(base);
+            save(&db)?;
+            self.persisted = db;
+        }
+        // Only this fetch can prove that the original and its attachments still exist.
+        self.blocked_mails.clear();
+        self.suppressed_technical_email_ids.clear();
+        let mut routes = Vec::new();
+        for mut route in std::mem::take(&mut out.emails) {
+            let m = match &mut route {
+                Route::Incoming(m) | Route::FastControl { mail:m, .. } => m,
+                _ => continue,
+            };
+            let old = self.persisted.deferred_mail.get(&m.email_id);
+            let mut aliases = old.map(|r|r.aliases.clone()).unwrap_or_default();
+            aliases.extend(out.aliases.iter().filter(|(id,_)|id==&m.email_id).map(|(_,v)|v.clone()));
+            for id in aliases {
+                if id != m.uid_key && id != m.email_id && !m.supplemented_ids.contains(&id) {
+                    m.supplemented_ids.push(id);
+                }
+            }
+            if self.known_dispatch(&m.email_id) || self.persisted.cancelled_email_ids.contains(&m.email_id) {
+                let seen = ids(m);
+                let cancel = if self.persisted.cancelled_email_ids.contains(&m.email_id) { seen.clone() } else { vec![] };
+                self.record_seen_ids(seen, cancel, HashMap::new(), save)?;
+                continue;
+            }
+            if let Some(old) = old {
+                if old.account != out.account || old.context_hash != context_hash(m) {
+                    out.warnings.push(format!("{} 原信或附件不一致，保持暂留",m.email_id));
+                    continue;
+                }
+                let key = old.bound_key.clone();
+                if let Some(uid) = old.aliases.iter().find(|s|s.starts_with("uid:")) {
+                    if uid != &m.uid_key && m.email_id != m.uid_key {
+                        if m.task_id == mail::generated_id(&m.uid_key) {
+                            m.task_id = mail::generated_id(uid);
+                        }
+                        m.supplemented_ids.retain(|v| v != uid);
+                        m.supplemented_ids.push(std::mem::replace(&mut m.uid_key, uid.clone()));
+                    }
+                }
+                if old.aliases != ids(m) {
+                    let mut db = self.persisted.clone();
+                    db.deferred_mail.get_mut(&m.email_id).unwrap().aliases = ids(m);
+                    save(&db)?;
+                    self.persisted = db;
+                }
+                self.block(&key, m.clone());
+            }
+            routes.push(route);
+        }
+        // A re-delivered original can have a higher UID than its own replies.
+        // Match headerless replies only to earlier mail, using the restored UID.
+        routes.sort_by_key(|r| r.source().unwrap().uid_key.rsplit(':').next().and_then(|v| v.parse::<u32>().ok()));
+        let mut referenced = HashSet::new();
+        let mut reply_subjects = HashSet::new();
+        for m in routes.iter().rev().filter_map(Route::source) {
+            referenced.extend(m.in_reply_to.iter().chain(&m.references).cloned());
+            let subject = crate::parser::normalize_reply_subject(&m.subject);
+            if subject.is_empty() || m.sender.is_empty() { continue; }
+            let key = (m.sender.to_ascii_lowercase(), subject);
+            if reply_subjects.contains(&key) {
+                referenced.insert(m.email_id.clone());
+            }
+            if m.in_reply_to.is_empty() && m.references.is_empty() && subject != m.subject.trim()
+                && !dispatch_fallback::has_mode_goal(&m.raw_body) {
+                reply_subjects.insert(key);
+            }
+        }
+        // Stable sort keeps UID order within each group.
+        routes.sort_by_cached_key(|r| {
+            let m = r.source().unwrap();
+            !m.references.is_empty() || !m.in_reply_to.is_empty() || referenced.contains(&m.email_id)
+                || crate::parser::normalize_reply_subject(&m.subject) != m.subject.trim()
+                || self.previous_key(m).is_some() || self.persisted.deferred_mail.contains_key(&m.email_id)
+                || !matches!(MailDispatchCoordinator::local(r.clone(), None, &related_states(self,m,None),
+                    SemanticMode::Disabled).outcome, Outcome::Work(d) if d.pending_slot.is_none())
+        });
+        out.emails = routes;
+        Ok(referenced)
+    }
+
+    fn poll_prior(&self, m: &Source) -> Option<Draft> {
+        let key = self.previous_key(m)?;
+        if let Some(p) = self.active(key) { return Some(p.draft.clone()); }
+        let b = self.blocked_mails.iter().find(|b| b.mail.email_id == key)?;
+        let mut draft = Draft::unresolved(b.mail.clone());
+        draft.pending_slot = Some(Slot::Steps);
+        draft.request.task.task_id = b.mail.task_id.clone();
+        draft.request.task.raw_attachments = b.mail.raw_attachments.clone();
+        Some(draft)
+    }
+
+    fn poll_ready(&self, m: &Source, mode: SemanticMode, complete: bool, paused: bool) -> bool {
+        if self.persisted.processed_email_ids.contains(&m.email_id)
+            || self.reported_failed_email_ids.contains(&m.email_id)
+            || self.in_flight_email_ids.contains(&m.email_id) { return false; }
+        if let Some(record) = self.persisted.deferred_mail.get(&m.email_id) {
+            if matches!(record.disposition, DeferredOffline | LegacyUnverified) || !complete
+                || mode != SemanticMode::Online || paused
+                || !self.blocked_mails.iter().any(|b|b.mail.email_id == m.email_id) { return false; }
+        }
+        true
+    }
+
     #[cfg(test)]
     pub(super) fn retry_pending(&self, key: &str) -> bool {
         self.pending_mail.iter().any(|p| {
@@ -58,7 +238,15 @@ impl SharedInner {
         })
     }
     pub(super) fn filter(&self) -> mail::PollFilter {
+        let mut done_ids = HashSet::new();
+        for r in &self.persisted.tasks {
+            done_ids.extend(r.batches.iter().filter_map(|b| b.done_message_id.clone()));
+            done_ids.extend(r.pending_done.as_ref().and_then(|p|p.message_id.clone()));
+        }
+        done_ids.extend(self.persisted.sent_done_tasks.values().filter_map(|v|v.message_id.clone()));
         mail::PollFilter {
+            baseline: self.persisted.mail_baseline.clone(),
+            done_ids,
             processed: self.persisted.processed_email_ids.clone(),
             failed: self.reported_failed_email_ids.clone(),
             technical: self.suppressed_technical_email_ids.clone(),
@@ -71,6 +259,7 @@ impl SharedInner {
         mut seen: Vec<String>,
         save: impl FnOnce(&PersistedState) -> Result<(), String>,
     ) -> Result<(), String> {
+        let mut deferred_aliases = vec![];
         let mut cancelled = vec![];
         let mut notes = HashMap::new();
         for (mid, key) in aliases {
@@ -92,6 +281,9 @@ impl SharedInner {
                         b.mail.supplemented_ids.push(key.clone());
                     }
                 }
+                if self.persisted.deferred_mail.get(&mid).is_some_and(|d|!d.aliases.contains(&key)) {
+                    deferred_aliases.push((mid,key.clone()));
+                }
                 self.suppressed_technical_email_ids.insert(key);
             } else {
                 let set = if self.in_flight_email_ids.contains(&mid) {
@@ -107,11 +299,25 @@ impl SharedInner {
                     .iter_mut()
                     .find(|p| p.draft.request.chain_seen_ids.contains(&mid))
                 {
-                    p.draft.request.chain_seen_ids.push(key);
+                    if !p.draft.request.chain_seen_ids.contains(&key) {
+                        p.draft.request.chain_seen_ids.push(key);
+                    }
                 }
             }
         }
-        self.record_seen_ids(seen, cancelled, notes, save)
+        if deferred_aliases.is_empty() {
+            return self.record_seen_ids(seen,cancelled,notes,save);
+        }
+        let mut db = self.persisted.clone();
+        for (mid,key) in deferred_aliases {
+            db.deferred_mail.get_mut(&mid).unwrap().aliases.push(key);
+        }
+        db.processed_email_ids.extend(seen);
+        db.cancelled_email_ids.extend(cancelled);
+        db.settled_note_chains.extend(notes);
+        save(&db)?;
+        self.persisted = db;
+        Ok(())
     }
     fn record_seen_ids(
         &mut self,
@@ -124,6 +330,10 @@ impl SharedInner {
             return Ok(());
         }
         let mut db = self.persisted.clone();
+        let deferred = seen.iter().filter(|id| db.deferred_mail.contains_key(*id)).cloned().collect::<Vec<_>>();
+        if !deferred.is_empty() && cancel.is_empty() {
+            db.settle_chain(&deferred, "已核对");
+        }
         db.processed_email_ids.extend(seen);
         db.settle_chain(&cancel, "已取消");
         db.cancelled_email_ids.extend(cancel);
@@ -139,48 +349,86 @@ impl SharedInner {
                 && !self.persisted.cancelled_email_ids.contains(key)
         })
     }
-    // A chain exists from the first technical failure, even before it has a Draft.
-    fn previous_key(&self, m: &mail::FailedDispatchEmail) -> Option<&str> {
-        let same_sender = |s: &str| !m.sender.is_empty() && m.sender.eq_ignore_ascii_case(s);
-        let live = |p: &Pending| {
-            same_sender(&p.draft.source.sender)
-                && !self
-                    .persisted
-                    .processed_email_ids
-                    .contains(&p.draft.chain_key)
-                && !self
-                    .persisted
-                    .cancelled_email_ids
-                    .contains(&p.draft.chain_key)
-        };
-        for id in &m.references {
-            if self.persisted.processed_email_ids.contains(id)
-                || self.persisted.cancelled_email_ids.contains(id)
-            {
-                let key = self.persisted.settled_note_chains.get(id)?;
-                return self
-                    .active(key)
-                    .filter(|p| same_sender(&p.draft.source.sender))
-                    .map(|p| p.draft.chain_key.as_str());
-            }
-            if self.suppressed_technical_email_ids.contains(id) {
-                if let Some(b) = self
-                    .blocked_mails
-                    .iter()
-                    .find(|b| same_sender(&b.mail.sender) && ids(&b.mail).contains(id))
-                {
-                    return Some(&b.bound_chain_key);
+    // Match an entire parent level before looking further back. A draft and
+    // the DONE it replied to are distinct targets even with the same subject.
+    fn link(&self, m: &mail::FailedDispatchEmail) -> Option<Link<'_>> {
+        let db = &self.persisted;
+        let same = |sender: &str| !m.sender.is_empty() && m.sender.eq_ignore_ascii_case(sender);
+        let level = |ids_at_level: &[String]| {
+            let mut target = None;
+            let mut add = |v| {
+                target = Some(if target.is_none_or(|old|old == v) { v } else { Link::Unclear });
+            };
+            for id in ids_at_level {
+                let mut known = false;
+                for p in &self.pending_mail {
+                    let d = &p.draft;
+                    if (d.request.chain_seen_ids.contains(id)
+                        || db.settled_note_chains.get(id) == Some(&d.chain_key))
+                        && self.active(&d.chain_key).is_some() {
+                        known = true;
+                        add(if same(&d.source.sender) {Link::Draft(&d.chain_key)} else {Link::Unclear});
+                    }
+                }
+                let pending_id = db.settled_note_chains.get(id).unwrap_or(id);
+                if let Some((mid, b)) = db.deferred_mail.get_key_value(pending_id).filter(|_| !known) {
+                    known = true;
+                    // A reference to an unexamined reply identifies that exact
+                    // message. Its earlier parent is only a dependency, not an
+                    // instruction to continue or cancel the entire thread.
+                    add(if same(&b.sender) {Link::Draft(mid)} else {Link::Unclear});
+                }
+                let receipts: Vec<_> = db.sent_done_tasks.values()
+                    .filter(|v| v.message_id.as_ref() == Some(id)).collect();
+                for (i, r) in db.tasks.iter().enumerate() {
+                    let pending = r.pending_done.as_ref().filter(|p|p.message_id.as_ref()==Some(id));
+                    for (j,b) in r.batches.iter().enumerate() {
+                        if b.local {continue;}
+                        let hit = b.done_message_id.as_ref() == Some(id) || b.owns(None,id)
+                            || pending.and_then(|p|p.dispatch_email_id.as_deref()).is_some_and(|v|b.owns(None,v))
+                            || receipts.iter().any(|v| v.task_id.eq_ignore_ascii_case(&r.task_id)
+                                && v.dispatch_email_id.as_deref().is_some_and(|v| b.owns(None,v)));
+                        if !hit {continue;}
+                        known = true;
+                        let sender = b.mail_sender.as_deref().unwrap_or(self.config.gmail_account.trim());
+                        add(if same(sender) {Link::Batch(i,j)} else {Link::Unclear});
+                    }
+                }
+                if !known && (mail::system_done_id(id) || !receipts.is_empty()) {
+                    add(Link::Unclear);
                 }
             }
-            if let Some(p) = self
-                .pending_mail
-                .iter()
-                .find(|p| live(p) && p.draft.request.chain_seen_ids.contains(id))
-            {
-                return Some(&p.draft.chain_key);
-            }
+            target
+        };
+        level(&m.in_reply_to).or_else(||m.references.iter().rev()
+            .find_map(|id|level(std::slice::from_ref(id))))
+    }
+
+    pub(super) fn linked_task(&self, mail: &mail::FailedDispatchEmail) -> Option<&str> {
+        match self.link(mail) {
+            Some(Link::Batch(i,_)) => Some(&self.persisted.tasks[i].task_id),
+            _ => None,
         }
+    }
+
+    fn previous_key(&self, m: &mail::FailedDispatchEmail) -> Option<&str> {
+        if !m.in_reply_to.is_empty() || !m.references.is_empty() {
+            return match self.link(m) {
+                Some(Link::Draft(key)) => Some(key),
+                _ => None,
+            };
+        }
+        let same_sender = |s: &str| !m.sender.is_empty() && m.sender.eq_ignore_ascii_case(s);
+        let live = |p: &Pending| same_sender(&p.draft.source.sender)
+            && self.active(&p.draft.chain_key).is_some();
         let subject = crate::parser::normalize_reply_subject(&m.subject);
+        // A title match alone cannot bind a full mode request to a draft.
+        // Single-field corrections still use the existing subject fallback.
+        if subject == m.subject.trim() || subject.is_empty()
+            || dispatch_fallback::has_mode_goal(&m.raw_body)
+        {
+            return None;
+        }
         let mut candidates = self
             .pending_mail
             .iter()
@@ -190,9 +438,11 @@ impl SharedInner {
             })
             .map(|p| p.draft.chain_key.as_str());
         // Only a reply without headers can fall back to an unparsed original.
-        if m.references.is_empty() && !subject.is_empty() && subject != m.subject.trim() {
+        {
             let mut roots = self.blocked_mails.iter().filter(|b| {
-                b.mail.email_id == b.bound_chain_key
+                b.mail.email_id == b.bound_chain_key && b.mail.email_id != m.email_id
+                    && self.persisted.deferred_mail.contains_key(&b.mail.email_id)
+                    && self.active(&b.bound_chain_key).is_none()
                     && same_sender(&b.mail.sender)
                     && crate::parser::normalize_reply_subject(&b.mail.subject) == subject
             });
@@ -204,15 +454,13 @@ impl SharedInner {
         let key = candidates.next()?;
         candidates.next().is_none().then_some(key)
     }
+    #[cfg(test)]
     fn previous(&self, m: &mail::FailedDispatchEmail) -> Option<&Draft> {
         self.active(self.previous_key(m)?).map(|p| &p.draft)
     }
     fn block(&mut self, key: &str, mail: mail::FailedDispatchEmail) {
-        if self
-            .blocked_mails
-            .iter()
-            .any(|b| b.mail.email_id == mail.email_id)
-        {
+        if let Some(b) = self.blocked_mails.iter_mut().find(|b| b.mail.email_id == mail.email_id) {
+            b.bound_chain_key = key.to_owned();
             return;
         }
         self.suppressed_technical_email_ids.extend(ids(&mail));
@@ -221,7 +469,8 @@ impl SharedInner {
             mail,
         });
     }
-    pub(super) fn drain_blocked(&mut self, key: Option<&str>) -> Vec<BlockedMail> {
+    #[cfg(test)]
+    fn take_samples(&mut self, key: Option<&str>) -> Vec<BlockedMail> {
         let (replay, rest): (Vec<_>, _) = std::mem::take(&mut self.blocked_mails)
             .into_iter()
             .partition(|b| key.is_none_or(|k| k == b.bound_chain_key));
@@ -233,26 +482,7 @@ impl SharedInner {
         }
         replay
     }
-    fn prepare_mail(
-        &mut self,
-        m: &mail::FailedDispatchEmail,
-        mode: SemanticMode,
-    ) -> Vec<BlockedMail> {
-        let Some(key) = self.previous_key(m).map(str::to_owned) else {
-            return vec![];
-        };
-        if !self.blocked_mails.iter().any(|b| b.bound_chain_key == key) {
-            return vec![];
-        }
-        self.block(&key, m.clone());
-        // Without a draft, wait for configuration recovery or ordered IMAP replay.
-        // A reply must never cause a fresh dispatch or an implicit retry of the original.
-        if mode == SemanticMode::Online && self.active(&key).is_some() {
-            self.drain_blocked(Some(&key))
-        } else {
-            vec![]
-        }
-    }
+    #[cfg(test)]
     fn replay_prior(&mut self, b: &BlockedMail) -> Result<Option<Draft>, ()> {
         if self
             .blocked_mails
@@ -281,7 +511,7 @@ impl SharedInner {
         self.ephemeral_mail_notices
             .retain(|n| !chain.contains(&n.chain_key));
         self.blocked_mails.retain(|b| {
-            if !chain.contains(&b.bound_chain_key) {
+            if !chain.contains(&b.mail.email_id) {
                 return true;
             }
             for id in ids(&b.mail) {
@@ -349,6 +579,8 @@ impl SharedInner {
                 })
             })
             .map(|p| p.draft.request.chain_seen_ids.clone())
+            .or_else(|| prior.filter(|old| self.persisted.deferred_mail.contains_key(&old.chain_key))
+                .map(|old| old.request.chain_seen_ids.clone()))
             .unwrap_or_default();
         let mut seen = live.clone();
         if only {
@@ -387,6 +619,17 @@ pub(super) fn route_steps(
         return Err("本会话没有可用的执行成员，请新建会话".into());
     }
     task.allowed_agents = Some(allowed.to_vec());
+    let resolver = turn::FieldDefaultsResolver(caps);
+    if task.mode.paired() {
+        let [a,b] = task.steps.as_slice() else {return Err("请指定执行与审查成员".into())};
+        let choice = |s: &TaskStep| mobile::RoleChoice {
+            agent: s.agent, selection: mobile::ChatSelection {
+                model: s.explicit_model.clone(), effort: s.explicit_effort.clone(),
+            },
+        };
+        let roles = mobile::CollabRoles {execute: choice(a), review: choice(b)};
+        task.steps = collaboration::steps(&resolver, &roles, &task.description);
+    }
     let desc = if task.steps.len() == 1 {
         &task.description[..]
     } else {
@@ -411,12 +654,15 @@ pub(super) fn route_steps(
                 step.agent.display_name()
             ));
         }
-        *step = turn::FieldDefaultsResolver(caps).step(
+        if task.mode.paired() { continue; }
+        let role = step.role;
+        *step = resolver.step(
             step.index, step.agent, std::mem::take(&mut step.instruction), step.auto_routed,
             step.explicit_model.take(), step.explicit_effort.take(),
         );
+        step.role = role;
     }
-    Ok(())
+    crate::parser::validate_ultra_subagent_policy(task)
 }
 fn reserve(
     g: &mut SharedInner,
@@ -428,9 +674,14 @@ fn reserve(
     let mut task = req.task.clone();
     // A fresh numbered dispatch retains its session and prior batches. Reuse the
     // ordinary reservation so the new checkpoint and its mail chain commit once.
-    let previous = db.tasks.iter().position(|r| r.task_id == task.task_id)
+    let previous = db.tasks.iter().position(|r| r.task_id.eq_ignore_ascii_case(&task.task_id))
         .map(|i| db.tasks.remove(i));
-    let (mut sid, title, allowed, existing, note) = if let Some(r) = &previous {
+    let (mut sid, mut title, allowed, existing, note) = if let Some(r) = &previous {
+        task.task_id.clone_from(&r.task_id);
+        if r.batches.last().and_then(|b| b.mail_sender.as_deref())
+            .is_some_and(|sender|!sender.eq_ignore_ascii_case(&req.sender)) {
+            return Err("发件人与原委托不符，待核对".into());
+        }
         if !matches!(r.status, TaskStatus::Completed | TaskStatus::Interrupted)
             || r.pending_done.is_some() || !req.independent_steps || task.steps.is_empty()
             || task.email_id.trim().is_empty() || r.batches.iter().any(|b| b.owns(None, &task.email_id))
@@ -451,9 +702,23 @@ fn reserve(
             sid = old;
             s.id = sid.clone()
         }
-        s.mobile_title = Some(dispatch_mobile_title(&g.config, &task, &s.title));
+        if let Some(display) = req.title.as_ref().filter(|_| task.session_name.is_none()) {
+            title.clone_from(display);
+            s.title.clone_from(display);
+            s.mobile_title = Some(clean_mobile(&g.config, display));
+        } else {
+            s.mobile_title = Some(dispatch_mobile_title(&g.config, &task, &s.title));
+        }
     }
     route_steps(&mut task, &allowed, &g.capabilities)?;
+    for step in task.steps.iter().filter(|s|s.role.is_some()) {
+        if let Some(model) = &step.explicit_model {
+            if clean_mobile(&g.config, model) != *model
+                || step.agent == AgentKind::Gemini && !capabilities::safe_agy_option(&g.config,model) {
+                return Err(format!("第 {} 步模型不可用", step.index));
+            }
+        }
+    }
     if task.steps.is_empty() {
         return Err("请补充步骤".into());
     }
@@ -493,7 +758,7 @@ fn reserve(
         rec.delivered_attachments = old.delivered_attachments;
     }
     db.settle_chain(&req.chain_seen_ids, "已受理");
-    let p = mail_recovery::reserve(&mut db, &req.chain_seen_ids, rec, task, text, note, save)?;
+    let p = mail_recovery::reserve(&mut db, &req.chain_seen_ids, rec, task, text, note, Some(req), save)?;
     g.persisted = db;
     Ok(p)
 }
@@ -620,7 +885,7 @@ fn commit(
         .iter()
         .find(|s| s.id == sid)
         .ok_or("会话已删除")?;
-    resolve_session_workdir_in_state(&db, sid)?;
+    let root = resolve_session_workdir_in_state(&db, sid)?;
     if !mobile::mail_slot_current(r, session, revision) {
         return Err("排队期间任务已变化，请核实当前步骤后再发。".into());
     }
@@ -673,7 +938,17 @@ fn commit(
             false,
         ));
     }
-    r.batches.last_mut().unwrap().sync_mail(&p.task);
+    let batch = r.batches.last_mut().unwrap();
+    batch.sync_mail(&p.task);
+    if !resume {
+        batch.control.root = Some(root);
+        batch.mail_sender = Some(req.sender.clone()).filter(|v| !v.is_empty());
+        batch.mail_title = req.title.clone();
+        r.mode = p.task.mode;
+        r.loop_state = None;
+    } else if r.loop_state.is_some() {
+        loop_mode::resume(r, &mut p);
+    }
     execution::start(r, &p);
     let now = now_str();
     let (logs, text) = build_dispatch_initial_logs_and_muse_text(
@@ -886,38 +1161,20 @@ fn defer(
     } else {
         d.request.task.task_id.clone()
     };
-    let title = format!("{label} · 待补邮件");
     let action = match slot {
         Slot::Retry => "请排除上述问题后重新发送 DISPATCH。",
         _ => "请回复原邮件补齐上述信息，或回复“撤回待补稿”。",
     };
     let summary = format!("待补邮件 · 本次请求尚未执行 · {}\n{error}\n{action}", d.source.subject);
-    let hash = |v: &str| format!("{:x}", Sha256::digest(v.as_bytes()));
-    let token = hash(&format!("{}\0{}", d.source.email_id, summary))[..16].to_owned();
-    let view = g.notice_view();
-    let sid = view
-        .sessions
-        .iter()
-        .find(|s| s.title == title)
-        .map(|s| s.id.clone())
-        .unwrap_or_else(next_session_id);
-    drop(view);
-    let n = MailNotice {
-        id: hash(&d.chain_key),
-        chain_key: d.chain_key.clone(),
-        session_id: sid,
-        message_id: next_message_id(),
-        task_label: label,
-        kind,
-        summary,
-        token,
-        updated_at_ms: chrono::Utc::now().timestamp_millis(),
-    };
-    g.pending(d, None);
-    g.ephemeral_mail_notices
-        .retain(|old| old.chain_key != n.chain_key);
+    let n = mail_notice(g, &d.chain_key, &d.source.email_id, label, kind, summary);
+    g.pending(d.clone(), None);
+    g.ephemeral_mail_notices.retain(|old| old.chain_key != n.chain_key);
     if let Some(save) = save {
         let mut db = g.persisted.clone();
+        for id in &d.request.chain_seen_ids {
+            db.deferred_mail.remove(id);
+        }
+        db.mail_notices.retain(|v| v.chain_key == n.chain_key || !d.request.chain_seen_ids.contains(&v.chain_key));
         db.store_notice(&n);
         if save(&db).is_ok() {
             g.persisted = db;
@@ -926,6 +1183,31 @@ fn defer(
     }
     g.poller_status = format!("写盘失败，{}", n.summary);
     g.ephemeral_mail_notices.push(n);
+}
+
+fn mail_notice(g: &SharedInner, key: &str, id: &str, label: String, kind: MailNoticeKind, summary: String) -> MailNotice {
+    let title = format!("{label} · 待补邮件");
+    let hash = |v: &str| format!("{:x}", Sha256::digest(v.as_bytes()));
+    let token = hash(&format!("{}\0{}", id, summary))[..16].to_owned();
+    let view = g.notice_view();
+    let sid = view
+        .sessions
+        .iter()
+        .find(|s| s.title == title)
+        .map(|s| s.id.clone())
+        .unwrap_or_else(next_session_id);
+    drop(view);
+    MailNotice {
+        id: hash(key),
+        chain_key: key.to_owned(),
+        session_id: sid,
+        message_id: next_message_id(),
+        task_label: label,
+        kind,
+        summary,
+        token,
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1005,6 +1287,7 @@ fn related_states(
     old: Option<&Draft>,
 ) -> Vec<dispatch_fallback::MailState> {
     let mut states = mail_states(g, source);
+    if g.linked_task(source).is_some() { return states; }
     if let Some(d) = old {
         for s in mail_states(g, &d.source) {
             if !states.iter().any(|a| a.id == s.id) {
@@ -1038,6 +1321,96 @@ fn accept(
     if g.persisted.processed_email_ids.contains(&m.email_id) {
         return Ok(Acceptance::Settled);
     }
+    let linked = prior.map_or(&m, |d| &d.source);
+    let target = g.link(linked);
+    let reply_subject = crate::parser::normalize_reply_subject(&linked.subject) != linked.subject.trim();
+    let done = mail::done_subject(&linked.subject);
+    let has_refs = !linked.in_reply_to.is_empty() || !linked.references.is_empty();
+    let mut result = result;
+    let mut reason = None;
+    if m.uncertain_origin {
+        reason = Some("无法确认回信来源，待核对");
+    } else if target == Some(Link::Unclear) {
+        reason = Some("引用冲突、发件人不符或历史批次无法确认，待核对");
+    } else if let Outcome::Work(d) = &mut result.outcome {
+        let req = &mut d.request;
+        let task = &mut req.task;
+        let independent = req.independent_steps && !task.steps.is_empty() && req.action != Action::Takeover;
+        // A reply with no reference cannot start another job over a matching draft.
+        if prior.is_none() && !has_refs && reply_subject && task.steps.first().is_some_and(|s| s.role.is_some())
+            && m.subject.trim().split_once([':', '：']).is_some_and(|(prefix, _)|
+                ["Re", "回复", "答复"].iter().any(|p| prefix.eq_ignore_ascii_case(p)))
+            && g.pending_mail.iter().any(|p| p.draft.pending_slot.is_some()
+                && p.draft.source.sender.eq_ignore_ascii_case(&m.sender)
+                && (p.draft.request.task.task_id.eq_ignore_ascii_case(&task.task_id)
+                    || crate::parser::normalize_reply_subject(&p.draft.source.subject)
+                        == crate::parser::normalize_reply_subject(&m.subject)))
+        {
+            g.hold(&m, &m.email_id, DeferredOffline, "请直接回复待补原信或另发新单", save)?;
+            return Ok(Acceptance::Settled);
+        }
+        if let Some(Link::Batch(i,j)) = target {
+            let r = &g.persisted.tasks[i];
+            let terminal = matches!(r.status,TaskStatus::Completed | TaskStatus::Interrupted)
+                && r.pending_done.is_none();
+            // A reply completing a held request keeps its original UID and
+            // dispatch identity even though d.source now contains the answer.
+            let generated = task.task_id == mail::generated_id(&d.source.uid_key)
+                || (task.email_id == linked.email_id
+                    && task.task_id == mail::generated_id(&linked.uid_key));
+            if !task.task_id.eq_ignore_ascii_case(&r.task_id) && !generated && !task.task_id.is_empty() {
+                reason = Some("任务编号与引用批次冲突，待核对");
+            } else if j+1 != r.batches.len() && !(terminal && independent) {
+                reason = Some("回复指向历史批次，请核对当前任务和步骤");
+            } else {
+                task.task_id.clone_from(&r.task_id);
+                if independent && terminal { req.action = Action::Dispatch; }
+            }
+        } else if d.pending_slot.is_none() && target.is_none() && (reply_subject || has_refs || req.action != Action::Dispatch) {
+            let mut candidates = mail_states(g,linked);
+            // Mode headers already selected the explicit ID or a fresh UID.
+            // Goal text must not add targets to this dispatch.
+            if task.steps.first().is_some_and(|s| s.role.is_some())
+                || prior.is_some_and(|d| d.pending_slot == Some(Slot::TaskId)) {
+                candidates.retain(|v|v.id.eq_ignore_ascii_case(&task.task_id));
+            }
+            if candidates.len() > 1 || (has_refs && (!candidates.is_empty() || done))
+                || (reply_subject && done && crate::parser::is_harness_subject(&linked.subject)
+                    && candidates.is_empty() && prior.is_none()) {
+                reason = Some("无法唯一确定回复对应的任务，请核对编号和引用");
+            } else if let [only] = &candidates[..] {
+                let r = g.persisted.tasks.iter().find(|r| r.task_id == only.id).unwrap();
+                if task.task_id.eq_ignore_ascii_case(&r.task_id) {
+                    task.task_id.clone_from(&r.task_id);
+                }
+                let redispatch = independent && r.pending_done.is_none()
+                    && matches!(r.status, TaskStatus::Completed | TaskStatus::Interrupted)
+                    && task.task_id == r.task_id;
+                if r.batches.len() > 1 && !redispatch {
+                    reason = Some("同号有多个批次，请回复对应批次的邮件");
+                } else if r.batches.last().and_then(|b|b.mail_sender.as_ref())
+                    .is_some_and(|v| !v.eq_ignore_ascii_case(&m.sender)) {
+                    reason = Some("发件人与原委托不符，待核对");
+                } else if reply_subject && redispatch {
+                    // Plain semantic follow-ups still commit under the session slot.
+                    req.action = Action::Dispatch;
+                }
+            }
+        }
+    } else if matches!(result.outcome,Outcome::TechnicalUnavailable(_))
+        && (matches!(target,Some(Link::Batch(..))) || reply_subject && done)
+        && m.raw_body.trim().is_empty() {
+        reason = Some("回复未提供可执行的模式、步骤或接手信息，待核对");
+    }
+    if let Some(reason) = reason {
+        let mut d = match result.outcome {
+            Outcome::Work(d) => d,
+            _ => Draft::unresolved(m),
+        };
+        d.pending_slot = Some(Slot::Retry);
+        defer(g,d,Slot::Retry,reason.into(),Some(save));
+        return Err(reason.into());
+    }
     if result.cancel {
         g.cancel(
             prior,
@@ -1050,13 +1423,17 @@ fn accept(
     let d = match result.outcome {
         Outcome::TechnicalUnavailable(error) => {
             let key = prior.map_or(&m.email_id, |old| &old.chain_key);
-            g.block(key, m.clone());
+            let disposition = if error.starts_with("Disabled：") { DeferredOffline }
+                else if semantic_router::paused_error(&error) { DeferredQuota }
+                else { DeferredTechnical };
+            g.hold(&m, key, disposition, &error, save)?;
             return Err(format!("{} 技术原因未理解，未执行：{error}", m.email_id));
         }
         Outcome::Notify(_) => {
             if !result.cancel {
                 let mut notes = HashMap::new();
-                if let Some(old) = prior.filter(|d| g.active(&d.chain_key).is_some()) {
+                if let Some(old) = prior.filter(|d| g.active(&d.chain_key).is_some()
+                    || g.persisted.deferred_mail.contains_key(&d.chain_key)) {
                     notes.extend(reply.iter().map(|id| (id.clone(), old.chain_key.clone())));
                 }
                 g.record_seen_ids(reply, vec![], notes, save)?
@@ -1076,11 +1453,7 @@ fn accept(
     let dispatch = &d.request.task.email_id;
     // Old records may have no batch (or a pruned seen list). Only an exact
     // original message ID proves a replay. A task number alone never does.
-    if g.persisted.tasks.iter().any(|r| {
-        r.batches.iter().any(|b| b.owns(None, dispatch))
-            || r.paused_state.as_ref().is_some_and(|p| &p.task.email_id == dispatch)
-            || r.pending_done.as_ref().and_then(|p| p.dispatch_email_id.as_ref()) == Some(dispatch)
-    }) || g.persisted.sent_done_tasks.values().any(|s| s.dispatch_email_id.as_ref() == Some(dispatch)) {
+    if g.known_dispatch(dispatch) {
         g.record_seen_ids(d.request.chain_seen_ids, vec![], HashMap::new(), save)?;
         return Ok(Acceptance::Settled);
     }
@@ -1156,102 +1529,259 @@ fn accept(
         queue,
     })
 }
-impl AppController {
-    pub(super) async fn receive_mail(
-        &self,
-        route: mail::RoutedDispatchEmail,
-        mode: SemanticMode,
-    ) -> Result<bool, String> {
-        let source = match &route {
-            mail::RoutedDispatchEmail::FastControl { mail, .. }
-            | mail::RoutedDispatchEmail::Incoming(mail) => mail.clone(),
-            _ => return Ok(false),
-        };
-        let (prior, replay) = {
-            let mut g = self.inner.lock().unwrap();
-            if g.persisted.processed_email_ids.contains(&source.email_id) {
-                return Ok(false);
-            }
-            let replay = g.prepare_mail(&source, mode);
-            if g.suppressed_technical_email_ids.contains(&source.email_id) {
-                append_poller_log_lines(&[format!(
-                    "{} 前信技术失败，已按原链排队，未执行",
-                    source.email_id
-                )]);
-                return Ok(false);
-            }
-            (g.previous(&source).cloned(), replay)
-        };
-        if !replay.is_empty() {
-            return self.replay_mail(replay, mode).await;
+// A ready draft remains provisional until replies fetched in the same poll
+// have been reconciled. It has no execution token and no processed receipt.
+struct ReadyMail {
+    source: Source,
+    prior: Option<Draft>,
+    draft: Draft,
+    other_manual: HashSet<String>,
+}
+
+impl SharedInner {
+    fn prepare_incoming(&mut self, route: &Route, mode: SemanticMode, complete: bool, has_reply: bool, paused: Option<&str>,
+        save: impl Copy + Fn(&PersistedState)->Result<(),String>) -> Result<Option<Option<Draft>>,String> {
+        let Some(m) = route.source() else { return Ok(None); };
+        if !self.poll_ready(m, mode, complete, paused.is_some()) { return Ok(None); }
+        let prior = self.poll_prior(m);
+        let target = self.previous_key(m).map(str::to_owned);
+        let states = related_states(self, m, prior.as_ref());
+        let local = MailDispatchCoordinator::local(route.clone(),prior.as_ref(), &states, mode);
+        let needs_model = matches!(local.outcome, Outcome::TechnicalUnavailable(_));
+        let key = target.as_deref().unwrap_or(&m.email_id);
+        let legacy = self.persisted.mail_baseline.as_ref().is_some_and(|base| {
+            m.uid_key.rsplit(':').next().and_then(|s|s.parse::<u32>().ok()).is_some_and(|uid|uid<=base.initial_max_uid)
+        }) && !self.persisted.deferred_mail.contains_key(&m.email_id);
+        if legacy && (needs_model || m.uncertain_origin) {
+            self.hold(m,key,LegacyUnverified,"首次扫描无法确认来信意图", save)?;
+            return Ok(None);
         }
-        self.interpret_mail(route, source, prior, mode).await
-    }
-    pub(super) async fn replay_mail(
-        &self,
-        replay: Vec<BlockedMail>,
-        mode: SemanticMode,
-    ) -> Result<bool, String> {
-        let mut started = false;
-        let mut errors = vec![];
-        for b in replay {
-            let Ok(prior) = self.inner.lock().unwrap().replay_prior(&b) else {
-                continue;
-            };
-            let route = mail::RoutedDispatchEmail::Incoming(b.mail.clone());
-            match self.interpret_mail(route, b.mail, prior, mode).await {
-                Ok(v) => started |= v,
-                Err(e) => errors.push(e),
-            }
+        if needs_model && (mode == SemanticMode::Disabled || paused.is_some()) {
+            let state = if mode == SemanticMode::Disabled { DeferredOffline } else { DeferredQuota };
+            self.hold(m,key,state,paused.unwrap_or("语义关闭期间未执行"),save)?;
+            return Ok(None);
         }
-        if errors.is_empty() {
-            Ok(started)
-        } else {
-            Err(errors.join("；"))
-        }
-    }
-    async fn interpret_mail(
-        &self,
-        route: mail::RoutedDispatchEmail,
-        source: mail::FailedDispatchEmail,
-        prior: Option<Draft>,
-        mode: SemanticMode,
-    ) -> Result<bool, String> {
-        let states = related_states(&self.inner.lock().unwrap(), &source, prior.as_ref());
-        let model =
-            dispatch_fallback::resolve_fallback_model(&router::get_semantic_router_config());
-        let result = MailDispatchCoordinator::interpret(
-            route,
-            prior.as_ref(),
-            &states,
-            &model,
-            mode,
-            |sys, user| {
-                let model = &model;
-                async move {
-                    let response =
-                        dispatch_fallback::call_gemini_fallback_raw(&sys, &user)
-                            .await?;
-                    append_poller_log_lines(&[format!(
-                        "邮件语义理解 requested_model={model} actual_model={} finish_reason={}",
-                        response.actual_model.as_deref().unwrap_or("执行端未提供"),
-                        response.finish_reason.as_deref().unwrap_or("unknown")
-                    )]);
-                    Ok(response)
+        let deferred = &self.persisted.deferred_mail;
+        let old = deferred.get(&m.email_id);
+        if needs_model || old.is_some() {
+            // Follow manual replies up to their ancestors, including missing originals.
+            // A self-bound offline parent alone must not block its retrying answer.
+            let mut blocked = HashSet::new();
+            for (id, reply) in deferred {
+                if !matches!(reply.disposition, DeferredOffline | LegacyUnverified) { continue; }
+                let mut parent = &reply.bound_key;
+                if parent == id { continue; }
+                while blocked.insert(parent) {
+                    let Some(next) = deferred.get(parent) else { break; };
+                    parent = &next.bound_key;
                 }
-            },
-        )
-        .await;
-        // Notifications and pending drafts have no committed task log.
-        if let Some(audit) = result.outcome.audit() {
-            if !matches!(&result.outcome, Outcome::Work(d) if d.pending_slot.is_none()) {
-                append_poller_log_lines(&[format!(
-                    "邮件语义理解 {} {}",
-                    source.email_id, audit.validation_result
-                )]);
+            }
+            // Old answers share their parent's blockers. A fresh answer can select
+            // a manual draft, but cannot skip a blocked technical change.
+            let blocked_parent = match old {
+                Some(r) => blocked.contains(&r.bound_key)
+                    || target.as_ref().is_some_and(|parent| blocked.contains(parent)),
+                None => target.as_ref().is_some_and(|parent| blocked.contains(parent)
+                    && deferred.iter().any(|(id, r)| id != parent && &r.bound_key == parent
+                        && matches!(r.disposition, DeferredTechnical | DeferredQuota))),
+            };
+            if blocked.contains(&m.email_id) || blocked_parent {
+                let (bound, state) = old.map_or_else(|| (key.to_owned(), DeferredTechnical),
+                    |r| (r.bound_key.clone(), r.disposition));
+                self.hold(m, &bound, state,
+                    "另有待核对的回复，已暂停自动恢复。请直接回复要续办的原信。", save)?;
+                return Ok(None);
             }
         }
-        self.apply_mail(source, prior.as_ref(), result)
+        let old_parent = old
+            .filter(|r| r.bound_key != m.email_id && !self.persisted.processed_email_ids.contains(&r.bound_key))
+            .map(|r|r.bound_key.clone());
+        if !complete && !needs_model {
+            // Leave related local replies unread so they can still complete offline.
+            if target.is_some() || has_reply || !states.is_empty() || !m.in_reply_to.is_empty() || !m.references.is_empty()
+                || crate::parser::normalize_reply_subject(&m.subject) != m.subject.trim()
+                || m.uncertain_origin || local.cancel
+                || !matches!(local.outcome, Outcome::Work(d) if d.pending_slot.is_none() && d.request.action == Action::Dispatch) {
+                return Ok(None);
+            }
+        }
+        if (!complete && needs_model) || (target.is_some() && prior.is_none()) || (target.is_none() && old_parent.is_some()) {
+            if !self.persisted.deferred_mail.contains_key(&m.email_id) {
+                self.hold(m,key,DeferredTechnical,"等待完整取回原信、附件及相关回复",save)?;
+            }
+            return Ok(None);
+        }
+        Ok(Some(prior))
+    }
+
+    fn provisional(&mut self, source: &Source, prior: Option<&Draft>, result: &mut Interpretation,
+        has_reply: bool, save: impl Copy + Fn(&PersistedState)->Result<(),String>) -> Result<Option<ReadyMail>,String> {
+        let Outcome::Work(d) = &result.outcome else {return Ok(None)};
+        if d.pending_slot.is_some() || source.uncertain_origin { return Ok(None); }
+        let recovering = d.request.chain_seen_ids.iter().any(|id|self.persisted.deferred_mail.contains_key(id));
+        let pending_change = self.persisted.deferred_mail.values().any(|r| r.bound_key == d.chain_key);
+        if !recovering && !has_reply && !pending_change { return Ok(None); }
+        if result.cancel {
+            self.cancel(prior,&ids(source),false,save)?;
+            result.cancel = false;
+        }
+        if self.persisted.deferred_mail.get(&source.email_id).is_some_and(|r| r.bound_key != d.chain_key) {
+            self.hold(source, &d.chain_key, DeferredTechnical, "等待核对本轮回复",save)?;
+        }
+        // A direct answer selects one draft. Keep other manual items separate,
+        // but never waive a technical change or a reply arriving later in this poll.
+        let mut other_manual = HashSet::new();
+        if prior.is_some_and(|p| p.chain_key == d.chain_key) && source.email_id != d.chain_key
+            && !self.persisted.deferred_mail.contains_key(&source.email_id) {
+            for (id, r) in &self.persisted.deferred_mail {
+                if r.bound_key == d.chain_key && matches!(r.disposition, DeferredOffline | LegacyUnverified) {
+                    other_manual.insert(id.clone());
+                }
+            }
+        }
+        self.pending(d.clone(),None);
+        Ok(Some(ReadyMail { source: source.clone(), prior: prior.cloned(), draft: d.clone(), other_manual }))
+    }
+
+    fn confirm(&mut self, item: &ReadyMail, complete: bool, online: bool) -> bool {
+        let d = &item.draft;
+        let Some(pos) = self.pending_mail.iter().position(|p|p.submission_token.is_none()
+            && p.draft.chain_key == d.chain_key && p.draft.pending_slot.is_none()
+            && p.draft.request.chain_seen_ids == d.request.chain_seen_ids) else { return false };
+        self.pending_mail.remove(pos);
+        for id in &d.request.chain_seen_ids { self.reported_failed_email_ids.remove(id); }
+        let local = d.request.fallback_audit.is_none()
+            && !self.persisted.deferred_mail.contains_key(&item.source.email_id);
+        complete && (online || local)
+            && !d.request.chain_seen_ids.iter().any(|id| self.persisted.processed_email_ids.contains(id)
+                || self.persisted.cancelled_email_ids.contains(id) || self.known_dispatch(id))
+            && !self.persisted.deferred_mail.iter().any(|(id,r)|r.bound_key == d.chain_key
+                && !d.request.chain_seen_ids.contains(id) && !item.other_manual.contains(id))
+    }
+}
+
+impl AppController {
+    pub(super) async fn receive_poll(&self, out: mail::PollOutcome, mode: SemanticMode) -> (usize,usize,Vec<String>) {
+        Self::receive_poll_with(
+            &self.inner, out, || mode == SemanticMode::Online && router::get_llm_parser_fallback_enabled(),
+            semantic_router::pause_reason, config::save_state,
+            Self::invoke_mail_model,
+            |source, prior, result| self.apply_mail(source, prior, result),
+            || self.emit_snapshot(),
+        ).await
+    }
+
+    async fn receive_poll_with<Fut: std::future::Future<Output = Result<semantic_router::SemanticOutput, String>>>(
+        inner: &Mutex<SharedInner>,
+        mut out: mail::PollOutcome,
+        online: impl Fn() -> bool,
+        pause: impl Fn() -> Option<String>,
+        save: impl Copy + Fn(&PersistedState) -> Result<(), String>,
+        mut invoke: impl FnMut(String, String) -> Fut,
+        apply: impl Fn(Source, Option<&Draft>, Interpretation) -> Result<bool, String>,
+        snapshot: impl Fn(),
+    ) -> (usize, usize, Vec<String>) {
+        let mut accepted = 0;
+        let mut failed = 0;
+        let referenced = match inner.lock().unwrap().begin_poll(&mut out,save) {
+            Ok(ids) => ids,
+            Err(e) => {
+                out.warnings.push(e);
+                return (0,1,out.warnings);
+            }
+        };
+        let mut ready = vec![];
+        let complete = out.incomplete_uids.is_empty();
+        let mut reconciled = complete;
+        for route in out.emails {
+            let Some(source) = route.source().cloned() else {continue};
+            let current = SemanticMode::select(online());
+            let has_reply = referenced.contains(&source.email_id);
+            let prepared = inner.lock().unwrap().prepare_incoming(&route,current,complete,has_reply,
+                pause().as_deref(),save);
+            let prior = match prepared {
+                Ok(Some(p)) => p,
+                Ok(None) => continue,
+                Err(e) => { reconciled=false; failed+=1; out.warnings.push(e); continue; }
+            };
+            let states = related_states(&inner.lock().unwrap(), &source, prior.as_ref());
+            let model = dispatch_fallback::resolve_fallback_model(&router::get_semantic_router_config());
+            let mut result = MailDispatchCoordinator::interpret(
+                route, prior.as_ref(), &states, &model, current, &mut invoke,
+            ).await;
+            let provisional = inner.lock().unwrap().provisional(&source,prior.as_ref(),&mut result,
+                has_reply,save);
+            match provisional {
+                Ok(Some(item)) => { ready.push(item); continue; }
+                Ok(None) => (),
+                Err(e) => { reconciled=false; failed+=1; out.warnings.push(e); continue; }
+            }
+            let id = source.email_id.clone();
+            // Rebuilding the same pending draft after restart is not a new failure.
+            let old_token = inner.lock().unwrap().persisted.mail_notices.iter()
+                .find(|n| n.chain_key == id).map(|n| n.token.clone());
+            match apply(source,prior.as_ref(),result) {
+                Ok(true) => accepted+=1,
+                Ok(false) => (),
+                Err(e) => {
+                    let g = inner.lock().unwrap();
+                    if old_token.is_some_and(|token| g.persisted.mail_notices.iter()
+                        .any(|n| n.chain_key == id && n.token == token && n.summary.lines().nth(1) == Some(e.as_str())))
+                        && g.reported_failed_email_ids.contains(&id) {
+                        continue;
+                    }
+                    if !g.persisted.deferred_mail.contains_key(&id) && !g.reported_failed_email_ids.contains(&id) {
+                        reconciled = false;
+                    }
+                    failed+=1;
+                    out.warnings.push(e);
+                }
+            }
+        }
+        for item in ready {
+            let can_resume = online() && pause().is_none();
+            if !inner.lock().unwrap().confirm(&item,reconciled,can_resume) {continue;}
+            let result = Interpretation { cancel:false, outcome: Outcome::Work(item.draft) };
+            match apply(item.source,item.prior.as_ref(),result) {
+                Ok(true) => accepted+=1,
+                Ok(false) => (),
+                Err(e) => {failed+=1;out.warnings.push(e);}
+            }
+        }
+        if let Err(e)=inner.lock().unwrap().aliases(out.aliases,out.newly_seen_ids,save) {
+            out.warnings.push(e);
+        }
+        if !referenced.is_empty() || failed > 0 || !inner.lock().unwrap().persisted.deferred_mail.is_empty() {
+            snapshot();
+        }
+        (accepted,failed,out.warnings)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn receive_mail(&self, route: Route, mode: SemanticMode) -> Result<bool,String> {
+        let Some(source) = route.source().cloned() else {return Ok(false)};
+        let prior = self.inner.lock().unwrap().previous(&source).cloned();
+        let states = related_states(&self.inner.lock().unwrap(), &source, prior.as_ref());
+        let model = dispatch_fallback::resolve_fallback_model(&router::get_semantic_router_config());
+        let result = MailDispatchCoordinator::interpret(
+            route, prior.as_ref(), &states, &model, mode, Self::invoke_mail_model,
+        ).await;
+        self.apply_mail(source,prior.as_ref(),result)
+    }
+
+    async fn invoke_mail_model(sys: String, user: String) -> Result<semantic_router::SemanticOutput, String> {
+        // The switch can change during the first attempt's timeout.
+        if !router::get_llm_parser_fallback_enabled() {
+            return Err("Disabled：邮件语义已关闭".to_owned());
+        }
+        let model = dispatch_fallback::resolve_fallback_model(&router::get_semantic_router_config());
+        let response = dispatch_fallback::call_gemini_fallback_raw(&sys, &user).await?;
+        append_poller_log_lines(&[format!(
+            "邮件语义理解 requested_model={model} actual_model={} finish_reason={}",
+            response.actual_model.as_deref().unwrap_or("执行端未提供"),
+            response.finish_reason.as_deref().unwrap_or("unknown")
+        )]);
+        Ok(response)
     }
     pub(super) fn apply_mail(
         &self,
@@ -1259,6 +1789,15 @@ impl AppController {
         prior: Option<&Draft>,
         result: Interpretation,
     ) -> Result<bool, String> {
+        // Notifications and pending drafts have no committed task log.
+        if let Some(audit) = result.outcome.audit() {
+            if !matches!(&result.outcome, Outcome::Work(d) if d.pending_slot.is_none()) {
+                append_poller_log_lines(&[format!(
+                    "邮件语义理解 {} {}",
+                    m.email_id, audit.validation_result
+                )]);
+            }
+        }
         let mut g = self.inner.lock().unwrap();
         let accepted = accept(
             &mut g,
@@ -1364,6 +1903,9 @@ impl AppController {
     #[cfg(test)]
     pub(super) fn enqueue_task(&self, task: DispatchTask) -> Result<(), String> {
         let req = MailExecutionRequest {
+            sender: String::new(),
+            title: None,
+            max_rounds: None,
             action: Action::Dispatch,
             chain_seen_ids: vec![task.email_id.clone()],
             task,
@@ -1399,7 +1941,7 @@ mod tests {
             m.references = references.iter().map(|id| id.to_string()).collect();
             related_states(g, m, prior)
         } else { vec![] };
-        MailDispatchCoordinator::interpret(route,prior,&states,"test",mode,|_,_| async move {
+        MailDispatchCoordinator::interpret(route,prior,&states,"test",mode,|_,_| async {
             Ok(semantic_router::SemanticOutput { actual_model:None, content:response.to_string(),
                 finish_reason:Some("stop".into()) })
         }).await
@@ -1513,7 +2055,12 @@ mod tests {
         for mode in [SemanticMode::Disabled, SemanticMode::Online] {
             let mut g = SharedInner::default();
             let response = serde_json::json!({"intent_note":"办理","action":"dispatch","task":"核对文件"});
-            let d = work(interpret_for_test(&g,incoming(41,"请办理","任务：核对文件"),&[],None,mode,response).await);
+            let result = interpret_for_test(&g,incoming(41,"请办理","任务：核对文件"),&[],None,mode,response).await;
+            if mode == SemanticMode::Disabled {
+                assert!(matches!(result.outcome, Outcome::TechnicalUnavailable(_)));
+                continue;
+            }
+            let d = work(result);
             assert_eq!(d.pending_slot,None,"{}",d.source.error);
             assert_eq!(d.request.task.steps.len(),1);
             assert!(!d.request.independent_steps);
@@ -1554,9 +2101,16 @@ mod tests {
             let subject = "[HARNESS] T103 DISPATCH";
             let interpret = async |id, body: &str, action: &str| {
                 interpret_for_test(&g, incoming(id, subject, body), &[], None, mode,
-                    serde_json::json!({"action":action,"intent_note":"办理"})).await
+                    serde_json::json!({"action":action,"intent_note":if action == "notify" {"知会"} else {"办理"}})).await
             };
-            let mut follow = work(interpret(61,"任务：再核对一项","followup").await);
+            let follow = interpret(61,"任务：再核对一项","followup").await;
+            let note = interpret(63,"任务：核对，暂存\n要求：仅记录，不必执行","notify").await;
+            if mode == SemanticMode::Disabled {
+                assert!(matches!(follow.outcome, Outcome::TechnicalUnavailable(_)));
+                assert!(matches!(note.outcome, Outcome::TechnicalUnavailable(_)));
+                continue;
+            }
+            let mut follow = work(follow);
             assert_eq!(follow.request.action, Action::Followup);
             assert!(follow.request.task.steps.is_empty());
             let mut takeover = work(interpret(62,"操作：接手\n要求：沿用设置","takeover").await);
@@ -1572,7 +2126,6 @@ mod tests {
                 assert_eq!(p.task.steps[0].requested_effort(), before[0].requested_effort());
                 assert_eq!(p.task.steps[1], before[1]);
             }
-            let note = interpret(63,"任务：核对，暂存\n要求：仅记录，不必执行","dispatch").await;
             assert!(matches!(note.outcome, Outcome::Notify(_)));
             let d = work(interpret_for_test(&g, incoming(64,"[HARNESS] T604 DISPATCH","任务：检查\n返回文件：无效路径"),
                 &[], None, mode, serde_json::json!({"action":"dispatch","intent_note":"办理"})).await);
@@ -1593,9 +2146,15 @@ mod tests {
         for mode in [SemanticMode::Online, SemanticMode::Disabled] {
             let result = interpret_for_test(&g,incoming(50,"资料","任务：核对表\n要求：仅记录，无需执行"),
                 &[],None,mode,serde_json::json!({"intent_note":"知会","action":"notify"})).await;
+            let answer = interpret_for_test(&g,incoming(51,"Re: 资料","任务：继续"),
+                &[],None,mode,serde_json::json!({"intent_note":"办理","action":"followup"})).await;
+            if mode == SemanticMode::Disabled {
+                assert!(matches!(result.outcome, Outcome::TechnicalUnavailable(_)));
+                assert!(matches!(answer.outcome, Outcome::TechnicalUnavailable(_)));
+                continue;
+            }
             assert!(matches!(result.outcome,Outcome::Notify(_)));
-            let answer = work(interpret_for_test(&g,incoming(51,"Re: 资料","任务：继续"),
-                &[],None,mode,serde_json::json!({"intent_note":"办理","action":"followup"})).await);
+            let answer = work(answer);
             assert_eq!(answer.pending_slot,Some(Slot::TaskId));
             assert!(answer.request.task.steps.is_empty());
             let conflict = work(interpret_for_test(&g,incoming(52,"[HARNESS] T200 DISPATCH","任务编号：T201\n任务：检查"),
@@ -1660,7 +2219,7 @@ mod tests {
             "id":"session","title":"T103","allowed_agents":["Gpt","Gemini"],"created_at":"a","updated_at":"b","messages":[]
         })).unwrap());
         let mut o = mail::PollOutcome::default();
-        let raw="From: a@example.org\r\nSubject: Work\r\nMessage-ID: <b>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n添两步";
+        let raw="From: a@example.org\r\nSubject: [HARNESS] T103 DISPATCH\r\nMessage-ID: <b>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n添两步";
         g.filter().accept(1, 2, raw.as_bytes(), &mut o).unwrap();
         let mail::RoutedDispatchEmail::Incoming(mut m) = o.emails.pop().unwrap() else {
             panic!()
@@ -1806,6 +2365,23 @@ mod tests {
         }
     }
     #[test]
+    fn m1_commit_new_batch_replaces_loop_mode_and_filters_empty_sender() {
+        let (mut g, mut d) = setup();
+        let r = &mut g.persisted.tasks[0];
+        r.status = TaskStatus::Interrupted;
+        r.mode = ExecutionMode::Loop;
+        d.request.sender.clear();
+        let root = resolve_session_workdir_in_state(&g.persisted, "session").unwrap();
+        let mut staging = Staging::open(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        commit(&mut g, "session", d.request, None, &mut staging, |_| Ok(())).unwrap();
+        let r = &g.persisted.tasks[0];
+        assert_eq!(r.mode, ExecutionMode::Serial);
+        let batch = r.batches.last().unwrap();
+        assert_eq!(batch.control.root.as_ref(), Some(&root));
+        assert_eq!(batch.mail_sender, None);
+    }
+
+    #[test]
     fn suspended_commit_peeks_and_consumes_after_save() {
         for explain in [true, false] {
             let (mut g, mut d) = setup();
@@ -1873,7 +2449,7 @@ mod tests {
         next.subject = "other".into();
         g.pending(d.clone(), None);
         assert!(g.previous(&next).is_none());
-        next.subject = "Re: Work".into();
+        next.subject = format!("Re: {}", d.source.subject);
         assert!(g.previous(&next).is_some());
         next.references.push("done".into());
         g.persisted.processed_email_ids.insert("done".into());
@@ -1897,4 +2473,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod evaluation;
+pub(super) mod evaluation;

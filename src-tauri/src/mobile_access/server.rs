@@ -257,9 +257,7 @@ async fn token(Extension(ctx): Extension<Context>, body: Bytes) -> Api<Json<Valu
     ctx.lock()?.exchange(data).map(Json)
 }
 
-async fn meta(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Json<DesktopMeta>> {
-    let hub = ctx.lock()?;
-    let device = hub.authorize(&headers, "view")?;
+pub(super) fn client_hello(headers: &HeaderMap) -> Api<Option<ClientHello>> {
     let mut offers = headers.get_all("x-harness-client").iter();
     let hello = offers.next().map(|value| {
         let data = value.as_bytes();
@@ -271,8 +269,15 @@ async fn meta(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Jso
     if offers.next().is_some() {
         return Err(Status::BAD_REQUEST);
     }
+    Ok(hello)
+}
+
+async fn meta(Extension(ctx): Extension<Context>, headers: HeaderMap) -> Api<Json<DesktopMeta>> {
+    let hub = ctx.lock()?;
+    let device = hub.authorize(&headers, "view")?;
+    let hello = client_hello(&headers)?;
     DesktopMeta {
-        alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(),
+        alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(), alert_targets: Default::default(),
         desktop_version: env!("CARGO_PKG_VERSION").into(),
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: 0,
@@ -1402,7 +1407,7 @@ pub(super) async fn serve(
                 tasks.spawn(async move {
                     let Ok(Ok(stream))=timeout(Duration::from_secs(6),tls.accept(stream)).await else {return};
                     let http=hyper::server::conn::http1::Builder::new()
-                        .keep_alive(false).max_buf_size(16384)
+                        .keep_alive(true).max_buf_size(16384)
                         .timer(hyper_util::rt::TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(8))
                         .serve_connection(TokioIo::new(stream),service);

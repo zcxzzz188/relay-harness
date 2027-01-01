@@ -121,10 +121,22 @@ pub fn get_roles_config() -> RolesConfig {
     roles_lock().read().unwrap().clone()
 }
 
+// Consume the switch transition once, under the settings write lock. A later
+// poll must not clear a new quota error from chat or Watchdog.
+pub(crate) fn replace_roles(current: &mut RolesConfig, next: &RolesConfig) {
+    if (!current.llm_parser_fallback_enabled && next.llm_parser_fallback_enabled)
+        || (!current.semantic_router.enabled && next.semantic_router.enabled)
+        || (!current.watchdog_enabled && next.watchdog_enabled)
+    {
+        crate::semantic_router::resume_semantics();
+    }
+    current.clone_from(next);
+}
+
 pub fn reload_roles_config() -> RolesConfig {
     let mut guard = roles_lock().write().unwrap();
     let fresh = load_roles_config_from_disk();
-    *guard = fresh.clone();
+    replace_roles(&mut guard, &fresh);
     fresh
 }
 
@@ -168,7 +180,7 @@ pub fn get_watchdog_enabled() -> bool {
     get_roles_config().watchdog_enabled
 }
 
-/// Read current DISPATCH LLM parser fallback toggle from `agent-roles.json` (defaults to `true`).
+/// Read the opt-in mail semantic switch from `agent-roles.json`.
 pub fn get_llm_parser_fallback_enabled() -> bool {
     get_roles_config().llm_parser_fallback_enabled
 }
@@ -212,7 +224,7 @@ pub fn save_model_and_router_settings(
     let mut guard = roles_lock().write().map_err(|_| "模型设置暂不可用")?;
     let path = resolve_roles_json_path();
     let updated = checked_save(&path, expected, selections, semantic_router, watchdog_enabled, llm_parser_fallback_enabled)?;
-    *guard = updated.clone();
+    replace_roles(&mut guard, &updated);
     Ok(updated)
 }
 

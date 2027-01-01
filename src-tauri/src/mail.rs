@@ -33,7 +33,9 @@ fn reply_mail_routes_to_same_task_and_parses_explicit_takeover() {
 #[derive(Debug, Clone)]
 pub struct FailedDispatchEmail {
     pub sender: String,
+    pub in_reply_to: Vec<String>,
     pub references: Vec<String>,
+    pub uncertain_origin: bool,
     pub supplemented_ids: Vec<String>,
     pub task_id: String,
     pub subject: String,
@@ -75,23 +77,53 @@ pub enum RoutedDispatchEmail {
 
 #[derive(Clone,Default)]
 pub(crate) struct PollFilter {
+    pub baseline: Option<crate::config::MailBaseline>,
+    pub done_ids: HashSet<String>,
     pub processed:HashSet<String>,
     pub failed:HashSet<String>,
     pub technical:HashSet<String>,
     pub in_flight:HashSet<String>,
 }
+pub(crate) fn dispatch_subject(subject: &str) -> bool {
+    parse_dispatch_subject(subject).is_some_and(|id| subject.trim() == format!("[HARNESS] {id} DISPATCH"))
+}
+
+fn dispatch_headers(raw: &[u8]) -> Result<bool,String> {
+    let (headers, _) = mailparse::parse_headers(raw).map_err(|e|e.to_string())?;
+    Ok(matches!(headers.get_all_values("Subject").as_slice(), [s] if dispatch_subject(s)))
+}
+
 impl PollFilter {
     fn contains(&self,id:&str)->bool {
         self.processed.contains(id)||self.failed.contains(id)||self.technical.contains(id)||self.in_flight.contains(id)
     }
     pub(crate) fn accept(&self,uid_validity:u32,uid:u32,raw:&[u8],out:&mut PollOutcome)->Result<(),String>{
+        if !dispatch_headers(raw)? { return Ok(()); }
+        self.decode_candidate(uid_validity, uid, raw, out)
+    }
+
+    pub(crate) fn decode_candidate(&self,uid_validity:u32,uid:u32,raw:&[u8],out:&mut PollOutcome)->Result<(),String>{
         let key=format!("uid:{uid_validity}:{uid}");
         if self.contains(&key){return Ok(())}
         let parsed=mailparse::parse_mail(raw).map_err(|e|e.to_string())?;
+        fn verify_parts(part: &ParsedMail) -> Result<(),String> {
+            if part.subparts.is_empty() {
+                part.get_body_raw().map_err(|e| e.to_string())?;
+            } else {
+                for child in &part.subparts { verify_parts(child)?; }
+            }
+            Ok(())
+        }
+        verify_parts(&parsed)?;
         let mid=parsed.headers.get_first_value("Message-ID").map(|s|s.trim().to_owned()).filter(|s|!s.is_empty());
         if let Some(id)=mid.as_ref().filter(|id|self.contains(id)||!out.batch_ids.insert((*id).clone())) {
             out.aliases.push((id.clone(),key));
             return Ok(())
+        }
+        if mid.as_ref().is_some_and(|id| self.done_ids.contains(id)) {
+            out.newly_seen_ids.push(key);
+            out.newly_seen_ids.extend(mid);
+            return Ok(());
         }
         match route_email(&parsed,&key,mid) {
             RoutedDispatchEmail::Ignored{message_id,record_message_id}=>{
@@ -103,8 +135,31 @@ impl PollFilter {
         Ok(())
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchFailure { FetchError, EmptyFetch, MissingBody, MimeParseError }
+
+#[derive(Debug, Clone)]
+pub struct IncompleteUid {
+    pub uid_key: String,
+    pub uid: u32,
+    pub failure: FetchFailure,
+}
+
+impl RoutedDispatchEmail {
+    pub(crate) fn source(&self) -> Option<&FailedDispatchEmail> {
+        match self {
+            Self::Incoming(m) | Self::FastControl { mail: m, .. } => Some(m),
+            Self::Ignored { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PollOutcome {
+    pub account: String,
+    pub uid_validity: u32,
+    pub max_uid: u32,
+    pub incomplete_uids: Vec<IncompleteUid>,
     // Keep UID order across rule-parsed and free-form messages.
     pub emails: Vec<RoutedDispatchEmail>,
     pub aliases:Vec<(String,String)>,
@@ -113,6 +168,14 @@ pub struct PollOutcome {
     /// Parse-failed DISPATCH emails are NOT added here so they are never permanently swallowed.
     pub newly_seen_ids: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+impl PollOutcome {
+    pub(crate) fn incomplete(&mut self, uid: u32, failure: FetchFailure, detail: &str) {
+        let uid_key = format!("uid:{}:{uid}", self.uid_validity);
+        self.warnings.push(format!("{uid_key} 取信不完整 {failure:?} {detail}"));
+        self.incomplete_uids.push(IncompleteUid { uid_key, uid, failure });
+    }
 }
 
 /// Poll Gmail inbox via IMAPS (imap.gmail.com:993) for unprocessed `[HARNESS] <id> DISPATCH` emails.
@@ -238,19 +301,28 @@ fn poll_dispatch_emails_sync(
     let mailbox = session
         .select("INBOX")
         .map_err(|e| format!("选择 INBOX 失败: {e}"))?;
-    let uid_validity = mailbox.uid_validity.unwrap_or(0);
+    let uid_validity = mailbox.uid_validity.ok_or("邮箱未提供 UIDVALIDITY，无法核对收信边界")?;
 
-    // Also find natural subjects in mail sent to the configured inbox by its owner.
+    // IMAP SUBJECT matches substrings. Confirm the decoded subject before fetching a body.
     control.stage("搜索派发邮件")?;
-    let owner = gmail_account.trim().replace('\\', "\\\\").replace('"', "\\\"");
-    let uids = session
-        .uid_search(format!(r#"OR SUBJECT "[HARNESS]" FROM "{owner}""#))
+    let mut uids = session
+        .uid_search(r#"SUBJECT "[HARNESS]" SUBJECT "DISPATCH""#)
         .map_err(|e| format!("IMAP 搜索派发邮件失败: {e}"))?;
 
+    let account = gmail_account.trim().to_lowercase();
+    let mut outcome = PollOutcome {
+        account: account.clone(), uid_validity,
+        max_uid: uids.iter().copied().max().unwrap_or_default(),
+        ..Default::default()
+    };
+    // A previously missing UID disappearing from SEARCH is not a successful fetch.
+    if let Some(base) = processed_ids.baseline.as_ref()
+        .filter(|b| b.account == account && b.uid_validity == uid_validity) {
+        uids.extend(base.incomplete_uids.iter().copied());
+    }
     let mut sorted_uids: Vec<u32> = uids.into_iter().collect();
     sorted_uids.sort_unstable();
 
-    let mut outcome=PollOutcome::default();
     for uid in sorted_uids {
         let uid_key = format!("uid:{uid_validity}:{uid}");
         if processed_ids.contains(&uid_key) {
@@ -258,25 +330,44 @@ fn poll_dispatch_emails_sync(
         }
 
         control.stage("拉取邮件")?;
-        let fetches = match session.uid_fetch(uid.to_string(), "BODY.PEEK[]") {
+        let headers = match session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[HEADER])") {
             Ok(f) => f,
             Err(e) => {
-                outcome
-                    .warnings
-                    .push(format!("拉取 UID={uid} 邮件内容失败: {e}"));
+                outcome.incomplete(uid, FetchFailure::FetchError, &e.to_string());
+                continue;
+            }
+        };
+        let Some(header) = headers.iter().find(|f| f.uid == Some(uid)).and_then(|f|f.header()).filter(|h| !h.is_empty()) else {
+            outcome.incomplete(uid, FetchFailure::EmptyFetch, "未返回对应邮件头");
+            continue;
+        };
+        match dispatch_headers(header) {
+            Ok(true) => (),
+            Ok(false) => continue,
+            Err(e) => {
+                outcome.incomplete(uid, FetchFailure::MimeParseError, &e);
+                continue;
+            }
+        }
+        let fetches = match session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])") {
+            Ok(f) => f,
+            Err(e) => {
+                outcome.incomplete(uid, FetchFailure::FetchError, &e.to_string());
                 continue;
             }
         };
 
-        let Some(fetch) = fetches.iter().next() else {
+        let Some(fetch) = fetches.iter().find(|f| f.uid == Some(uid)) else {
+            outcome.incomplete(uid, FetchFailure::EmptyFetch, "未返回对应 UID");
             continue;
         };
-        let Some(raw_bytes) = fetch.body() else {
+        let Some(raw_bytes) = fetch.body().filter(|b| !b.is_empty()) else {
+            outcome.incomplete(uid, FetchFailure::MissingBody, "没有信体");
             continue;
         };
 
         if let Err(e)=processed_ids.accept(uid_validity,uid,raw_bytes,&mut outcome){
-            outcome.warnings.push(format!("解析 UID={uid} MIME 结构失败: {e}"));
+            outcome.incomplete(uid, FetchFailure::MimeParseError, &e);
         }
     }
 
@@ -297,6 +388,38 @@ fn route_email(parsed: &ParsedMail, uid: &str, mid: Option<String>) -> RoutedDis
 #[cfg(test)]
 pub(crate) fn parse_explicit_protocol_email_bytes(raw: &[u8], uid: &str) -> Result<ParsedDispatchEmail,String> {
     parse_bytes(raw,uid,false)
+}
+
+#[test]
+fn m1_done_headers_and_no_self_reply() {
+    for parent in ["uid:4:5","<dispatch@example.org>"] {
+        let (msg,_) = build_done_email_message_with_id("owner@example.org","owner@example.org",
+            &[],"[HARNESS] T1 示例 DONE","完成",&[],Some("<done@example.org>"),Some(parent)).unwrap();
+        let bytes=msg.formatted();
+        let parsed=mailparse::parse_mail(&bytes).unwrap();
+        for k in ["References","In-Reply-To"] {
+            assert_eq!(parsed.headers.get_first_value(k).as_deref(),parent.starts_with('<').then_some(parent));
+        }
+        let mut out=PollOutcome::default();
+        PollFilter::default().accept(4,7,&bytes,&mut out).unwrap();
+        assert!(out.emails.is_empty() && out.newly_seen_ids.is_empty());
+    }
+    for id in ["<harness-done-T121-1777777777@harness.local>",
+        "<harness-done-1234567890123456789012345678901234567890@harness.local>", "<registered@example.org>"] {
+        let mut filter=PollFilter::default();
+        filter.done_ids.insert("<registered@example.org>".into());
+        let mut out=PollOutcome::default();
+        let raw=format!("Message-ID: {id}\r\nSubject: [HARNESS] T1 DISPATCH\r\n\r\n模式：单次 GPT\n\n执行");
+        filter.accept(4,1,raw.as_bytes(),&mut out).unwrap();
+        assert!(out.emails.is_empty() && out.newly_seen_ids.contains(&id.to_owned()));
+    }
+    for headers in ["Subject: [HARNESS] T1 DONE","Subject: test\r\nAuto-Submitted: auto-replied"] {
+        let mut out=PollOutcome::default();
+        let raw=format!("{headers}\r\nMessage-ID: <user@example.org>\r\n\r\n模式：单次 GPT\n\n执行");
+        PollFilter::default().accept(4,1,raw.as_bytes(),&mut out).unwrap();
+        assert!(out.emails.is_empty());
+        assert!(out.newly_seen_ids.is_empty());
+    }
 }
 
 #[test]
@@ -340,6 +463,26 @@ pub(crate) fn generated_id(uid: &str) -> String {
     format!("M{}", uid.trim_start_matches("uid:").replace(':', "-"))
 }
 
+pub(crate) fn done_subject(subject: &str) -> bool {
+    normalize_reply_subject(subject)
+        .split_whitespace()
+        .next_back()
+        .is_some_and(|word| word.eq_ignore_ascii_case("DONE"))
+}
+
+pub(crate) fn system_done_id(id: &str) -> bool {
+    static SYSTEM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"(?i)^<harness-done-(?:[a-f0-9]{40}|[a-z0-9_-]+-[0-9]+)@harness\.local>$").unwrap());
+    SYSTEM.is_match(id)
+}
+
+fn reference_ids(parsed: &ParsedMail, name: &str) -> Vec<String> {
+    static IDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"<[^<>\s]+>|[^\s<>,]+").unwrap());
+    parsed.headers.get_all_values(name).iter()
+        .flat_map(|v| IDS.find_iter(v).map(|m| m.as_str().to_owned())).collect()
+}
+
 fn parse_dispatch_parsed_mail(
     parsed: &ParsedMail,
     uid_key: &str,
@@ -351,8 +494,17 @@ fn parse_dispatch_parsed_mail(
         .get_first_value("Subject")
         .unwrap_or_default();
 
+    let in_reply_to = reference_ids(parsed, "In-Reply-To");
+    let references = reference_ids(parsed, "References");
+    if message_id.as_deref().is_some_and(system_done_id)
+        || parsed.headers.get_all_values("X-Harness-Auto-Reply").iter()
+            .any(|v| v.trim().eq_ignore_ascii_case("done"))
+    {
+        return ParsedDispatchEmail::Ignored {message_id, record_message_id: true};
+    }
     let raw = extract_email_text(parsed);
-    let reply = normalize_reply_subject(&subject) != subject.trim();
+    let linked = !in_reply_to.is_empty() || !references.is_empty();
+    let reply = linked || normalize_reply_subject(&subject) != subject.trim();
     let mut current = Vec::new();
     let mut quotes = Vec::<(usize, String)>::new();
     let mut forwarded = false;
@@ -375,9 +527,10 @@ fn parse_dispatch_parsed_mail(
     }
     let body_text = current.join("\n");
     let canonical = parse_dispatch_subject(&subject);
-    let done = normalize_reply_subject(&subject).split_whitespace().last()
-        .is_some_and(|word| word.eq_ignore_ascii_case("DONE"));
-    let selected = if done {None} else if interpret {
+    let done = done_subject(&subject);
+    let uncertain_origin = (!reply && done) || (!linked && parsed.headers.get_first_value("Auto-Submitted")
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("no")));
+    let selected = if interpret {
         Some(canonical.unwrap_or_else(||generated_id(uid_key)))
     }else{canonical};
     let Some(subject_task_id)=selected else {
@@ -398,20 +551,16 @@ fn parse_dispatch_parsed_mail(
     for a in &mut raw_attachments {a.source_email_id=primary_email_id.clone();}
     let from = parsed.headers.get_first_value("From").unwrap_or_default();
     let sender = from.parse::<Mailbox>().map(|m| m.email.to_string()).unwrap_or(from);
-    let references = ["In-Reply-To", "References"].into_iter()
-        .filter_map(|name| parsed.headers.get_first_value(name))
-        .flat_map(|ids| ids.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
-        .collect();
 
     if interpret {
         let mail = FailedDispatchEmail {
-            sender, references, supplemented_ids: vec![], quotes,
+            sender, in_reply_to, references, uncertain_origin, supplemented_ids: vec![], quotes,
             task_id: subject_task_id, subject, error: "邮件含自然语言或待补全字段".into(),
             session_name: extract_session_name_hint(&body_text), uid_key: uid_key.into(),
             message_id: message_id.clone(), reply_to, email_id: primary_email_id,
             body_preview: body_text.chars().take(600).collect(), raw_body: body_text, raw_attachments,
         };
-        if mail.quotes.is_empty() && crate::parser::extract_explicit_fields(&mail.subject, &mail.raw_body).closed_control {
+        if !uncertain_origin && mail.quotes.is_empty() && crate::parser::extract_explicit_fields(&mail.subject, &mail.raw_body).closed_control {
             if let Ok(mut task) = parse_dispatch_body(&mail.raw_body, Some(&mail.task_id),mail.reply_to.as_deref(), &mail.email_id) {
                 task.raw_attachments = mail.raw_attachments.clone();
                 return ParsedDispatchEmail::Task {task,message_id,source:Some(Box::new(mail))};
@@ -434,7 +583,7 @@ fn parse_dispatch_parsed_mail(
             let subj_trimmed = subject.trim().to_string();
             let body_preview: String = body_text.trim().chars().take(600).collect();
             ParsedDispatchEmail::Failed(FailedDispatchEmail {
-                sender, references, supplemented_ids: vec![], quotes,
+                sender, in_reply_to, references, uncertain_origin, supplemented_ids: vec![], quotes,
                 task_id: subject_task_id,
                 subject: subj_trimmed,
                 error: err,
@@ -713,7 +862,7 @@ pub fn build_done_email_message(
     body: &str,
     attachments: &[DoneEmailAttachment],
 ) -> Result<(Message, Vec<String>), String> {
-    build_done_email_message_with_id(from_account, to_raw, &[], subject, body, attachments, None)
+    build_done_email_message_with_id(from_account, to_raw, &[], subject, body, attachments, None, None)
 }
 
 pub fn build_done_email_message_with_id(
@@ -724,6 +873,7 @@ pub fn build_done_email_message_with_id(
     body: &str,
     attachments: &[DoneEmailAttachment],
     message_id: Option<&str>,
+    dispatch: Option<&str>,
 ) -> Result<(Message, Vec<String>), String> {
     let from_mailbox: Mailbox = from_account
         .trim()
@@ -746,7 +896,14 @@ pub fn build_done_email_message_with_id(
         }
     }
 
-    let mut builder = Message::builder().subject(subject);
+    use lettre::message::header::{HeaderName, HeaderValue};
+    let mut builder = Message::builder().subject(subject).raw_header(HeaderValue::new(
+        HeaderName::new_from_ascii_str("X-Harness-Auto-Reply"), "done".into()));
+    static RFC_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"^<[^<>\s@]+@[^<>\s@]+>$").unwrap());
+    if let Some(parent) = dispatch.filter(|v| RFC_ID.is_match(v)) {
+        builder = builder.in_reply_to(parent.to_owned()).references(parent.to_owned());
+    }
     if recipients.is_empty() {
         builder = builder.to(parse_target_mailbox(to_raw).unwrap_or_else(|| from_mailbox.clone()));
     } else {
@@ -799,6 +956,7 @@ pub async fn send_done_email(
     body: &str,
     attachments: &[DoneEmailAttachment],
     message_id: Option<&str>,
+    dispatch: Option<&str>,
 ) -> Result<(String, Vec<String>), SmtpSendError> {
     let (email, skipped) = build_done_email_message_with_id(
         gmail_account,
@@ -808,6 +966,7 @@ pub async fn send_done_email(
         body,
         attachments,
         message_id,
+        dispatch,
     )
     .map_err(|msg| SmtpSendError {
         kind: SmtpErrorKind::PermanentRejected,
@@ -818,7 +977,13 @@ pub async fn send_done_email(
     if gmail_account == "dispatch-test@example.invalid" {
         TEST_DONE_SENDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(to_raw, gmail_account);
-        assert!(subject.ends_with(" DONE") && body.contains("dispatch-smoke-ok"));
+        assert!(subject.ends_with(" DONE") && (body.contains("dispatch-smoke-ok")
+            || body.contains("执行产物 AGENTS.md")));
+        if subject == "[HARNESS] T920 DONE" {
+            assert!(body.contains("审查结论：不通过") && body.contains("补测负值"));
+            assert_eq!(attachments.len(), 2);
+            assert!(skipped.is_empty());
+        }
         assert!(!email.formatted().is_empty());
         return Ok(("test-transport".into(), skipped));
     }
@@ -939,7 +1104,7 @@ fn check_done_email_already_delivered_sync(
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             if tokens.len() >= 2 && tokens.last().map(|t| t.eq_ignore_ascii_case("DONE")).unwrap_or(false) {
-                let raw_tid = tokens[..tokens.len() - 1].join(" ");
+                let raw_tid = tokens[0];
                 let base_tid = crate::config::canonical_done_task_id(&raw_tid);
                 let base_subj = format!("[HARNESS] {base_tid} DONE");
                 if base_subj != trimmed {
@@ -1092,7 +1257,7 @@ mod tests {
             cfg.done_recipients = Some(targets.clone());
             crate::config::normalize_config(&mut cfg);
             let (msg, _) = build_done_email_message_with_id(&cfg.gmail_account, TEST_GMAIL_ACCOUNT,
-                cfg.done_recipients.as_ref().unwrap(), "test", "body", &[], None).unwrap();
+                cfg.done_recipients.as_ref().unwrap(), "test", "body", &[], None, None).unwrap();
             let expected = if targets.is_empty() { vec![TEST_GMAIL_ACCOUNT.to_owned()] } else { targets };
             assert_eq!(msg.envelope().to().iter().map(ToString::to_string).collect::<Vec<_>>(), expected);
             let raw = msg.formatted();
@@ -1113,7 +1278,7 @@ mod tests {
         assert!(cfg.gmail_account.eq_ignore_ascii_case(&addresses[0]));
         let subject = crate::parser::format_done_subject("T357-TEST");
         let body = crate::parser::format_done_body("T357-TEST", "DONE 双收件人投递测试", "无", "未明确", "", &[], "仅测试投递，无需回复。");
-        let result = send_done_email(&cfg.gmail_account, &cfg.gmail_app_password, "", addresses, &subject, &body, &[], None).await;
+        let result = send_done_email(&cfg.gmail_account, &cfg.gmail_app_password, "", addresses, &subject, &body, &[], None, None).await;
         match result { Ok((via,_)) => println!("SMTP accepted via {via}"), Err(e) => panic!("{}", e.message) }
     }
 
@@ -1228,7 +1393,7 @@ mod tests {
             "[HARNESS] T035 DONE",
             "任务编号：T035",
             &[],
-            Some(mid),
+            Some(mid), None,
         )
         .unwrap();
         let raw = msg.formatted();

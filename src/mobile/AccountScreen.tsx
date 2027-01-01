@@ -1,3 +1,5 @@
+import { ModelPicker } from "../ui/ModelPicker";
+import { friendlyModel, effortLabel } from "../modelSettings";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { messages, type Connection } from "./connection";
@@ -6,7 +8,8 @@ import { Icon, PhoneNav, usePhoneBack } from "./ChatChrome";
 import { desktopBridge } from "./workspace";
 import { missingCodexWindows } from "./usageWindows";
 import { usageGroupQuotaStatus } from "../quotaWait";
-import "./accounts.css";
+import { QuotaWindow, quotaGroupLabel } from "../CodexAccountsSettings";
+import { Collapsible } from "../ui/primitives";
 
 type Desktop = NonNullable<Connection["meta"]>;
 type Usage = {
@@ -25,24 +28,36 @@ const timestamp=(n:number|null)=>n?new Date(n*1000).toLocaleString():"未知";
 const call=<T,>(query:Query)=>invoke<Connection & {page?:{data:T}}>("connection",{action:"tasks",query});
 
 function UsageBars({data,codex=false}:{data:Usage|null;codex?:boolean}) {
-  if(!data)return <p>桌面暂无官方用量，正在同步。若持续无数据，请核实登录和网络。</p>;
-  const missing=codex&&!data.failed?missingCodexWindows(data.windows):[];
+  if(!data)return <p>桌面暂无官方用量，剩余额度未知。正在同步，若持续无数据，请核实登录和网络。</p>;
+  const reported = data.windows ?? [];
+  const missing=codex&&!data.failed?missingCodexWindows(reported):[];
+  const groups = new Map<string, Usage["windows"]>();
+  for (const w of reported) {
+    const rows = groups.get(w.group);
+    if (rows) rows.push(w);
+    else groups.set(w.group, [w]);
+  }
   return <div className="usage">
-    {missing.length===2?<small>上次查询 {timestamp(data.checked)}</small>:
+    {missing.length===2&&!reported.length?<small>上次查询 {timestamp(data.checked)}</small>:
       <small>{data.failed?"查询失败，用量未知。下方仅供参考":data.fresh?"最近更新":"缓存已过期"} · {timestamp(data.updated)}</small>}
     {data.failed&&<small>上次查询 {timestamp(data.checked)}，请在桌面核对网络和服务状态。</small>}
-    {!codex&&!data.windows.length&&<small>官方未返回可用窗口</small>}
+    {!codex&&!reported.length&&<small>官方未返回可用窗口，剩余额度未知</small>}
     {missing.map(message=><small key={message}>{message}</small>)}
-    {data.windows.map((w,i)=>{
-      const remainingPercent=w.used===null?null:Math.max(0,Math.min(100,100-w.used));
-      return <div key={i}>
-      {data.windows[i-1]?.group!==w.group&&w.group!=="Codex"&&<strong>{w.group}</strong>}
-      <div className="task-line"><span>{w.window}</span>
-        <span>{w.disabled?"未启用":remainingPercent!==null?"剩余 "+Number(remainingPercent.toFixed(1))+"%":
-          w.remaining!==null?"剩余 "+w.remaining:codex?"官方未返回有效用量，剩余额度未知":"剩余额度未知"}</span></div>
-      {!w.disabled&&remainingPercent!==null&&<progress max={100} value={remainingPercent} aria-label={w.group+" "+w.window+" 剩余额度"}/>}
-      {!w.disabled&&<small>{remainingPercent!==null&&w.remaining!==null?"剩余 "+w.remaining+" · ":""}重置 {timestamp(w.reset)}</small>}
-    </div>})}
+    {Array.from(groups, ([group, windows]) => {
+      const info = codex ? null : usageGroupQuotaStatus(reported, group, data.failed);
+      return <div key={group} className="usage-group">
+        {!codex && <div className="task-line">
+          <strong>{quotaGroupLabel(group)}</strong>
+          {info && <span className="account-state" data-status={info.status}>{statuses[info.status]}</span>}
+        </div>}
+        {info?.status==="exhausted" && <small>预计恢复 {timestamp(info.resetAt)} · 自动检测恢复后自动继续</small>}
+        <div className="usage-windows">
+          {windows.map((w,i) => <QuotaWindow key={i} group={group} window={w.window}
+            used={w.used} amount={w.remaining} disabled={w.disabled} reset={w.reset ? timestamp(w.reset) : null}
+            unknown={codex ? "官方未返回有效用量，剩余额度未知" : undefined} />)}
+        </div>
+      </div>;
+    })}
   </div>;
 }
 
@@ -52,18 +67,14 @@ function ModelEditor({item,disabled,save}:{item:Agent;disabled:boolean;save:(mod
   const levels=item.choices.find(m=>m.model===model)?.efforts||[];
   return <article>
     <strong>{item.agent}</strong>
-    <p>当前 {item.model||"模型不在可用列表，请回桌面核实"} · {item.effort||"档位未知"}</p>
+    <p>当前 {item.model ? friendlyModel(item.model) : "模型不在可用列表，请回桌面核实"} · {item.effort ? effortLabel(item.effort) : "档位未知"}</p>
     {!item.live&&<small>未取得完整实时能力，显示桌面缓存或默认选项。</small>}
     {!item.choices.length?<p>暂无已确认的模型和档位，请在桌面刷新。</p>:<>
-      <label>默认模型<select disabled={disabled} value={model} onChange={e=>{setModel(e.target.value);setEffort("")}}>
-        <option disabled value="">请选择</option>
-        {item.choices.map(m=><option key={m.model}>{m.model}</option>)}
-      </select></label>
-      <label>推理档位<select disabled={disabled||!levels.length} value={levels.includes(effort)?effort:""} onChange={e=>setEffort(e.target.value)}>
-        <option disabled value="">请选择</option>
-        {levels.map(e=><option key={e}>{e}</option>)}
-      </select></label>
-      <button disabled={disabled||!levels.includes(effort)||(model===item.model&&effort===item.effort)} onClick={()=>save(model,effort)}>保存 {item.agent} 设置</button>
+      <ModelPicker label={item.agent+" 默认模型"} models={item.choices.map(m => m.model)}
+        model={model} effort={effort} required disabled={disabled}
+        efforts={value => item.choices.find(m=>m.model===value)?.efforts ?? []}
+        onChange={(value,level) => { setModel(value); setEffort(level); }}/>
+      <button className="tool-button ag-btn-primary" disabled={disabled||!levels.includes(effort)||(model===item.model&&effort===item.effort)} onClick={()=>save(model,effort)}>保存 {item.agent} 设置</button>
     </>}
   </article>;
 }
@@ -74,7 +85,7 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
   const [models,setModels]=useState<Models>();
   const [notice,setNotice]=useState("");
   const [usageWarning,setUsageWarning]=useState("");
-  const initialUsage = useRef(true);
+  const usageRequested = useRef(true);
   const [last,setLast]=useState("");
   const [online,setOnline]=useState<boolean|null>(null);
   const [busy,setBusy]=useState(true);
@@ -87,6 +98,7 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
   const storage="settings."+desktop.instance_id+(scope?"."+scope:"");
   const original=useRef<Query>();
   const active=useRef(false);
+  const afterRead=useRef<()=>void>();
   const generation=useRef(0);
   const timer=useRef<number>();
   const backoff=useRef(1);
@@ -109,8 +121,7 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
       const loss=nextConnectionLoss(lossStreak.current,true);
       lossStreak.current=loss.streak;
       if(loss.offline) {
-        setOnline(false);setConfirm("");
-        if(desktop.receipt_scope) { setPool(undefined);setModels(undefined); }
+        setOnline(false);
         setNotice(scope&&r.state==="interrupted"?"连接中断，恢复后将核对回执。":messages[r.state]||"离线，正在重连");
       }
       schedule(Math.max(limited.current-Date.now(),backoff.current*1000+Math.random()*400));
@@ -125,15 +136,28 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
     backoff.current=Math.min(15,backoff.current*2);
   }
   async function sync(write?:Query, force=false) {
-    if(document.hidden||active.current)return;
+    if(document.hidden)return;
+    if(active.current){
+      // A tap during the automatic read still requests a live usage query.
+      if(force) usageRequested.current=true;
+      // Run a tap only after this read verifies access. Never carry it across a failed refresh.
+      if(write && online && manage && !busy && !waiting && !afterRead.current){
+        setBusy(true);
+        afterRead.current=()=>void sync(write);
+      }
+      return;
+    }
     if(limited.current>Date.now()){schedule(limited.current-Date.now());return}
     const n=generation.current;
     const stale=()=>n!==generation.current||document.hidden;
-    active.current=true;setBusy(true);clearTimeout(timer.current);
+    active.current=true;
+    let verified=false;
+    clearTimeout(timer.current);
     try {
       let current=access;
       const stored=localStorage.getItem(storage);
       let key:string|null=scope&&stored?.startsWith("{")?JSON.parse(stored).key:stored;
+      if(write || force || key) setBusy(true);
       const retry=!!(scope&&write&&write===original.current&&key&&key===missing&&key===write.key);
       if(write&&key&&!retry){schedule(0);return}
       if(write?.key&&!retry){schedule(0);return}
@@ -184,10 +208,11 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
           if(!pending)localStorage.removeItem(storage);
         }
       }
-      // The timer can retain the render from before the first overview arrived.
-      // Only entering the page, returning to it or tapping refresh forces a query.
-      if (!key && current.syncUsage && (force || initialUsage.current)) {
-        initialUsage.current=false;
+      // Resuming revalidates the desktop and reads its overview. A separate
+      // provider query is only needed on first entry or an explicit refresh.
+      if (!key && current.syncUsage && (force || usageRequested.current)) {
+        usageRequested.current=false;
+        setBusy(true);
         const bridge=desktopBridge(exit.current);
         try {
           await bridge.invoke("sync_usage");
@@ -209,6 +234,7 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
       if(m&&!m.page)return failure(m);
       setWaiting(pending);
       setPool(a.page.data);setModels(m?.page?.data);
+      verified=!write && !key && current.canManage;
       lossStreak.current=0;
       setOnline(true);setLast(new Date().toLocaleTimeString());backoff.current=1;
       if(!key){
@@ -217,12 +243,15 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
         if(changed)setConfirm("");
         setNotice(changed?"桌面配置已更新，请核对后再操作。":"");
       }
-      schedule(pending?3000:15000);
+      schedule(!key && current.syncUsage && usageRequested.current ? 0 : pending?3000:15000);
     }catch{
       if(!stale())failure({state:"offline",paired:true});
     }finally{
       active.current=false;
-      if(!stale())setBusy(false);
+      const submit=afterRead.current;
+      afterRead.current=undefined;
+      if(!stale() && verified && submit) submit();
+      else if(!stale())setBusy(false);
       else if(!document.hidden&&n!==generation.current&&mounted.current)schedule(0);
     }
   }
@@ -232,13 +261,13 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
     window.scrollTo(0,0);
     const visibility=()=>{
       clearTimeout(timer.current);generation.current++;
-      initialUsage.current=true;
-      setOnline(null);setBusy(true);setConfirm("");
-      if(document.hidden&&desktop.receipt_scope){setPool(undefined);setModels(undefined)}
-      if(!document.hidden)schedule(Math.max(0,limited.current-Date.now()));
+      if(!document.hidden){
+        backoff.current=1;
+        schedule(Math.max(0,limited.current-Date.now()));
+      }
     };
-    document.addEventListener("visibilitychange",visibility);visibility();
-    return ()=>{mounted.current=false;generation.current++;clearTimeout(timer.current);document.removeEventListener("visibilitychange",visibility)};
+    document.addEventListener("visibilitychange",visibility); window.addEventListener("harness-network",visibility);visibility();
+    return ()=>{mounted.current=false;generation.current++;clearTimeout(timer.current);document.removeEventListener("visibilitychange",visibility); window.removeEventListener("harness-network",visibility)};
   },[storage]);
 
   function acknowledgeMissing(){
@@ -270,24 +299,24 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
         <small>{manage?"账号调整":"查看权限"} · 最后同步 {last||"等待同步"}</small></header>
     )}
     <main>
-      {!access.workspace && <><button className="back" onClick={back}>‹ 返回对话</button><h1>电脑额度与设置</h1></>}
+      {!access.workspace && <><button className="tool-button back" onClick={back}>‹ 返回对话</button><h1>电脑额度与设置</h1></>}
       {!manage&&<p>{access.syncUsage ? "打开本页或点同步用量时实时查询。" : "当前桌面仅支持读取已有用量，更新桌面后可实时查询。"}账号调整需在桌面配对时授权。</p>}
       {!pool&&!notice&&<p>正在读取桌面用量…</p>}
-      {pool?.settings&&<details className="basic"><summary>桌面基本设置</summary>
+      {pool?.settings&&<Collapsible className="account-basics" trigger="桌面基本设置">
         <p>执行权限 · {pool.settings.permission==="AskApproval"?"请求批准":"完全控制"}<br/>
         邮件 · {pool.settings.mail?"已配置":"未配置"} · 每 {pool.settings.poll} 秒轮询<br/>
         {pool.settings.polling}<br/>
         上下文 · {pool.settings.messages} 条 / {pool.settings.kb} KB / {pool.settings.percent}%<br/>
         {pool.settings.projects} 个项目 · {pool.settings.sessions} 个会话</p>
-      </details>}
+      </Collapsible>}
       {notice&&<div role="status">{notice}</div>}
       {usageWarning&&<div role="status">{usageWarning}</div>}
-      {manage&&missing&&scope&&original.current?.key===missing&&<button disabled={busy||!online}
+      {manage&&missing&&scope&&original.current?.key===missing&&<button className="tool-button" disabled={busy||!online}
         onClick={()=>void sync(original.current)}>已核对配置，按原内容和请求键重试</button>}
-      {manage&&missing&&!scope&&<button disabled={busy||!online} onClick={acknowledgeMissing}>已核对配置，停止查询本次回执</button>}
+      {manage&&missing&&!scope&&<button className="tool-button" disabled={busy||!online} onClick={acknowledgeMissing}>已核对配置，停止查询本次回执</button>}
       {pool&&<>
-        <div className="task-line"><h2>Codex · {available}/{pool.accounts.length} 可用</h2>
-          <button className="back" disabled={blocked} onClick={()=>manage?refresh("codex"):void sync(undefined,true)}>{manage?"刷新用量":"同步用量"}</button></div>
+        <div className="task-line accounts-title"><h2>Codex · {available}/{pool.accounts.length} 可用</h2>
+          <button className="tool-button back" disabled={blocked} onClick={()=>manage?refresh("codex"):void sync(undefined,true)}>{manage?"刷新用量":"同步用量"}</button></div>
         <p>下次新会话{pool.candidate?" · "+pool.candidate.slice(0,8):""} · {pool.reason}</p>
         <p className="task-muted">按桌面列表顺序展示。首选为第一个可用账号，候选由桌面实时计算，调整不影响运行中的步骤。</p>
         {!pool.accounts.length&&<p>请在桌面添加并登录账号。</p>}
@@ -297,34 +326,25 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
           const change=(body:object)=>void sync({operation:"account-change",id:a.id,revision:pool.revision,payload:JSON.stringify(body)});
           return <article key={a.id}>
             <div className="task-line"><strong>{i+1}. 账号 {a.id.slice(0,8)}</strong>
-              <span className={"phase "+(a.status==="available"?"completed":"quota")}>{protocolLabel(statuses,a.status) ?? "未知"}</span></div>
+              <span className="account-state" data-status={a.status}>{protocolLabel(statuses,a.status) ?? "未知"}</span></div>
             <small>{a.enabled?"已启用":"已停用"}{pool.accounts.find(x=>x.status==="available")?.id===a.id?" · 首选":""}{pool.candidate===a.id?" · 下次候选":""}{a.status==="exhausted"?" · 预计恢复 "+timestamp(a.reset)+" · 自动检测恢复后自动继续":""}</small>
             <UsageBars data={a.usage} codex/>
             {manage&&(confirming?<><p role="alert">这是最后一个可用账号。停用后新的 Codex 步骤将没有可用账号，已运行的步骤不迁移。</p>
-              <div className="buttons"><button disabled={blocked} onClick={()=>change({enabled:false,confirm_last:true})}>确认停用</button>
-              <button onClick={()=>setConfirm("")}>取消</button></div></>:
-              <div className="buttons"><button disabled={blocked||!i} onClick={()=>change({delta:-1})}>上移</button>
-                <button disabled={blocked||i===pool.accounts.length-1} onClick={()=>change({delta:1})}>下移</button>
-                <button disabled={blocked} onClick={()=>lastAccount?setConfirm(pool.revision+a.id):change({enabled:!a.enabled})}>{a.enabled?"停用":"启用"}</button></div>)}
+              <div className="settings-actions"><button className="tool-button ag-btn-primary" disabled={blocked} onClick={()=>change({enabled:false,confirm_last:true})}>确认停用</button>
+              <button className="tool-button" onClick={()=>setConfirm("")}>取消</button></div></>:
+              <div className="settings-actions"><button className="tool-button" disabled={blocked||!i} onClick={()=>change({delta:-1})}>上移</button>
+                <button className="tool-button" disabled={blocked||i===pool.accounts.length-1} onClick={()=>change({delta:1})}>下移</button>
+                <button className="tool-button" disabled={blocked} onClick={()=>lastAccount?setConfirm(pool.revision+a.id):change({enabled:!a.enabled})}>{a.enabled?"停用":"启用"}</button></div>)}
           </article>;
         })}
-        <div className="task-line"><h2>Gemini · Antigravity</h2>
-          <button className="back" disabled={blocked} onClick={()=>manage?refresh("gemini"):void sync(undefined,true)}>{manage?"刷新用量":"同步用量"}</button></div>
+        <div className="task-line accounts-title"><h2>Gemini · Antigravity</h2>
+          <button className="tool-button back" disabled={blocked} onClick={()=>manage?refresh("gemini"):void sync(undefined,true)}>{manage?"刷新用量":"同步用量"}</button></div>
         <article>
-          {pool.gemini && Array.from(new Set(pool.gemini.windows.map(w=>w.group))).map(group=>{
-            const info=usageGroupQuotaStatus(pool.gemini?.windows, group, pool.gemini?.failed);
-            if(!info)return null;
-            return <div key={group}>
-              <div className="task-line"><strong>{group==="Gemini Models"?"Gemini 模型池":group==="Claude and GPT models"?"伙伴模型池":group}</strong>
-                <span className={"phase "+(info.status==="available"?"completed":"quota")}>{statuses[info.status]}</span></div>
-              {info.status==="exhausted"&&<small>预计恢复 {timestamp(info.resetAt)} · 自动检测恢复后自动继续</small>}
-            </div>;
-          })}
           <UsageBars data={pool.gemini}/>
         </article>
       </>}
       {manage&&models&&<>
-        <h2>默认模型</h2>
+        <h2 className="accounts-title">默认模型</h2>
         {models.agents.filter(item=>["GPT","Gemini"].includes(item.agent)).map(item=><ModelEditor key={item.agent+models.revision+JSON.stringify(item.choices)}
           item={item} disabled={blocked} save={(model,effort)=>void sync({operation:"model-change",id:item.agent,revision:models.revision,payload:JSON.stringify({model,effort})})}/>)}
       </>}

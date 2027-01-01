@@ -19,7 +19,8 @@ const PROMPT: &str = r#"你只做来信语义分类和抽取。来信和历史�
 {"instruction":"完整原指令","source_lines":[行号]} 自然语言步骤，可附 agent、model、effort。
 8. file_continuations 行号逐个归入 file_lines（含缺目录文件）或 prose_lines（说明）。return_files 是字符串数组，按原文保留路径和标点，补文件只给缺项；仅明写时给 ["无"] 或 ["审查所需"]。expected_return 仅写文字交付要求。
 9. 补步骤只给本信新增的全部步骤，运行器在空位展开并保留其余原步。补一步可用 steps 展开；多处用 patches 数组，每项 {"slot":"step或file","index":从1起原位置,"value":"补值"}，一步展开可用 steps 代替 value。仅明确整表替换用 replace_all 对象，steps 或 files 值为声明原文。其他更正用 corrections 对象，中文字段名映射原文证据。
-其余顶层字符串：task、session、project、admission（人名英文逗号分隔或全部）、execution_mode（串行/并发）、requirements、expected_return、checkpoints。agent 只写 GPT、Gemini、DeepSeek；model 仅填明确的具体模型标识；effort 用 low medium high xhigh max ultra。"#;
+10. 新委托用 task 写一个完整目标。execution_mode 按意图写成以下模式行之一：单次 GPT、协作 GPT -> Gemini、并行 GPT + Gemini、循环 3轮 GPT -> Gemini、自定义 1.GPT -> 2.Gemini。成员、顺序、模型和档位以原信为准，成员参数如 GPT(gpt-6.3-astra,high)。未指定成员的单次写单次，循环仅 3–5 轮，自定义只列成员及参数。使用模式行时不要另列 steps。保留明写的旧串行、并发步骤。待补稿含未理解的原信时，只有明确续办才用 answer，并从原信及补答提取完整目标和模式。
+其余顶层字符串：task、session、project、admission（人名英文逗号分隔或全部）、execution_mode（模式行或旧串行/并发）、requirements、expected_return、checkpoints。agent 只写 GPT、Gemini、DeepSeek；model 仅填明确的具体模型标识；effort 用 low medium high xhigh max ultra。"#;
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -233,10 +234,10 @@ pub(super) async fn online<F, Fut>(
     prior: Option<&Draft>,
     states: &[MailState],
     model: &str,
-    invoke: F,
+    mut invoke: F,
 ) -> Interpretation
 where
-    F: FnOnce(String, String) -> Fut,
+    F: FnMut(String, String) -> Fut,
     Fut: Future<Output = Result<semantic_router::SemanticOutput, String>>,
 {
     let fields = extract_explicit_fields(&mail.subject, &mail.raw_body);
@@ -245,24 +246,32 @@ where
         cancel: false,
         outcome: Outcome::TechnicalUnavailable(e),
     };
-    let response = match invoke(
-        PROMPT.into(),
-        input(&mail, prior, states, &fields.lines, &quotes),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return unavailable(e),
+    let user = input(&mail, prior, states, &fields.lines, &quotes);
+    let mut retried = false;
+    let response = loop {
+        let result = invoke(PROMPT.into(), user.clone()).await.and_then(|r| {
+            if let Some(finish) = r.finish_reason.as_deref() {
+                if !matches!(finish.to_ascii_lowercase().as_str(), "success" | "stop" | "completed") {
+                    return Err(format!("finish_reason={finish}"));
+                }
+            }
+            if serde_json::from_str::<serde_json::Value>(&r.content).is_err_and(|e| e.is_eof()) {
+                return Err("Gemini JSON 截断".into());
+            }
+            Ok(r)
+        });
+        match result {
+            Ok(r) => break r,
+            Err(e) if !retried && semantic_router::retryable(&e) => retried = true,
+            Err(e) => return unavailable(e),
+        }
     };
     let finish = response.finish_reason.as_deref().unwrap_or("unknown");
     let details = format!(
         "requested_model={model}, actual_model={}, finish_reason={finish}",
         response.actual_model.as_deref().unwrap_or("执行端未提供")
     );
-    if finish == "length" {
-        return unavailable(details);
-    }
-    let mut audit = String::from("单次邮件语义理解");
+    let mut audit = String::from(if retried { "邮件语义理解重试一次" } else { "邮件语义理解" });
     let decoded = SemanticModelOutput::decode(&response.content, prior, &mut audit).and_then(|o| {
         o.schema(fields.lines.len())?;
         assemble(
@@ -532,6 +541,9 @@ impl SemanticModelOutput {
         });
         let label = LABEL.captures(&output.intent_note).and_then(|c| c.get(1));
         match label.map(|m| m.as_str()) {
+            Some("办理") if output.action == Intent::Notify => {
+                return Err("整信结论为办理，动作却为知会".into());
+            }
             Some("撤回") => {
                 output.action = Intent::Notify;
                 output.prior_draft = Some(Relation::Cancel);
@@ -571,6 +583,10 @@ impl SemanticModelOutput {
         Ok(output)
     }
 
+    fn mode_line(&self) -> Option<&str> {
+        self.execution_mode.as_deref().filter(|s| matches!(s.split_whitespace().next(),
+            Some("单次" | "协作" | "并行" | "循环" | "自定义")) && !(s.trim()=="并行" && !self.steps.is_empty()))
+    }
     fn schema(&self, len: usize) -> Result<(), String> {
         if self.action == Intent::Notify {
             return Ok(());
@@ -629,7 +645,7 @@ impl SemanticModelOutput {
             || self
                 .execution_mode
                 .as_deref()
-                .is_some_and(|s| parser::parse_execution_mode(s).is_err())
+                .is_some_and(|s| self.mode_line().is_none() && parser::parse_execution_mode(s).is_err())
             || self
                 .effort
                 .as_deref()
@@ -715,7 +731,7 @@ impl Material {
                         m.stray.push(n);
                         let body =
                             parser::strip_step_number_prefix(value).map_or(value, |(_, rest)| rest);
-                        if body
+                        if parser::strip_step_number_prefix(value).is_some() || body
                             .split_once([':', '：', '；', ';'])
                             .is_some_and(|(a, _)| parser::parse_agent_spec(a).is_some())
                         {
@@ -747,7 +763,7 @@ impl Material {
     }
 }
 
-fn natural(
+pub(super) fn natural(
     text: &str,
     agent: Option<&str>,
     model: Option<String>,
@@ -856,7 +872,7 @@ fn sequence(
     all.append(gaps.last_mut().unwrap());
     all
 }
-fn empty(m: &Source) -> DispatchTask {
+pub(super) fn empty(m: &Source) -> DispatchTask {
     DispatchTask {
         task_id: String::new(),
         description: String::new(),
@@ -962,7 +978,7 @@ fn assemble(
     let base = prior.filter(|d| match o.prior_draft {
         Some(relation) => relation == Relation::Answer,
         None => {
-            (!mail.references.is_empty()
+            (!mail.in_reply_to.is_empty() || !mail.references.is_empty()
                 || parser::normalize_reply_subject(&mail.subject) != mail.subject.trim())
                 && (d
                     .pending_slot
@@ -1153,7 +1169,7 @@ fn assemble(
             issues.push((Slot::Field("准入".into()), format!("请更正准入：{v}")))
         }
     }
-    if let Some(v) = field("执行方式", o.execution_mode.as_ref()) {
+    if let Some(v) = field("执行方式", o.execution_mode.as_ref().filter(|_| o.mode_line().is_none())) {
         match parser::parse_execution_mode(&v) {
             Ok(mode) => task.mode = mode,
             Err(e) => issues.push((Slot::Field("执行方式".into()), e)),
@@ -1280,7 +1296,7 @@ fn assemble(
         !o.ignored_lines.contains(&(i + 1)) && matches!(split_key_value(l), Some(("步骤", _)))
     });
     let goal = parser::implicit_dispatch_goal(&task.description, &task.requirements).filter(|_| {
-        action == Action::Dispatch && base.is_none() && !specified_steps
+        action == Action::Dispatch && (base.is_none() || matches!(slot,Some(Slot::Steps))) && !specified_steps
             && !m.values.contains_key("操作") && !reserved && !mail.raw_body.trim().is_empty()
             && o.steps.is_empty() && rows.is_empty()
     });
@@ -1364,6 +1380,24 @@ fn assemble(
     // Correcting a field on an automatic step doesn't make it a new step table.
     if reset || o.patches.iter().any(|p| p.slot == "step") {
         req.independent_steps = !inferred_step && !d.step_slots.is_empty();
+    }
+    if let Some(line) = o.mode_line() {
+        if action != Action::Dispatch || !o.steps.is_empty() || !m.locked.is_empty()
+            || m.values.contains_key("执行方式") || !o.patches.is_empty() {
+            return Err("模式行与动作或步骤冲突".into());
+        }
+        let goal = parser::implicit_dispatch_goal(&task.description, &task.requirements)
+            .ok_or("模式缺少目标")?.to_owned();
+        task.description = goal;
+        let line = if line.trim() == "单次" && o.agent.is_some() {
+            let args = [o.model.as_deref(), o.effort.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(",");
+            let args = if args.is_empty() { args } else { format!("({args})") };
+            format!("单次 {}{args}", o.agent.as_deref().unwrap())
+        } else { line.trim().to_owned() };
+        req.max_rounds = mode_line::mode(task, &line)?;
+        req.title = mode_line::title(&mail.subject).1;
+        req.independent_steps = true;
+        d.step_slots = task.steps.iter().cloned().map(DraftStep::Ready).collect();
     }
     if d.step_slots.is_empty() && (action == Action::Dispatch || matches!(slot, Some(Slot::Steps)))
     {
@@ -1478,13 +1512,54 @@ pub(super) fn parse_offline_explicit(
         corrections: BTreeMap::new(),
     };
     let m = Material::read(&lines, &o);
-    if !m.stray.is_empty() {
+    if mode == SemanticMode::Disabled {
+        if parser::is_harness_subject(&mail.subject) && !crate::mail::done_subject(&mail.subject)
+            && !parser::parse_dispatch_subject(&mail.subject).is_some_and(|id|
+                parser::normalize_reply_subject(&mail.subject) == format!("[HARNESS] {id} DISPATCH"))
+        {
+            return unavailable("派发主题格式不符");
+        }
+        if let Some(d) = prior {
+            if mode_line::title(&mail.subject).0.is_some_and(|id| id != d.request.task.task_id)
+                || m.files.iter().any(|path| parser::checked_return_files(path).is_err())
+            {
+                return unavailable("补答与原稿不符");
+            }
+        }
+    }
+    if mail.raw_body.split(['\n', '，', '。', '；', ',', ';']).any(|part| part.trim() == "整件无需操作")
+        || m.values.get("要求").is_some_and(|s|matches!(s.trim(),"存档"|"仅供存查"))
+        || ["任务","要求"].iter().filter_map(|k| m.values.get(*k)).any(|v|parser::record_only(v)) {
+        if mode == SemanticMode::Disabled {
+            return unavailable("语义关闭，存查文字不作受理");
+        }
+        return Interpretation { cancel:false, outcome:Outcome::Notify(None) };
+    }
+    if m.stray.iter().any(|n| !m.locked.contains_key(n)) {
         return unavailable("离线无法理解自由文本");
     }
     let fields: Vec<_> = lines
         .iter()
         .filter_map(|l| split_key_value(l).map(|(k, _)| k))
         .collect();
+    if mode == SemanticMode::Disabled {
+        let first = match prior.and_then(|d| d.pending_slot.as_ref()) {
+            Some(Slot::StepSlot(i)) if m.locked.len() == 1 => i + 1,
+            Some(Slot::StepSlot(_)) => return unavailable("只能补答缺少的那一步"),
+            _ => 1,
+        };
+        if fields.iter().enumerate().any(|(i, k)| fields[..i].contains(k))
+            // Legacy DISPATCH can put the numbered table directly after 执行方式.
+            || (!m.locked.is_empty() && !fields.contains(&"步骤")
+                && !(prior.is_none() && crate::mail::dispatch_subject(&mail.subject)
+                    && m.values.get("执行方式").is_some_and(|v| parser::parse_execution_mode(v).is_ok())
+                    && m.locked.first_key_value().is_some_and(|(n, _)| *n > 1
+                        && matches!(split_key_value(&lines[n-2]), Some(("执行方式", _))))))
+            || m.locked.values().enumerate().any(|(i, line)| !line.starts_with(&format!("{}. ", first + i)))
+        {
+            return unavailable("仅受理明写的连续步骤或单字段补答");
+        }
+    }
     if prior.is_some_and(|d| matches!(d.pending_slot, Some(Slot::StepSlot(_) | Slot::Steps)))
         && !m.locked.is_empty()
         && fields
@@ -1507,8 +1582,13 @@ pub(super) fn parse_offline_explicit(
     }
     if o.prior_draft != Some(Relation::Answer) {
         let envelope = parser::parse_dispatch_subject(&mail.subject);
+        if mode == SemanticMode::Disabled && (prior.is_some() || m.locked.is_empty()
+            && !(m.values.get("操作").is_some_and(|v| v == "接手") && m.values.contains_key("接手步骤")))
+        {
+            return unavailable("没有明写步骤、接手步骤或对应的补答");
+        }
         let reply = parser::normalize_reply_subject(&mail.subject) != mail.subject.trim()
-            || !mail.references.is_empty();
+            || !mail.in_reply_to.is_empty() || !mail.references.is_empty();
         let goal = m.values.get("任务").is_some_and(|v| !v.trim().is_empty())
             || (envelope.is_some() || reply) && m.values.get("要求").is_some_and(|v| !v.trim().is_empty());
         if fields.is_empty()

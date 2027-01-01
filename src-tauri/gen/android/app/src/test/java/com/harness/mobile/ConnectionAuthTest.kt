@@ -6,6 +6,69 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConnectionAuthTest {
+    @Test fun reusedLanRetriesOnlyReadTransportFailuresAndClosesBothFailedClients() {
+        assertTrue(LAN_IDLE_SECONDS * 1000 in (heartbeatDelay("online",0,true)+1)..7999L)
+        for (op in listOf("", "catalog", "receipt", "accounts", "models", "overview", "file"))
+            assertTrue(retryableRead("tasks",op))
+        for (op in listOf("workspace","dispatch","takeover","account-change"))
+            assertFalse(retryableRead("tasks",op))
+        for (action in listOf("unlink","scan")) assertFalse(retryableRead(action,null))
+        var discarded = 0
+        val value = lanRequest(true,retryableRead("refresh",null),{ true },{ discarded++ }) {
+            if (discarded == 0) throw IOException("idle EOF")
+            "new"
+        }
+        assertEquals("new",value)
+        assertEquals(1,discarded)
+        for ((reused, read, active) in listOf(Triple(true,true,true), Triple(false,true,true),
+            Triple(true,false,true), Triple(true,true,false))) {
+            discarded = 0
+            assertThrows(IOException::class.java) {
+                lanRequest(reused,read,{ active },{discarded++}) { throw IOException() }
+            }
+            assertEquals(if (reused && read && active) 2 else 1,discarded)
+        }
+        for (failure in listOf(SSLException("pin"),LinkError("revoked"))) {
+            var calls=0
+            assertThrows(IOException::class.java) {
+                lanRequest(true,true,{true},{}) { calls++; throw failure }
+            }
+            assertEquals(1,calls)
+        }
+    }
+
+    @Test fun backgroundHeartbeatsDeliverOnlyEnabledAlertsWithoutSecondRoute() {
+        var delivered = 0
+        HeartbeatAlerts.active = true
+        try {
+            repeat(45) {
+                assertFalse(HeartbeatAlerts.canOpenRemote())
+                HeartbeatAlerts.deliver(false,{true}) { delivered++ }
+                HeartbeatAlerts.deliver(false,{false}) { delivered++ }
+            }
+            assertEquals(45,delivered)
+            HeartbeatAlerts.deliver(true,{false}) { delivered++ }
+            assertEquals(46,delivered)
+        } finally { HeartbeatAlerts.active = false }
+        assertTrue(HeartbeatAlerts.canOpenRemote())
+    }
+
+    @Test fun backgroundKeepsBearerUntilExpiryThenRenewsOnce() {
+        val s = Session("old")
+        val interval = heartbeatDelay("online", 0, true)
+        assertTrue(interval in 1L..7999L)
+        for (elapsed in interval..900_000L step interval) {
+            if (elapsed >= 900_000L) s.request = { if (it == "old") throw LinkError("unauthorized") }
+            s.run()
+            assertEquals(if (elapsed < 900_000L) 0 else 1, s.exchanges)
+        }
+        s.run()
+        assertEquals(1, s.exchanges)
+        assertEquals("new", s.token)
+        assertEquals(45_000L, heartbeatDelay("limited", 45, true))
+        assertEquals(60_000L, heartbeatDelay("limited", 0, false))
+    }
+
     @Test fun remoteRetryAfterSurvivesPageChangeAndRoundsUp() {
         val limit = RemoteLimit()
         limit.check(0)

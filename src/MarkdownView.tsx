@@ -102,22 +102,13 @@ export const MarkdownView = React.memo(function MarkdownView({
       );
     },
     table: ({ children }) => (
-      <div className="ag-md-table-wrap">
+      <div className="ag-md-table-wrap" role="region" aria-label="表格">
         <table className="ag-md-table">{children}</table>
       </div>
     ),
     pre: ({ children }) => <pre className="ag-md-pre">{children}</pre>,
-    code: ({ className, children, ...rest }) => {
-      const isBlock = Boolean(className && className.includes("language-"));
-      return (
-        <code
-          className={isBlock ? `ag-md-code-block ${className}` : "ag-md-code-inline"}
-          {...rest}
-        >
-          {children}
-        </code>
-      );
-    },
+    // A fenced block without a language still lives under <pre>.
+    code: ({ className, children }) => <code className={className}>{children}</code>,
   };
 
   return (

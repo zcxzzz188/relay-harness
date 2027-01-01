@@ -199,7 +199,10 @@ pub(crate) fn claim_recovery(
         }
         None => {
             quota::stop(record, quota::Stop::System);
-            record.current_step = "会话不存在或准入已变更，停止自动恢复".into();
+            let step = record.paused_state.as_ref().and_then(|p| p.task.steps.get(p.failed_step_pos))
+                .map_or(1, |s| s.index);
+            record.current_step = format!("步骤 {step} 会话不存在或准入已变更，停止自动恢复。请核实会话后点“接手”选择准入成员。");
+            if let Some(p) = &mut record.paused_state { p.failure_reason.clone_from(&record.current_step); }
             Some(Err(record.current_step.clone()))
         }
     }
@@ -414,6 +417,7 @@ impl AppController {
         tauri::async_runtime::spawn(async move {
             let mut reconnected = false;
             loop {
+                ctrl.check_stalled_tasks();
                 let online = std::mem::take(&mut reconnected);
                 let now = Utc::now().timestamp();
                 let (due, delay) = {
@@ -553,6 +557,8 @@ impl AppController {
             let claim = self.change_quota_with_progress(tid, None, |record, session, db| {
                 if !check.matches(record) { return None; }
                 if let Err(reason) = resolve_session_workdir_in_state(db, sid) {
+                    let step = record.paused_state.as_ref()?.task.steps[check.step].index;
+                    let reason = format!("步骤 {step} 已停止自动恢复。{reason}处理后可在本会话点击“接手”继续。");
                     quota::stop(record, quota::Stop::System);
                     record.current_step.clone_from(&reason);
                     if let Some(p) = &mut record.paused_state { p.failure_reason.clone_from(&reason); }

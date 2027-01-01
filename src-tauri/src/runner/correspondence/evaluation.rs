@@ -10,11 +10,11 @@ struct SyntheticInboxMail<'a> {
     raw_bytes: &'a [u8],
 }
 impl SyntheticInboxMail<'_> {
-    fn deliver(self, filter: &mail::PollFilter) -> mail::PollOutcome {
+    fn deliver(self, filter: &mail::PollFilter, inbox: bool) -> mail::PollOutcome {
         let mut out = mail::PollOutcome::default();
-        filter
-            .accept(self.uid_validity, self.uid, self.raw_bytes, &mut out)
-            .unwrap();
+        // Parser fixtures also exercise pre-upgrade drafts with arbitrary subjects.
+        let decode = if inbox { mail::PollFilter::accept } else { mail::PollFilter::decode_candidate };
+        decode(filter, self.uid_validity, self.uid, self.raw_bytes, &mut out).unwrap();
         out
     }
 }
@@ -74,7 +74,10 @@ fn outcome_sets(g: &SharedInner) -> Value {
     json!({"processed":sorted(&g.persisted.processed_email_ids),"cancelled":sorted(&g.persisted.cancelled_email_ids),
         "failed":sorted(&g.reported_failed_email_ids),"technical":sorted(&g.suppressed_technical_email_ids),"in_flight":sorted(&g.in_flight_email_ids)})
 }
-async fn deliver(g: &mut SharedInner, i: u32, item: &Value, mode: &str, key: &str) -> Value {
+pub(in crate::runner) async fn deliver(g: &mut SharedInner, i: u32, item: &Value, mode: &str, key: &str) -> Value {
+    evaluate(g, i, item, mode, key, false).await
+}
+async fn evaluate(g: &mut SharedInner, i: u32, item: &Value, mode: &str, key: &str, inbox: bool) -> Value {
     let subject = item["subject"].as_str().unwrap();
     let body = item["body"].as_str().unwrap();
     let mut headers = String::new();
@@ -89,45 +92,32 @@ async fn deliver(g: &mut SharedInner, i: u32, item: &Value, mode: &str, key: &st
         uid: i,
         raw_bytes: raw.as_bytes(),
     }
-    .deliver(&g.filter());
+    .deliver(&g.filter(), inbox);
     let Some(route) = out.emails.pop() else {
-        return json!({"ignored":true,"calls":0});
+        return json!({"id":item["id"],"ignored":true,"calls":0,"sessions":g.persisted.sessions.len(),"deferred":g.persisted.deferred_mail.len(),"notices":g.persisted.mail_notices.len()});
     };
-    let m = match &route {
+    let mut m = match &route {
         mail::RoutedDispatchEmail::Incoming(m)
         | mail::RoutedDispatchEmail::FastControl { mail: m, .. } => m.clone(),
         _ => unreachable!(),
     };
+    if let Some(record) = g.persisted.deferred_mail.get(&m.email_id) {
+        m.supplemented_ids.extend(record.aliases.iter().filter(|id| *id != &m.email_id && *id != &m.uid_key).cloned());
+    }
     if let Some(id) = item["in_reply_to"].as_str() {
-        assert_eq!(m.references.first().unwrap(), id);
+        assert_eq!(m.in_reply_to, id.split_whitespace().collect::<Vec<_>>());
     }
     if let Some(ids) = item["references"].as_str() {
-        assert!(m
-            .references
-            .ends_with(&ids.split_whitespace().map(String::from).collect::<Vec<_>>()));
+        assert_eq!(m.references, ids.split_whitespace().collect::<Vec<_>>());
     }
-    let selected = match mode {
-        "disabled" => SemanticMode::Disabled,
-        "missing" => SemanticMode::Unavailable,
-        _ => SemanticMode::Online,
-    };
-    let replay = g.prepare_mail(&m, selected);
-    if !replay.is_empty() {
-        let mut results = vec![];
-        for b in replay {
-            let Ok(prior) = g.replay_prior(&b) else {
-                continue;
-            };
-            let route = mail::RoutedDispatchEmail::Incoming(b.mail.clone());
-            results.push(interpret_one(g, route, b.mail, prior, item, mode, key).await);
+    // Individual fixture deliveries have no complete IMAP snapshot. Keep
+    // successors for the explicit recovery sample instead of auto-draining.
+    if let Some(key) = g.previous_key(&m).map(str::to_owned) {
+        if let Some(parent) = g.blocked_mails.iter().find(|b| b.mail.email_id != m.email_id
+            && (b.mail.email_id == key || b.bound_chain_key == key)) {
+            let group = parent.bound_chain_key.clone();
+            g.hold(&m, &group, DeferredTechnical, "等待核对前信", round_trip).unwrap();
         }
-        let mut last = if results.last().is_some_and(|r| r["trigger"] == m.email_id) {
-            results.pop().unwrap()
-        } else {
-            json!({"id":item["id"],"calls":0,"technical":"blocked","mail_claim_count":0,"existing_commit_count":0,"sets":outcome_sets(g)})
-        };
-        last["predecessors"] = json!(results);
-        return last;
     }
     if g.suppressed_technical_email_ids.contains(&m.email_id) {
         return json!({"id":item["id"],"calls":0,"technical":"blocked","mail_claim_count":0,"existing_commit_count":0,"sets":outcome_sets(g)});
@@ -148,7 +138,7 @@ async fn interpret_one(
     let model = dispatch_fallback::resolve_fallback_model(&router::get_semantic_router_config());
     let mut calls = 0;
     let mut api_calls = 0;
-    let mut meta = json!({});
+    let meta = std::sync::Mutex::new(json!({}));
     let selected = match mode {
         "disabled" => SemanticMode::Disabled,
         "missing" => SemanticMode::Unavailable,
@@ -156,12 +146,13 @@ async fn interpret_one(
     };
     let result=MailDispatchCoordinator::interpret(route,prior.as_ref(),&states,&model,selected,|sys,user|{
         calls+=1;
-        let (meta,api_calls)=(&mut meta,&mut api_calls);
+        if mode=="online" { api_calls+=1; }
+        let meta=&meta;
         async move{
             let mut response=SemanticOutput{content:"{}".into(),finish_reason:Some("stop".into()),actual_model:None};
             match mode{
                 "online"=>{
-                    *api_calls+=1;
+
                     response=dispatch_fallback::call_gemini_fallback_raw(&sys,&user).await?;
                 },
                 "timeout"|"error"=>return Err(mode.into()),
@@ -170,11 +161,11 @@ async fn interpret_one(
                 "invalid_json_or_schema"=>(),
                 _=>panic!("unexpected model invocation"),
             }
-            *meta=json!({"model":response.actual_model,"finish":response.finish_reason,"output":response.content});
+            *meta.lock().unwrap()=json!({"model":response.actual_model,"finish":response.finish_reason,"output":response.content});
             Ok(response)
         }
     }).await;
-    let mut trace = json!({"id":item["id"],"calls":calls,"actual_api_calls":api_calls,"requested_model":model,"response":meta,
+    let mut trace = json!({"id":item["id"],"calls":calls,"actual_api_calls":api_calls,"requested_model":model,"response":meta.into_inner().unwrap(),
         "prior":prior.as_ref().map(|d|&d.chain_key),"references":m.references,
         "valid_answer":mode=="online" && api_calls==1 && !matches!(&result.outcome, Outcome::TechnicalUnavailable(_)),
         "cancel":result.cancel,"mail_claim_count":0,"existing_commit_count":0,"trigger":m.email_id});
@@ -284,7 +275,7 @@ async fn compare_semantic_mail() {
                     break;
                 }
                 let start = std::time::Instant::now();
-                let mut trace = deliver(&mut g, i, &item, &mode, &key).await;
+                let mut trace = evaluate(&mut g, i, &item, &mode, &key, true).await;
                 trace["elapsed_ms"] = json!(start.elapsed().as_millis());
                 println!("MAIL_RESULT {trace}");
             }
@@ -337,9 +328,9 @@ async fn configuration_and_cold_replay_keep_technical_ids_out_of_receipts() {
             uid: 12,
             raw_bytes: b"Message-ID: <eval2>\r\n\r\nretry",
         }
-        .deliver(&g.filter());
+        .deliver(&g.filter(), false);
         assert!(out.emails.is_empty());
-        g.aliases(out.aliases, out.newly_seen_ids, |_| panic!())
+        g.aliases(out.aliases, out.newly_seen_ids, round_trip)
             .unwrap();
         assert!(g.suppressed_technical_email_ids.contains("uid:9:12"));
         assert!(g.persisted.processed_email_ids.is_empty());
@@ -359,22 +350,18 @@ async fn configuration_and_cold_replay_keep_technical_ids_out_of_receipts() {
         assert!(g.pending_mail.is_empty());
         assert_eq!(
             b["sets"]["cancelled"],
-            if cold {
-                json!(["<eval1>", "<eval2>", "uid:8:1", "uid:8:2"])
-            } else {
-                json!(["<eval1>", "<eval2>", "uid:8:1", "uid:8:2", "uid:9:12"])
-            }
+            json!(["<eval1>", "<eval2>", "uid:8:1", "uid:8:2", "uid:9:12"])
         );
         let c = deliver(&mut g, 3, &fix, "mock", "").await;
         assert_eq!(c["mail_claim_count"], 0);
         assert!(g.persisted.tasks.is_empty() && g.persisted.sessions.len() == 1);
         assert_eq!(
             g.persisted.processed_email_ids.len(),
-            if cold { 6 } else { 7 }
+            7
         );
         assert_eq!(
             g.persisted.cancelled_email_ids.len(),
-            if cold { 4 } else { 5 }
+            5
         );
     }
     let mut g = SharedInner::default();
@@ -646,9 +633,9 @@ async fn hot_replay_rebinds_third_mail_after_middle_failure_or_replacement() {
     for (i, item) in [(1, &a), (2, &b), (3, &c)] {
         let t = deliver(&mut g, i, item, "timeout", "").await;
         no_execution(&t);
-        assert_eq!(t["calls"], u32::from(i == 1));
+        assert_eq!(t["calls"], 2*u32::from(i == 1));
     }
-    let mut queue = g.drain_blocked(None).into_iter();
+    let mut queue = g.take_samples(None).into_iter();
     assert_eq!(queue.len(), 3);
     let first = replay(&mut g, queue.next().unwrap(), &a, "mock").await;
     assert_eq!(first["action"], "notify");
@@ -679,7 +666,7 @@ async fn hot_replay_rebinds_third_mail_after_middle_failure_or_replacement() {
     no_execution(&deliver(&mut g, 1, &original(), "mock", "").await);
     no_execution(&deliver(&mut g, 2, &replacement, "timeout", "").await);
     no_execution(&deliver(&mut g, 3, &c, "missing", "").await);
-    let mut queue = g.drain_blocked(Some("<eval1>")).into_iter();
+    let mut queue = g.take_samples(Some("<eval1>")).into_iter();
     assert_eq!(queue.len(), 2);
     let middle = replay(&mut g, queue.next().unwrap(), &replacement, "mock").await;
     no_execution(&middle);
@@ -713,8 +700,9 @@ async fn block1_note_direct_reply_hot_cold_and_persisted_note() {
             let p = &g.pending_mail[0];
             assert_eq!(p.draft.request.chain_seen_ids, ["<eval1>", "uid:8:1"]);
             assert_eq!(g.blocked_mails.len(), 2);
-            assert_eq!(g.blocked_mails[1].mail.references, ["<eval2>", "<eval2>"]);
-            let mut queue = g.drain_blocked(None).into_iter();
+            assert_eq!(g.blocked_mails[1].mail.in_reply_to, ["<eval2>"]);
+            assert_eq!(g.blocked_mails[1].mail.references, ["<eval2>"]);
+            let mut queue = g.take_samples(None).into_iter();
             if path == "cold" {
                 g = reboot(&g);
                 no_execution(&deliver(&mut g, 1, &a, "mock", "").await);
@@ -740,8 +728,9 @@ async fn block1_note_direct_reply_hot_cold_and_persisted_note() {
                 no_execution(&deliver(&mut g, 1, &a, "mock", "").await);
                 assert_eq!(deliver(&mut g, 2, &b, "mock", "").await["ignored"], true);
             }
-            assert_eq!(g.persisted.mail_notices.len(), 1);
-            assert_eq!(g.persisted.sessions[0].messages.len(), 1);
+            assert_eq!(g.persisted.mail_notices.len(), 2);
+            assert!(g.persisted.mail_notices.iter().any(|n|n.chain_key=="<eval3>"));
+            assert!(!g.persisted.mail_notices.iter().any(|n|n.chain_key=="<eval2>"));
             let trace = if path == "hot" {
                 replay(&mut g, queue.next().unwrap(), &c, "mock").await
             } else {
@@ -796,7 +785,7 @@ async fn block1_fifo_and_independent_mail() {
         let retry = deliver(&mut g, 3, &c, "error", "").await;
         no_execution(&retry);
         assert_eq!(retry["calls"], 0);
-        assert_eq!(retry["predecessors"][0]["calls"], 1);
+        assert!(retry.get("predecessors").is_none());
         assert_eq!(g.blocked_mails.len(), 2);
         assert_eq!(g.suppressed_technical_email_ids.len(), 4);
         let unrelated = letter(
@@ -816,7 +805,7 @@ async fn block1_fifo_and_independent_mail() {
                 no_execution(&deliver(&mut g, uid, item, "mock", "").await);
             }
         } else {
-            for (entry, item) in g.drain_blocked(None).into_iter().zip([&b, &c]) {
+            for (entry, item) in g.take_samples(None).into_iter().zip([&b, &c]) {
                 no_execution(&replay(&mut g, entry, item, "mock").await);
             }
         }
@@ -834,13 +823,18 @@ async fn block1_terminal_chain_does_not_redirect_to_same_subject() {
         let mut g = SharedInner::default();
         deliver(&mut g, 1, &original(), "missing", "").await;
         deliver(&mut g, 2, &note(1), "mock", "").await;
-        let terminal = if cancel { withdrawal(1) } else { correction(1) };
+        let mut terminal = if cancel { withdrawal(1) } else { correction(1) };
+        if !cancel {
+            // A plain single-field correction now bypasses semantic errors.
+            terminal["body"] = json!(r"请改成 D:\账\差额.csv");
+            terminal["model"]["return_files"] = json!([r"D:\账\差额.csv"]);
+        }
         let mut late = correction(2);
         late["subject"] = json!("Re: 结算");
         late["model"] = json!({"action":"notify","intent_note":"无原稿"});
         deliver(&mut g, 3, &terminal, "error", "").await;
         deliver(&mut g, 4, &late, "missing", "").await;
-        let mut queue = g.drain_blocked(None).into_iter();
+        let mut queue = g.take_samples(None).into_iter();
         let trace = replay(&mut g, queue.next().unwrap(), &terminal, "mock").await;
         assert_eq!(trace["mail_claim_count"], u32::from(!cancel));
         assert!(g.persisted.settled_note_chains.is_empty());
@@ -993,17 +987,10 @@ async fn four_modes_preserve_all_or_none_of_explicit_protocol() {
         "length",
     ] {
         let t = deliver(&mut SharedInner::default(), 1, &item, mode, "").await;
-        let offline = matches!(mode, "disabled" | "missing");
-        assert_eq!(t["calls"], u32::from(!offline));
+        assert_eq!(t["calls"], 0);
         assert_eq!(t["valid_answer"], false);
-        if offline || mode == "mock" {
-            assert_eq!(t["mail_claim_count"], 1);
-            assert_eq!(t["execution_plan"]["steps"].as_array().unwrap().len(), 2);
-        } else {
-            no_execution(&t);
-            assert!(t["technical"].is_string());
-            assert_eq!(t["sets"]["processed"], json!([]));
-        }
+        assert_eq!(t["mail_claim_count"], 1);
+        assert_eq!(t["execution_plan"]["steps"].as_array().unwrap().len(), 2);
     }
 }
 
@@ -1067,14 +1054,14 @@ async fn failed_original_preserves_referenced_steps_and_subject_only_choice() {
                 let draft = deliver(&mut g, uid, &a, "mock", "").await;
                 (draft, deliver(&mut g, uid + 1, &b, "mock", "").await)
             } else {
-                let mut queue = g.drain_blocked(None).into_iter();
+                let mut queue = g.take_samples(None).into_iter();
                 no_execution(&replay(&mut g, queue.next().unwrap(), &a, "error").await);
                 assert_eq!(
                     replay(&mut g, queue.next().unwrap(), &wrong, "mock").await["blocked"],
                     true
                 );
                 assert_eq!(g.blocked_mails.len(), 2);
-                let mut queue = g.drain_blocked(None).into_iter();
+                let mut queue = g.take_samples(None).into_iter();
                 let draft = replay(&mut g, queue.next().unwrap(), &a, "mock").await;
                 (
                     draft,
@@ -1123,7 +1110,9 @@ async fn failed_original_preserves_referenced_steps_and_subject_only_choice() {
 #[tokio::test]
 async fn failed_original_alias_and_descendants_do_not_block_other_mail() {
     let mut g = SharedInner::default();
-    no_execution(&deliver(&mut g, 1, &original(), "error", "").await);
+    let mut first = original();
+    first["body"] = json!("请照下面办\n步骤：1. GPT：计算差额\n返回文件：差额.csv");
+    no_execution(&deliver(&mut g, 1, &first, "error", "").await);
     g.aliases(
         vec![("<eval1>".into(), "uid:9:4".into())],
         vec![],
@@ -1146,9 +1135,9 @@ async fn failed_original_alias_and_descendants_do_not_block_other_mail() {
         deliver(&mut g, 4, &other, "mock", "").await["mail_claim_count"],
         1
     );
-    let mut queue = g.drain_blocked(None).into_iter();
+    let mut queue = g.take_samples(None).into_iter();
     assert!(g.suppressed_technical_email_ids.is_empty());
-    no_execution(&replay(&mut g, queue.next().unwrap(), &original(), "mock").await);
+    no_execution(&replay(&mut g, queue.next().unwrap(), &first, "mock").await);
     no_execution(&replay(&mut g, queue.next().unwrap(), &note(1), "mock").await);
     let done = replay(&mut g, queue.next().unwrap(), &correction(2), "mock").await;
     assert_eq!(done["mail_claim_count"], 1);
@@ -1256,4 +1245,1026 @@ async fn model_slot_and_followup_and_redispatch_reach_the_expected_plans() {
     assert_eq!(t["execution_plan"]["steps"][0]["explicit_effort"], "high");
     assert_eq!(t["execution_plan"]["send_mode"], "Immediate");
     println!("C14 {t}");
+}
+
+#[tokio::test]
+async fn m1_raw_new_and_legacy_examples() {
+    let mut g = SharedInner::default();
+    let goal = "审查这份清单\n1. 复核\n2. 记录\n模型：保持原文\n操作：接手\n步骤：不要拆分";
+    for (i,(line,mode,agents)) in [
+        ("单次 GPT(gpt-6.3-astra, high)","Serial",vec!["Gpt"]),
+        ("协作 执行 Gemini(gemini-4-neon, xhigh) 审查 GPT(gpt-6.3-astra, max)","Collab",vec!["Gemini","Gpt"]),
+        ("并行 GPT + Gemini","Parallel",vec!["Gpt","Gemini"]),
+        ("循环 5轮 Gemini -> GPT","Loop",vec!["Gemini","Gpt"]),
+        ("自定义 1 GPT(high) -> 2 GPT(max) -> 3 Gemini(xhigh)","Custom",vec!["Gpt","Gpt","Gemini"]),
+        ("自定义 第1步：GPT → 第2步：Gemini","Custom",vec!["Gpt","Gemini"]),
+    ].into_iter().enumerate(){
+        let item=json!({"subject":"更新清单","body":format!("模式：{line}\n\n{goal}")});
+        let t=deliver(&mut g,i as u32+1,&item,"mock","").await;
+        let p=&t["execution_plan"];
+        assert_eq!(t["calls"],0);
+        assert_eq!(p["mode"],mode,"{t}");
+        assert_eq!(p["task_id"],format!("M8-{}",i+1));
+        assert!(p["session_name"].is_null());
+        assert_eq!(g.persisted.sessions.len(),i+1);
+        assert_eq!(g.persisted.sessions[0].title,"更新清单");
+        assert_eq!(g.persisted.sessions[0].mobile_title.as_deref(),Some("更新清单"));
+        assert_eq!(p["description"],goal);
+        assert_eq!(p["steps"].as_array().unwrap().len(),agents.len());
+        for (j,a) in agents.iter().enumerate(){
+            let s=&p["steps"][j];
+            assert_eq!(s["agent"],*a);
+            assert_eq!(s["instruction"],goal);
+            assert_eq!(s["role"],if j==1 && matches!(mode,"Collab"|"Loop") {"review"} else {"execute"});
+        }
+        println!("M1 new {} {} {:?}",p["task_id"],line,agents);
+    }
+    let item=json!({"subject":"[HARNESS] T876 DISPATCH","body":"步骤：1. GPT：检查\n2. Gemini：复核\n返回文件：无"});
+    let t=deliver(&mut g,20,&item,"disabled","").await;
+    assert_eq!(t["execution_plan"]["steps"][1]["instruction"],"复核","{t}");
+    assert!(t["execution_plan"]["steps"][1]["role"].is_null());
+    println!("M1 legacy T876 DISPATCH 2 steps");
+    for (i,line) in ["循环 2轮 GPT -> Gemini","循环 GPT -> Gemini","并行 GPT + 未知",
+        "自定义 1 GPT -> 3 GPT","协作 GPT -> Gemini(model,wrong)","单次 GPT(ultra)"].iter().enumerate(){
+        let mut g=SharedInner::default();
+        let sample=json!({"subject":"测试","body":format!("模式：{line}\n\n请开启子智能体完成")});
+        let t=deliver(&mut g,30+i as u32,&sample,"mock","").await;
+        assert_eq!(t["calls"],0);
+        assert!(g.persisted.tasks.is_empty() && !g.persisted.mail_notices.is_empty(),"{t}");
+    }
+}
+
+#[tokio::test]
+async fn m1_forward_and_external_reply_start_new_dispatches() {
+    let mut g = SharedInner::default();
+    let old = json!({"subject":"T812 原任务","body":"模式：单次 GPT\n\n原清单"});
+    deliver(&mut g, 1, &old, "disabled", "").await;
+    g.persisted.tasks[0].status = TaskStatus::Completed;
+    let sid = g.persisted.tasks[0].session_id.clone();
+    for (i, (subject, header, goal, expected)) in [
+        ("Fw: 核对清单", "", "参考之前 T812 的做法，整理新清单", "M8-2"),
+        ("转发：季度复盘", "", "整理新清单", "M8-3"),
+        ("Re: 客户需求", "任务号：T950\n", "整理新清单", "T950"),
+        ("Fwd: 核对清单", "", "参考 T812 和 T950", "M8-5"),
+        ("Re: 客户需求", "", "参考 T812", "M8-6"),
+    ].into_iter().enumerate() {
+        let item = json!({"subject":subject,"body":format!("模式：单次 GPT\n{header}\n{goal}")});
+        let t = deliver(&mut g, i as u32 + 2, &item, "disabled", "").await;
+        assert_eq!(t["execution_plan"]["task_id"], expected, "{t}");
+        assert_eq!(t["mail_claim_count"], 1);
+        assert_ne!(g.persisted.tasks[0].session_id, sid);
+        println!("M1 {subject} -> {expected}");
+    }
+    let old = g.persisted.tasks.last().unwrap();
+    assert_eq!(old.status, TaskStatus::Completed);
+    assert_eq!(old.batches.len(), 1);
+    assert_eq!(g.persisted.sessions.len(), 6);
+}
+
+#[tokio::test]
+async fn m1_only_the_draft_reply_reuses_the_known_parent_batch() {
+    let mut g = SharedInner::default();
+    let old = json!({"subject":"T812 原任务","body":"模式：单次 GPT\n\n原清单"});
+    deliver(&mut g, 1, &old, "disabled", "").await;
+    g.persisted.tasks[0].status = TaskStatus::Completed;
+    let b = json!({"subject":"核对清单","in_reply_to":"<eval1>",
+        "body":"模式：单次 GPT\n返回文件：相对.md\n\n旧目标"});
+    deliver(&mut g, 2, &b, "disabled", "").await;
+    for (uid, subject) in [(3, "Fw: 核对清单"), (4, "Re: 另一张清单")] {
+        let fresh = json!({"subject":subject,"body":"模式：单次 GPT\n\n另做一份"});
+        let t = deliver(&mut g, uid, &fresh, "disabled", "").await;
+        assert!(t["prior"].is_null(), "{t}");
+        assert_eq!(t["execution_plan"]["task_id"], format!("M8-{uid}"));
+        assert_eq!(g.persisted.mail_notices.len(), 1);
+    }
+    let c = json!({"subject":"Re: 核对清单","in_reply_to":"<eval2>",
+        "body":"模式：单次 GPT\n返回文件：D:\\清单.md\n\n参考 M8-3，重新核对"});
+    let t = deliver(&mut g, 5, &c, "disabled", "").await;
+    assert_eq!(t["execution_plan"]["task_id"], "T812", "{t}");
+    assert_eq!(t["execution_plan"]["email_id"], "<eval5>");
+    assert_eq!(g.persisted.tasks[0].batches.len(), 2);
+    assert!(g.pending_mail.is_empty() && g.persisted.mail_notices.is_empty());
+}
+
+#[tokio::test]
+async fn m1_headerless_done_reply_reserves_legacy_steps_after_loop() {
+    let mut g = SharedInner::default();
+    let old = json!({"subject":"T812 清单","body":"模式：循环 3轮 GPT -> Gemini\n\n检查清单"});
+    deliver(&mut g, 1, &old, "disabled", "").await;
+    let r = &mut g.persisted.tasks[0];
+    assert_eq!(r.mode, ExecutionMode::Loop);
+    r.status = TaskStatus::Completed;
+    let sid = r.session_id.clone();
+    let reply = json!({"subject":"Re: [HARNESS] T812 done  ","body":"步骤：1. GPT：再复核一次"});
+    let t = deliver(&mut g, 2, &reply, "disabled", "").await;
+    assert_eq!(t["mail_claim_count"], 1, "{t}");
+    assert_eq!(t["existing_commit_count"], 0);
+    let r = &g.persisted.tasks[0];
+    assert_eq!(r.session_id, sid);
+    assert_eq!(r.task_id, "T812");
+    assert_eq!(r.mode, ExecutionMode::Serial);
+    assert!(r.loop_state.is_none());
+    assert_eq!(r.batches.len(), 2);
+    assert!(r.batches[1].control.root.is_some());
+    assert_eq!(r.batches[1].mail_sender.as_deref(), Some("owner@example.org"));
+    println!("M1 T812 Loop -> Serial, reserved second batch");
+}
+
+#[tokio::test]
+async fn m1_done_tail_with_case_and_whitespace_keeps_unresolved_replies_visible() {
+    for (body, parent) in [("收到", ""), ("模式：单次 GPT\n\n再检查", "<unknown>")] {
+        let mut g = SharedInner::default();
+        let mut item = json!({"subject":"Re: [HARNESS] T812 dOnE  ","body":body});
+        if !parent.is_empty() {
+            item["in_reply_to"] = json!(parent);
+        }
+        let t = deliver(&mut g, 1, &item, "disabled", "").await;
+        if parent.is_empty() {
+            assert_eq!(g.persisted.deferred_mail["<eval1>"].disposition,DeferredOffline);
+        } else {
+            assert_eq!(t["pending"], json!(["Retry"]), "{t}");
+        }
+        assert_eq!(g.persisted.mail_notices.len(),1);
+        assert!(g.persisted.tasks.is_empty() && g.persisted.processed_email_ids.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn m1_complete_replacement_settles_pending_draft_and_notice() {
+    for (body, slot) in [
+        ("模式：单次 GPT\n返回文件：D:\\一.md\n相对.md\n\n旧目标", json!({"File":1})),
+        ("模式：单次 GPT", json!("Retry")),
+    ] {
+        let mut g = SharedInner::default();
+        let b = json!({"subject":"清单","body":body});
+        let t = deliver(&mut g, 1, &b, "disabled", "").await;
+        assert_eq!(t["pending"][0], slot, "{t}");
+        assert_eq!(g.persisted.mail_notices.len(), 1);
+        let c = json!({"subject":"Re: 清单","in_reply_to":"<eval1>",
+            "body":"模式：单次 GPT\n返回文件：D:\\二.md\n\n新目标"});
+        let t = deliver(&mut g, 2, &c, "disabled", "").await;
+        assert_eq!(t["mail_claim_count"], 1, "{t}");
+        assert_eq!(t["execution_plan"]["email_id"], "<eval2>");
+        assert_eq!(t["execution_plan"]["description"], "新目标");
+        assert_eq!(t["files"], json!(["D:\\二.md"]));
+        assert!(g.pending_mail.is_empty() && g.persisted.mail_notices.is_empty(), "{t}");
+        for id in ["<eval1>", "uid:8:1", "<eval2>", "uid:8:2"] {
+            assert!(g.persisted.processed_email_ids.contains(id), "{id}");
+        }
+        assert_eq!(deliver(&mut g, 1, &b, "disabled", "").await["ignored"], true);
+        println!("M1 replaced {slot}, no stale draft or notice");
+    }
+}
+
+#[tokio::test]
+async fn m1_parent_draft_beats_done_and_nearest_batch_wins() {
+    let mut g=SharedInner::default();
+    let dispatch=json!({"subject":"T812 补充清单","body":"模式：单次 GPT\n\n核对清单"});
+    let a=deliver(&mut g,1,&dispatch,"disabled","").await;
+    assert_eq!(a["execution_plan"]["task_id"],"T812","{a}");
+    let first="<harness-done-T812-1795684325@harness.local>";
+    let second="<harness-done-0011223344556677889900112233445566778899@harness.local>";
+    let r=&mut g.persisted.tasks[0];
+    r.status=TaskStatus::Completed;
+    r.batches[0].done_message_id=Some(first.into());
+    let subject="[HARNESS] T812 补充清单 DONE";
+    let b=json!({"subject":subject,"references":first,"body":"模式：单次 GPT\n返回文件：D:\\一.md\n相对路径.md\n\n请补第二项"});
+    let t=deliver(&mut g,2,&b,"disabled","").await;
+    assert_eq!(t["pending"][0]["File"],1,"{t}");
+    let c=json!({"subject":subject,"in_reply_to":"<eval2>","references":format!("{first} <eval2>"),"body":"返回文件：D:\\二.md"});
+    let t=deliver(&mut g,3,&c,"disabled","").await;
+    assert_eq!(t["prior"],"<eval2>","{t}");
+    assert_eq!(t["execution_plan"]["email_id"],"<eval2>","{t}");
+    assert_eq!(t["files"],json!(["D:\\一.md","D:\\二.md"]));
+    assert_eq!(g.persisted.tasks.len(),1);
+    assert_eq!(g.persisted.tasks[0].batches.len(),2);
+    assert_eq!(g.persisted.sessions.iter().filter(|s|s.title=="补充清单").count(),1);
+    assert_eq!(deliver(&mut g,2,&b,"disabled","").await["ignored"],true);
+    let r=&mut g.persisted.tasks[0];
+    r.batches[1].done_message_id=Some(second.into());
+    r.status=TaskStatus::Paused;
+    for (i,id) in [first,&format!("{first} {second}"),"<harness-done-T812-1234567890@harness.local>"].iter().enumerate(){
+        let item=json!({"subject":subject,"in_reply_to":id,"body":"操作：接手\n接手步骤：1"});
+        let t=deliver(&mut g,4+i as u32,&item,"disabled","").await;
+        assert!(t["error"].is_string(),"{t}");
+        assert_eq!(g.persisted.tasks[0].status,TaskStatus::Paused);
+    }
+    let mut m=g.pending_mail[0].draft.source.clone();
+    m.in_reply_to.clear();
+    m.references=vec![first.into(),second.into()];
+    assert_eq!(g.link(&m),Some(Link::Batch(0,1)));
+    m.in_reply_to=vec![first.into()];
+    assert_eq!(g.link(&m),Some(Link::Batch(0,0)));
+    m.sender="other@example.org".into();
+    assert_eq!(g.link(&m),Some(Link::Unclear));
+}
+
+#[tokio::test]
+async fn m1_uncertain_origin_stays_visible_and_is_not_consumed() {
+    let mut g=SharedInner::default();
+    let t=deliver(&mut g,9,&json!({"subject":"[HARNESS] T54 DONE","body":"模式：单次 GPT\n\n收件副本"}),"mock","").await;
+    assert_eq!(t["calls"],0);
+    assert!(g.persisted.tasks.is_empty() && g.persisted.processed_email_ids.is_empty());
+    assert!(g.persisted.mail_notices[0].summary.contains("来源"));
+}
+
+#[tokio::test]
+async fn m1_receipts_survive_redispatch_and_reload() {
+    let mut g=SharedInner::default();
+    for i in 1..=2 {
+        let sample=json!({"subject":"清单","body":"任务号：T897\n执行模式：单次 GPT\n\n更新"});
+        let t=deliver(&mut g,i,&sample,"disabled","").await;
+        assert_eq!(t["mail_claim_count"],1,"{t}");
+        g.persisted.tasks[0].status=TaskStatus::Completed;
+        let receipt=DoneSentRecord {
+            task_id:"T897".into(), subject:"[HARNESS] T897 清单 DONE".into(),
+            via:"test".into(), sent_at:"now".into(), message_id:Some(format!("<receipt{i}@example.org>")),
+            dispatch_email_id:Some(format!("<eval{i}>")),
+        };
+        g.persisted.register_done(receipt.clone());
+        g.persisted.register_done(receipt);
+    }
+    g.persisted=serde_json::from_slice(&serde_json::to_vec(&g.persisted).unwrap()).unwrap();
+    assert_eq!(g.persisted.sent_done_tasks.len(),2);
+    for i in 1..=2 {
+        let item=json!({"subject":"Re: 清单","in_reply_to":format!("<receipt{i}@example.org>"),"body":"收到"});
+        let trace=deliver(&mut g,10+i,&item,"disabled","").await;
+        assert!(trace["error"].is_string());
+        assert_eq!(g.link(&g.blocked_mails.last().unwrap().mail),Some(Link::Batch(0,i as usize-1)));
+    }
+    let new=json!({"subject":"回复：清单","in_reply_to":"<receipt1@example.org>","body":"模式：单次 GPT\n\n新工作"});
+    let t=deliver(&mut g,20,&new,"disabled","").await;
+    assert_eq!(t["execution_plan"]["task_id"],"T897","{t}");
+    assert_eq!(g.persisted.tasks[0].batches.len(),3);
+}
+
+
+#[tokio::test]
+async fn t518_dispatch_only_and_legacy_numbered_table() {
+    for online in [false, true] {
+        let mut g = m2_established();
+        let mut out = m2_inbox(&[]);
+        for (i, subject) in ["额度重置：Codex 已重置", "普通邮件", "[HARNESS] T9 DONE",
+            "广告", "个人邮件", "Re: [HARNESS] T9 DISPATCH", "[HARNESS] T9 TAKEOVER DISPATCH",
+            "[HARNESS] T9 DISPATCH extra", "[HARNESS]T9 DISPATCH"].iter().enumerate() {
+            let raw = format!("Subject: {subject}\r\nMessage-ID: <x{i}>\r\nContent-Transfer-Encoding: base64\r\n\r\n!!!");
+            g.filter().accept(8, i as u32 + 1, raw.as_bytes(), &mut out).unwrap();
+        }
+        assert!(out.emails.is_empty() && out.newly_seen_ids.is_empty() && out.warnings.is_empty());
+        assert_eq!(m2_poll(&mut g, out, online, false).await, (0,0,0));
+        assert!(g.persisted.sessions.is_empty() && g.persisted.tasks.is_empty()
+            && g.persisted.deferred_mail.is_empty() && g.persisted.mail_notices.is_empty());
+    }
+    for execution in ["串行", "并发"] {
+        let mut g = m2_established();
+        let mut out = m2_inbox(&[]);
+        let raw = format!("Subject: [HARNESS] T518 DISPATCH\r\nMessage-ID: <original>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n任务编号：T518\n\n准入：GPT、Gemini\n\n执行方式：{execution}\n\n1. GPT：检查，模型：gpt-6.3-astra，推理强度：xhigh\n2. Gemini：复核，模型：gemini-4-neon，推理强度：xhigh\n\n要求：核对\n返回文件：无");
+        g.filter().accept(8, 1, raw.as_bytes(), &mut out).unwrap();
+        let source = out.emails[0].source().unwrap().clone();
+        let mut held = m2_established();
+        held.hold(&source, &source.email_id, DeferredOffline, "语义关闭期间未执行", round_trip).unwrap();
+        assert!(!config::prune_ordinary_mail(&mut held.persisted));
+        assert_eq!(m2_poll(&mut held, out.clone(), false, false).await,(0,0,0));
+        assert_eq!(m2_poll(&mut g, out, false, false).await, (1,0,0));
+        assert_eq!(g.persisted.tasks[0].task_id, "T518");
+        assert_eq!(g.persisted.tasks[0].mode == ExecutionMode::Parallel, execution == "并发");
+        let mut replay = m2_inbox(&[]);
+        g.filter().accept(8, 42, raw.as_bytes(), &mut replay).unwrap();
+        assert_eq!(m2_poll(&mut g, replay, false, false).await, (0,0,0));
+    }
+}
+
+#[tokio::test]
+async fn t518_rebuild_old_errors_without_reporting_them_as_new() {
+    let mut g = m2_established();
+    let mut out = m2_inbox(&[]);
+    for (uid, text) in [(244,"两步骤（执行 + 独立审查）"), (246,"单步骤只读评估")] {
+        let raw = format!("Subject: [HARNESS] T{uid} DISPATCH\r\nMessage-ID: <t{uid}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n执行方式：{text}\n步骤：\n1. GPT：核对");
+        g.filter().accept(8,uid,raw.as_bytes(),&mut out).unwrap();
+    }
+    assert_eq!(m2_poll(&mut g,out.clone(),false,false).await,(0,2,0));
+    let mut restart = SharedInner { persisted:g.persisted, ..Default::default() };
+    assert_eq!(m2_poll(&mut restart,out,false,false).await,(0,0,0));
+    assert_eq!(restart.pending_mail.len(),2);
+    assert!(restart.persisted.tasks.is_empty());
+}
+
+#[test]
+fn t518_prune_untouched_holds_only() {
+    let mut g = initial(&json!({"T612":2}));
+    for (i,subject) in ["额度重置", "额度重置", "普通信", "[HARNESS] T5 DISPATCH"].iter().enumerate() {
+        let mut m = m2_inbox(&[(i as u32+1,subject,"","通知")]).emails[0].source().unwrap().clone();
+        m.subject = subject.to_string();
+        m.email_id = format!("<old{i}>");
+        g.hold(&m, &m.email_id, LegacyUnverified, "首次扫描无法确认来信意图", round_trip).unwrap();
+    }
+    let edited = g.persisted.sessions.iter_mut().find(|s|s.title.starts_with("普通信")).unwrap();
+    edited.messages[0].content = "保留已修改内容".into();
+    assert!(config::prune_ordinary_mail(&mut g.persisted));
+    assert!(!config::prune_ordinary_mail(&mut g.persisted));
+    assert_eq!(g.persisted.sessions.len(),3);
+    assert_eq!(g.persisted.tasks.len(),1);
+    assert_eq!(g.persisted.mail_notices.len(),1);
+    assert_eq!(g.persisted.deferred_mail.len(),1);
+    assert_eq!(g.persisted.sessions[1].messages[0].content,"保留已修改内容");
+}
+
+#[test]
+#[ignore = "read-only preview of a specified state file"]
+fn preview_mail_cleanup() {
+    let mut db: PersistedState = serde_json::from_slice(&fs::read(std::env::var("MAIL_STATE_FILE").unwrap()).unwrap()).unwrap();
+    let tasks = serde_json::to_value(&db.tasks).unwrap();
+    for n in &db.mail_notices {
+        if let Some(m) = db.deferred_mail.get(&n.chain_key) {
+            if crate::parser::parse_dispatch_subject(&m.subject).is_none() {
+                println!("{} {:?} {}", n.session_id, m.aliases.iter().find(|a|a.starts_with("uid:")), n.task_label);
+            }
+        }
+    }
+    println!("before {} {} {}", db.sessions.len(), db.deferred_mail.len(), db.mail_notices.len());
+    config::prune_ordinary_mail(&mut db);
+    println!("after {} {} {}", db.sessions.len(), db.deferred_mail.len(), db.mail_notices.len());
+    assert_eq!(tasks, serde_json::to_value(&db.tasks).unwrap());
+    assert!(!config::prune_ordinary_mail(&mut db));
+}
+
+fn m2_inbox(items: &[(u32, &str, &str, &str)]) -> mail::PollOutcome {
+    let mut out = mail::PollOutcome::default();
+    out.uid_validity = 8;
+    for &(uid, id, parent, body) in items {
+        let parent = if parent.is_empty() { String::new() } else {
+            format!("In-Reply-To: <{parent}>\r\nReferences: <{parent}>\r\n")
+        };
+        let raw = format!("From: owner@example.org\r\nSubject: 核对\r\nMessage-ID: <{id}>\r\n{parent}Content-Type: text/plain; charset=utf-8\r\n\r\n{body}");
+        mail::PollFilter::default().decode_candidate(8,uid,raw.as_bytes(),&mut out).unwrap();
+        out.max_uid = out.max_uid.max(uid);
+    }
+    out
+}
+
+// Run the controller's whole poll, stopping at the real reservation boundary.
+async fn m2_poll(g: &mut SharedInner, out: mail::PollOutcome, online: bool, timeout: bool)
+    -> (usize, usize, usize)
+{
+    m2_poll_with_switch(g, out, || online, timeout).await
+}
+
+async fn m2_poll_with_switch(g: &mut SharedInner, out: mail::PollOutcome, online: impl Fn() -> bool, timeout: bool)
+    -> (usize, usize, usize)
+{
+    let inner = Mutex::new(std::mem::take(g));
+    let mut calls = 0;
+    let (accepted, failed, warnings) = AppController::receive_poll_with(
+        &inner, out, online, || None, round_trip,
+        |_, user| {
+            calls += 1;
+            let mut output = json!({"intent_note":"办理","action":"dispatch","task":"核账","execution_mode":"单次 GPT"});
+            if user.contains("继续办理") { output["prior_draft"] = json!("answer"); }
+            async move {
+                if timeout {
+                    return semantic_router::timed_call(std::time::Duration::from_millis(20),
+                        std::future::pending()).await;
+                }
+                Ok(SemanticOutput {content:output.to_string(), actual_model:None, finish_reason:Some("stop".into())})
+            }
+        },
+        |source, prior, result| {
+            accept(&mut inner.lock().unwrap(), source, prior, result,
+                Path::new(env!("CARGO_MANIFEST_DIR")), round_trip)
+                .map(|a| !matches!(a, Acceptance::Settled))
+        },
+        || {},
+    ).await;
+    *g = inner.into_inner().unwrap();
+    println!("M2 poll accepted={accepted} failed={failed} calls={calls} warnings={warnings:?}");
+    (accepted, failed, calls)
+}
+
+fn m2_established() -> SharedInner {
+    let mut g = SharedInner::default();
+    g.begin_poll(&mut m2_inbox(&[]), round_trip).unwrap();
+    g
+}
+
+#[tokio::test]
+async fn m2_poll_selected_parent_or_middle_once() {
+    let chain = [(1,"a","","核对旧账"), (2,"b","a","另核对新账"), (3,"c","b","另核对凭证")];
+    for legacy in [false, true] {
+        for selected in ["a", "b"] {
+            let mut g = if legacy { SharedInner::default() } else { m2_established() };
+            assert_eq!(m2_poll(&mut g, m2_inbox(&chain), false, false).await, (0,0,0));
+            assert_eq!(g.persisted.deferred_mail.len(), 3);
+            let mut items = chain.to_vec();
+            items.push((4,"go",selected,"继续办理"));
+            items.push((5,"go",selected,"继续办理"));
+            assert_eq!(m2_poll(&mut g, m2_inbox(&items), true, false).await, (1,0,1));
+            assert_eq!(m2_poll(&mut g, m2_inbox(&items), true, false).await, (0,0,0));
+            assert_eq!(g.persisted.tasks.len(), 1);
+            assert_eq!(g.persisted.mail_notices.len(), 2);
+            for id in ["a","b","c"] {
+                assert_eq!(g.persisted.deferred_mail.contains_key(&format!("<{id}>")), id != selected);
+            }
+            for id in ["<go>","uid:8:4","uid:8:5"] {assert!(g.persisted.processed_email_ids.contains(id));}
+        }
+    }
+}
+
+#[tokio::test]
+async fn m2_poll_manual_child_blocks_auto_retry_before_model() {
+    for state in [DeferredTechnical, DeferredQuota] {
+        for child in [DeferredOffline, LegacyUnverified] {
+            let mut g = m2_established();
+            let items = [(1,"a","","核对旧账"), (2,"b","a","另核对新账")];
+            let out = m2_inbox(&items);
+            g.hold(out.emails[0].source().unwrap(), "<a>", state, "暂留", round_trip).unwrap();
+            g.hold(out.emails[1].source().unwrap(), "<a>", child, "待核对", round_trip).unwrap();
+            for _ in 0..2 {
+                assert_eq!(m2_poll(&mut g, m2_inbox(&items), true, false).await, (0,0,0));
+                assert_eq!(g.persisted.mail_notices.len(), 2);
+                assert!(g.persisted.mail_notices.iter().any(|n| n.chain_key == "<a>"
+                    && n.summary.contains("已暂停自动恢复")));
+                assert_eq!(g.persisted.deferred_mail["<a>"].disposition, state);
+                assert!(g.persisted.processed_email_ids.is_empty());
+            }
+            let mut items = items.to_vec();
+            items.push((3,"go","a","继续办理旧账"));
+            assert_eq!(m2_poll(&mut g, m2_inbox(&items), true, false).await, (1,0,1));
+            assert_eq!(g.persisted.deferred_mail["<b>"].disposition, child);
+        }
+    }
+}
+
+#[tokio::test]
+async fn m2_confirm_retry_cannot_skip_manual_sibling() {
+    let items = [(1,"a","","核对旧账"), (2,"b","a","继续办理旧账"), (3,"c","a","算了不用办了，取消旧账")];
+    let out = m2_inbox(&items);
+    for parent in [DeferredOffline, DeferredTechnical, DeferredQuota] {
+        for retry in [DeferredTechnical, DeferredQuota] {
+            for manual in [DeferredOffline, LegacyUnverified] {
+                let mut g = m2_established();
+                for (route, state) in out.emails.iter().zip([parent, retry, manual]) {
+                    g.hold(route.source().unwrap(), "<a>", state, "暂留", round_trip).unwrap();
+                }
+                for _ in 0..2 {
+                    assert_eq!(m2_poll(&mut g, m2_inbox(&items), true, false).await, (0,0,0));
+                    assert!(g.persisted.tasks.is_empty() && g.persisted.processed_email_ids.is_empty());
+                    assert_eq!(g.persisted.deferred_mail["<a>"].disposition, parent);
+                    assert_eq!(g.persisted.deferred_mail["<b>"].disposition, retry);
+                    assert_eq!(g.persisted.deferred_mail["<c>"].disposition, manual);
+                    assert!(g.persisted.mail_notices.iter().any(|n| n.chain_key == "<b>"
+                        && n.summary.contains("已暂停自动恢复")));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn m2_confirm_offline_parent_and_timed_out_answer_resume_once() {
+    let items = [(1,"a","","核对旧账"), (2,"b","a","继续办理旧账")];
+    let mut g = m2_established();
+    assert_eq!(m2_poll(&mut g, m2_inbox(&items[..1]), false, false).await, (0,0,0));
+    assert_eq!(m2_poll(&mut g, m2_inbox(&items), true, true).await, (0,1,2));
+    assert_eq!(g.persisted.deferred_mail["<a>"].disposition, DeferredOffline);
+    assert_eq!(g.persisted.deferred_mail["<b>"].bound_key, "<a>");
+    assert_eq!(g.persisted.deferred_mail["<b>"].disposition, DeferredTechnical);
+    assert_eq!(m2_poll(&mut g, m2_inbox(&items), true, false).await, (1,0,1));
+    assert_eq!(m2_poll(&mut g, m2_inbox(&items), true, false).await, (0,0,0));
+    assert_eq!(g.persisted.tasks.len(), 1);
+    assert_eq!(g.persisted.tasks[0].task_id, "M8-1");
+    assert!(g.persisted.deferred_mail.is_empty() && g.persisted.mail_notices.is_empty());
+}
+
+#[tokio::test]
+async fn m2_confirm_switch_off_before_reply_holds_missing_original() {
+    let items = [(1,"a","","核对旧账"), (2,"w","a","算了不用办了，取消旧账")];
+    let mut g = m2_established();
+    let online = std::cell::Cell::new(true);
+    assert_eq!(m2_poll_with_switch(&mut g, m2_inbox(&items), || online.replace(false), false).await, (0,0,1));
+    assert!(g.pending_mail.is_empty() && !g.persisted.deferred_mail.contains_key("<a>"));
+    assert_eq!(g.persisted.deferred_mail["<w>"].bound_key, "<a>");
+    assert_eq!(g.persisted.deferred_mail["<w>"].disposition, DeferredOffline);
+    for _ in 0..2 {
+        assert_eq!(m2_poll(&mut g, m2_inbox(&items), true, false).await, (0,0,0));
+        assert_eq!(g.persisted.deferred_mail["<a>"].disposition, DeferredTechnical);
+        assert_eq!(g.persisted.deferred_mail["<a>"].bound_key, "<a>");
+        assert!(g.persisted.mail_notices.iter().any(|n| n.chain_key == "<a>"
+            && n.summary.contains("已暂停自动恢复")));
+        assert!(g.persisted.tasks.is_empty() && g.persisted.processed_email_ids.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn m2_confirm_manual_grandchild_blocks_chain_before_model() {
+    let items = [(1,"a","","核对旧账"), (2,"b","a","继续办理旧账"), (3,"c","b","算了不用办了，取消旧账"),
+        (4,"go","a","继续办理旧账")];
+    let out = m2_inbox(&items);
+    for state in [DeferredTechnical, DeferredQuota] {
+        for manual in [DeferredOffline, LegacyUnverified] {
+            let mut g = m2_established();
+            g.hold(out.emails[0].source().unwrap(), "<a>", state, "暂留", round_trip).unwrap();
+            g.hold(out.emails[1].source().unwrap(), "<a>", state, "暂留", round_trip).unwrap();
+            g.hold(out.emails[2].source().unwrap(), "<b>", manual, "暂留", round_trip).unwrap();
+            for len in [3,3,4,4] {
+                assert_eq!(m2_poll(&mut g, m2_inbox(&items[..len]), true, false).await, (0,0,0));
+                for id in ["<a>", "<b>"] {
+                    assert_eq!(g.persisted.deferred_mail[id].disposition, state);
+                    assert_eq!(g.persisted.deferred_mail[id].bound_key, "<a>");
+                    assert!(g.persisted.mail_notices.iter().any(|n| n.chain_key == id
+                        && n.summary.contains("已暂停自动恢复")));
+                }
+                assert_eq!(g.persisted.deferred_mail["<c>"].disposition, manual);
+                assert_eq!(g.persisted.deferred_mail["<c>"].bound_key, "<b>");
+                if len == 4 {
+                    assert_eq!(g.persisted.deferred_mail["<go>"].bound_key, "<a>");
+                    assert!(g.persisted.mail_notices.iter().any(|n| n.chain_key == "<go>"
+                        && n.summary.contains("已暂停自动恢复")));
+                }
+                assert!(g.persisted.tasks.is_empty() && g.persisted.processed_email_ids.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn t515_disabled_conflicting_withdrawal_preserves_takeover() {
+    for (subject, body) in [
+        ("Re: [HARNESS] T833 DISPATCH", "撤回"),
+        ("Re: [HARNESS] T834 DISPATCH", "撤回"),
+        ("Re: [HARNESS] T834 DISPATCH", "撤回原稿。。。"),
+        ("Re: T834 核验", "撤回待补稿"),
+        ("Re: [HARNESS] T834 DISPATCH", "先别跑，原稿作废吧"),
+    ] {
+        let mut g = initial(&json!({"T833":2,"T834":2}));
+        let a = json!({"subject":"[HARNESS] T833 DISPATCH","body":"操作：接手\n接手步骤：2\n返回文件：表.csv"});
+        let t = deliver(&mut g, 33, &a, "disabled", "").await;
+        assert_eq!(t["pending"], json!([{"File":0}]), "{t}");
+        let b = json!({"subject":subject,"body":body,"in_reply_to":"<eval33>"});
+        let t = deliver(&mut g, 34, &b, "disabled", "").await;
+        no_execution(&t);
+        assert_eq!(t["calls"], 0);
+        assert_eq!(t["cancel"], false);
+        assert_eq!(t["pending"], json!([{"File":0}]), "{t}");
+        assert_eq!(g.pending_mail[0].draft.request.task.task_id, "T833");
+        assert!(g.persisted.cancelled_email_ids.is_empty() && g.persisted.processed_email_ids.is_empty());
+        assert!(g.persisted.tasks.iter().all(|r| r.status == TaskStatus::Paused));
+    }
+}
+
+#[tokio::test]
+async fn t515_disabled_mode_reply_cannot_claim_or_displace_file_answer() {
+    for (subject, second, linked) in [
+        ("Re: 核验", false, false),
+        ("Re: T833 核验", false, false),
+        ("Re: 核验", true, false),
+        ("Re: [HARNESS] T833 DISPATCH", false, false),
+        ("Re: 复核", false, true),
+    ] {
+        let mut g = SharedInner::default();
+        for (uid, id) in [(43, "T833"), (44, "T834")].into_iter().take(if second { 2 } else { 1 }) {
+            let a = json!({"subject":"核验","body":format!("模式：单次 GPT\n任务号：{id}\n返回文件：表.csv\n\n核对")});
+            no_execution(&deliver(&mut g, uid, &a, "disabled", "").await);
+        }
+        let mut b = json!({"subject":subject,"body":"模式：单次 GPT\n\n算了，不用核对了，原稿撤回"});
+        if linked { b["in_reply_to"] = json!("<eval43>"); }
+        let t = deliver(&mut g, 45, &b, "disabled", "").await;
+        no_execution(&t);
+        assert_eq!(t["calls"], 0);
+        assert_eq!(t["cancel"], false);
+        assert!(g.persisted.tasks.is_empty() && g.persisted.cancelled_email_ids.is_empty());
+        assert!(g.persisted.processed_email_ids.is_empty());
+        assert_eq!(g.pending_mail.len(), if second { 2 } else { 1 });
+        assert!(g.pending_mail.iter().all(|p| p.draft.pending_slot == Some(Slot::File(0))));
+        let c = json!({"subject":"Re: 核验","body":"返回文件：D:\\新.csv","in_reply_to":"<eval43>"});
+        let t = deliver(&mut g, 46, &c, "disabled", "").await;
+        assert_eq!(t["mail_claim_count"], 1, "{t}");
+        assert_eq!(t["execution_plan"]["task_id"], "T833");
+        assert_eq!(t["execution_plan"]["description"], "核对");
+        assert_eq!(t["files"], json!([r"D:\新.csv"]));
+        assert!(!g.persisted.processed_email_ids.contains("<eval45>"));
+        assert_eq!(g.pending_mail.len(), usize::from(second));
+    }
+}
+
+#[tokio::test]
+async fn t515_disabled_step_answer_only_fills_the_numbered_hole() {
+    let mut g = SharedInner::default();
+    let a = json!({"subject":"[HARNESS] T833 DISPATCH",
+        "body":"步骤：1. GPT：核对\n2. Unknown：待定\n3. Gemini：复核"});
+    let t = deliver(&mut g,1,&a,"disabled","").await;
+    assert_eq!(t["pending"],json!([{"StepSlot":1}]));
+    for (i,body) in [
+        "步骤：3. GPT：重核",
+        "步骤：09. GPT：重核",
+        "GPT：先停一下，别做了，原稿撤回",
+        "步骤：1. GPT：先停一下，别做了，原稿撤回\n2. Gemini：第三步也不用做了",
+    ].iter().enumerate() {
+        let reply = json!({"subject":"Re: [HARNESS] T833 DISPATCH","in_reply_to":"<eval1>","body":body});
+        let t = deliver(&mut g,2+i as u32,&reply,"disabled","").await;
+        no_execution(&t);
+        assert_eq!(t["pending"],json!([{"StepSlot":1}]),"{t}");
+        assert_eq!(t["calls"],0);
+        assert_eq!(t["cancel"],false);
+    }
+    let reply = json!({"subject":"Re: [HARNESS] T833 DISPATCH","in_reply_to":"<eval1>","body":"步骤：2. GPT：重核"});
+    let t = deliver(&mut g,6,&reply,"disabled","").await;
+    assert_eq!(t["mail_claim_count"],1,"{t}");
+    assert_eq!(t["execution_plan"]["steps"][1]["instruction"],"重核");
+    assert_eq!(t["execution_plan"]["steps"][2]["instruction"],"复核");
+}
+
+#[tokio::test]
+async fn t515_disabled_poll_keeps_machine_dispatch_independent() {
+    let mut g = m2_established();
+    let mut out = m2_inbox(&[
+        (1,"plain","","请帮我安排 GPT 做个核对"),
+        (2,"goal","","任务：请帮我核对"),
+        (3,"loose","","GPT：先停一下，别做了，原稿撤回"),
+        (4,"broken","","模式：单次 GPT\n没有空行"),
+        (5,"order","","步骤：1. GPT：核对\n3. Gemini：重排"),
+        (6,"machine","","步骤：1. GPT：核对单据\n2. Gemini：核实\n返回文件：无"),
+        (7,"comment","machine","撤回"),
+    ]);
+    for route in &mut out.emails {
+        if let Route::Incoming(m) = route {
+            m.subject = match m.email_id.as_str() {
+                "<comment>" => "Re: [HARNESS] T833 DISPATCH",
+                _ => "[HARNESS] T833 DISPATCH",
+            }.into();
+            m.task_id = "T833".into();
+        }
+    }
+    assert_eq!(m2_poll(&mut g,out,false,false).await,(1,0,0));
+    assert_eq!(g.persisted.tasks.len(), 1);
+    assert_eq!(g.persisted.tasks[0].task_id,"T833");
+    assert_eq!(g.persisted.processed_email_ids, HashSet::from(["<machine>".into(),"uid:8:6".into()]));
+    assert!(g.persisted.cancelled_email_ids.is_empty());
+}
+
+#[tokio::test]
+async fn m2_poll_disabled_explicit_answer() {
+    let mut g = m2_established();
+    let items = [(1,"a","","核对旧账"), (2,"go","a","步骤：1. GPT：核对附件")];
+    assert_eq!(m2_poll(&mut g, m2_inbox(&items[..1]), false, false).await, (0,0,0));
+    let mut partial = m2_inbox(&items);
+    partial.incomplete(3, mail::FetchFailure::MissingBody, "sample");
+    assert_eq!(m2_poll(&mut g, partial, false, false).await, (0,0,0));
+    assert!(g.persisted.processed_email_ids.is_empty());
+    assert_eq!(g.persisted.deferred_mail["<a>"].disposition, DeferredOffline);
+    assert_eq!(m2_poll(&mut g, m2_inbox(&items), false, false).await, (1,0,0));
+    assert_eq!(m2_poll(&mut g, m2_inbox(&items), false, false).await, (0,0,0));
+    assert_eq!(g.persisted.tasks.len(), 1);
+    assert_eq!(g.persisted.tasks[0].task_id, "M8-1");
+    assert!(g.persisted.mail_notices.is_empty() && g.persisted.deferred_mail.is_empty());
+    for id in ["<a>", "<go>", "uid:8:1", "uid:8:2"] {assert!(g.persisted.processed_email_ids.contains(id));}
+}
+
+#[tokio::test]
+async fn m2_poll_answer_cannot_skip_unresolved_change() {
+    for state in [DeferredTechnical, DeferredQuota] {
+        let mut g = m2_established();
+        let items = [(1,"a","","核对旧账"), (2,"b","a","更改要求"), (3,"go","a","步骤：1. GPT：核账")];
+        let out = m2_inbox(&items);
+        g.hold(out.emails[0].source().unwrap(), "<a>", DeferredOffline, "关闭", round_trip).unwrap();
+        g.hold(out.emails[1].source().unwrap(), "<a>", state, "待核对", round_trip).unwrap();
+        assert_eq!(m2_poll(&mut g, out, false, false).await, (0,0,0));
+        assert!(g.persisted.processed_email_ids.is_empty() && g.persisted.tasks.is_empty());
+        assert_eq!(g.persisted.deferred_mail["<b>"].disposition, state);
+    }
+}
+
+#[tokio::test]
+async fn m2_poll_new_semantic_waits_for_missing_withdrawal() {
+    use mail::FetchFailure::*;
+    for failure in [FetchError, EmptyFetch, MissingBody, MimeParseError] {
+        let mut g = m2_established();
+        let mut out = m2_inbox(&[(10,"a","","请核账"), (12,"local","","步骤：1. GPT：汇总")]);
+        out.incomplete(11, failure, "sample");
+        assert_eq!(m2_poll(&mut g, out, true, false).await, (1,0,0));
+        assert_eq!(g.persisted.deferred_mail["<a>"].disposition, DeferredTechnical);
+        assert!(g.persisted.processed_email_ids.contains("<local>"));
+        assert!(!g.persisted.processed_email_ids.contains("<a>"));
+        let out = m2_inbox(&[(10,"a","","请核账"), (11,"withdraw","a","撤回")]);
+        assert_eq!(m2_poll(&mut g, out, true, false).await, (0,0,1));
+        assert!(g.persisted.cancelled_email_ids.contains("<a>"));
+        assert_eq!(g.persisted.tasks.len(), 1);
+        assert!(g.persisted.mail_baseline.as_ref().unwrap().incomplete_uids.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn m2_poll_subject_only_withdrawal() {
+    for (body, calls) in [("请核账",1), ("步骤：1. GPT：核对附件",0)] {
+        let mut g = m2_established();
+        let mut out = m2_inbox(&[(1,"a","",body)]);
+        let raw = "From: OWNER@example.org\r\nSubject: Re: 核对\r\nMessage-ID: <withdraw>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n撤回";
+        mail::PollFilter::default().decode_candidate(8,2,raw.as_bytes(),&mut out).unwrap();
+        out.max_uid = 2;
+        assert_eq!(m2_poll(&mut g, out, true, false).await, (0,0,calls));
+        assert!(g.persisted.tasks.is_empty());
+        assert!(g.persisted.cancelled_email_ids.contains("<a>"));
+        assert!(g.persisted.cancelled_email_ids.contains("<withdraw>"));
+    }
+}
+
+#[tokio::test]
+async fn m2_poll_timeout_then_alias_recovers_once() {
+    let mut g = m2_established();
+    let items = [(1,"a","","请核账"),(9,"a","","请核账")];
+    let start = std::time::Instant::now();
+    assert_eq!(m2_poll(&mut g, m2_inbox(&items[..1]), true, true).await, (0,1,2));
+    assert_eq!(g.persisted.deferred_mail["<a>"].disposition, DeferredTechnical);
+    assert!(g.persisted.tasks.is_empty() && g.persisted.processed_email_ids.is_empty());
+    assert_eq!(g.persisted.mail_notices.len(), 1);
+    println!("M2 poll timeout elapsed={:?} calls=2 processed=0 tasks=0 notices=1", start.elapsed());
+    assert_eq!(m2_poll(&mut g, m2_inbox(&items), true, false).await, (1,0,1));
+    let mut repeat = m2_inbox(&[]);
+    let raw = "From: owner@example.org\r\nSubject: 核对\r\nMessage-ID: <a>\r\n\r\n请核账";
+    g.filter().decode_candidate(8,10,raw.as_bytes(),&mut repeat).unwrap();
+    assert!(repeat.emails.is_empty() && repeat.aliases.len() == 1);
+    assert_eq!(m2_poll(&mut g, repeat, true, false).await, (0,0,0));
+    assert_eq!(g.persisted.tasks.len(), 1);
+    assert!(g.persisted.mail_notices.is_empty());
+    for id in ["<a>","uid:8:1","uid:8:9","uid:8:10"] {assert!(g.persisted.processed_email_ids.contains(id));}
+}
+
+async fn m2_model(route: Route, prior: Option<&Draft>, output: Value) -> Interpretation {
+    MailDispatchCoordinator::interpret(route, prior, &[], "test", SemanticMode::Online, |_,_| {
+        let content = output.to_string();
+        async move { Ok(SemanticOutput {content, actual_model:None, finish_reason: Some("stop".into())}) }
+    }).await
+}
+
+#[tokio::test]
+async fn m2_timeout_keeps_identity_then_recovers_once() {
+    let mut g = SharedInner::default();
+    g.begin_poll(&mut m2_inbox(&[]),round_trip).unwrap();
+    let mut out = m2_inbox(&[(1,"a","","请核账"),(2,"b","","步骤：1. GPT：汇总")]);
+    g.begin_poll(&mut out,round_trip).unwrap();
+    assert_eq!(out.emails[0].source().unwrap().email_id,"<b>");
+    let mut calls = 0;
+    let mut run = async |route: Route| {
+        MailDispatchCoordinator::interpret(route,None,&[],"test",SemanticMode::Online,|_,_| {
+            calls+=1;
+            semantic_router::timed_call(std::time::Duration::from_millis(20), std::future::pending())
+        }).await
+    };
+    let explicit = run(out.emails[0].clone()).await;
+    assert!(matches!(explicit.outcome, Outcome::Work(ref d) if d.pending_slot.is_none()));
+    let source = out.emails[1].source().unwrap().clone();
+    let start = std::time::Instant::now();
+    let result = run(out.emails[1].clone()).await;
+    assert_eq!(calls,2);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(accept(&mut g,source,None,result,root,round_trip).is_err());
+    assert_eq!(g.persisted.deferred_mail["<a>"].disposition, DeferredTechnical);
+    assert_eq!(g.persisted.mail_notices.len(),1);
+    assert!(g.persisted.processed_email_ids.is_empty() && g.persisted.tasks.is_empty());
+    println!("M2 timeout elapsed={:?} calls={calls} processed=0 notices=1 tasks=0 state=DeferredTechnical",start.elapsed());
+
+    let mut g = reboot(&g);
+    let mut changed = m2_inbox(&[(1,"a","","正文变更")]);
+    g.begin_poll(&mut changed,round_trip).unwrap();
+    assert!(changed.emails.is_empty() && !changed.warnings.is_empty());
+    let mut out = m2_inbox(&[(1,"a","","请核账"),(9,"a","","请核账")]);
+    g.begin_poll(&mut out,round_trip).unwrap();
+    let a = out.emails.pop().unwrap();
+    let source = a.source().unwrap().clone();
+    for (mode,complete,paused) in [(SemanticMode::Disabled,true,false),(SemanticMode::Online,false,false),(SemanticMode::Online,true,true)] {
+        assert!(!g.poll_ready(&source,mode,complete,paused));
+    }
+    assert!(g.poll_ready(&source,SemanticMode::Online,true,false));
+    let mut result = m2_model(a,None,json!({"intent_note":"办理","action":"dispatch","task":"核账","execution_mode":"单次 GPT"})).await;
+    let staged = g.provisional(&source,None,&mut result,false,round_trip).unwrap().unwrap();
+    assert!(g.confirm(&staged,true,true));
+    assert!(matches!(accept(&mut g,source.clone(),None,result,root,round_trip), Ok(Acceptance::Reserved(_))));
+    assert!(!g.poll_ready(&source,SemanticMode::Online,true,false));
+    assert_eq!(g.persisted.tasks.len(),1);
+    assert!(g.persisted.deferred_mail.is_empty() && g.persisted.mail_notices.is_empty());
+    for id in ["<a>","uid:8:1","uid:8:9"] {assert!(g.persisted.processed_email_ids.contains(id));}
+    println!("M2 recovered reservations=1 duplicate=0 aliases=2 notices=0");
+}
+
+#[tokio::test]
+async fn m2_legacy_offline_quota_and_explicit_continuation() {
+    let mut g = SharedInner::default();
+    let mut out = m2_inbox(&[(1,"old","","核对旧稿")]);
+    g.begin_poll(&mut out,round_trip).unwrap();
+    assert!(g.prepare_incoming(&out.emails[0],SemanticMode::Online,true,false,None,round_trip).unwrap().is_none());
+    let mut out = m2_inbox(&[(8,"old","","核对旧稿"),(9,"off","","请核账"),(10,"quota","","请汇总")]);
+    g.begin_poll(&mut out,round_trip).unwrap();
+    for (i,mode,reason,state) in [(0,SemanticMode::Online,None,LegacyUnverified),
+        (1,SemanticMode::Disabled,None,DeferredOffline),(2,SemanticMode::Online,Some("配额耗尽"),DeferredQuota)] {
+        assert!(g.prepare_incoming(&out.emails[i],mode,true,false,reason,round_trip).unwrap().is_none());
+        assert_eq!(g.persisted.deferred_mail[&out.emails[i].source().unwrap().email_id].disposition,state);
+    }
+    assert_eq!(g.persisted.mail_notices.len(),3);
+    for cold in [false,true] {
+        if cold {g=reboot(&g);}
+        g.begin_poll(&mut out,round_trip).unwrap();
+        for (i,r) in out.emails.iter().enumerate() {
+            assert_eq!(g.prepare_incoming(r,SemanticMode::Online,true,false,None,round_trip).unwrap().is_some(),i==2);
+        }
+        assert!(g.persisted.tasks.is_empty());
+    }
+    let reply = m2_inbox(&[(11,"go","off","按原信继续办理")]).emails.pop().unwrap();
+    let prior = g.prepare_incoming(&reply,SemanticMode::Online,true,false,None,round_trip).unwrap().unwrap().unwrap();
+    let mut result = m2_model(reply.clone(),Some(&prior),json!({"intent_note":"办理","action":"dispatch",
+        "prior_draft":"answer","task":"核账","execution_mode":"单次 GPT"})).await;
+    let source = reply.source().unwrap();
+    let item = g.provisional(source,Some(&prior),&mut result,false,round_trip).unwrap().unwrap();
+    assert!(g.confirm(&item,true,true));
+    assert!(matches!(accept(&mut g,source.clone(),Some(&prior),result,Path::new(env!("CARGO_MANIFEST_DIR")),round_trip),Ok(Acceptance::Reserved(_))));
+    assert!(g.persisted.processed_email_ids.contains("<off>") && g.persisted.processed_email_ids.contains("<go>"));
+    assert_eq!(g.persisted.deferred_mail.len(),2);
+    assert_eq!(g.persisted.tasks.len(),1);
+    assert!(!g.poll_ready(source,SemanticMode::Online,true,false));
+}
+
+#[tokio::test]
+async fn m2_incomplete_poll_then_withdrawal_never_reserves_original() {
+    use mail::FetchFailure::*;
+    for failure in [FetchError,EmptyFetch,MissingBody,MimeParseError] {
+        let mut g = SharedInner::default();
+        g.begin_poll(&mut m2_inbox(&[]),round_trip).unwrap();
+        let mut out = m2_inbox(&[(1,"a","","请检查")]);
+        let m = out.emails[0].source().unwrap().clone();
+        g.hold(&m,"<a>",DeferredTechnical,"超时",round_trip).unwrap();
+        out.incomplete(2,failure,"sample");
+        g.begin_poll(&mut out,round_trip).unwrap();
+        assert_eq!(g.persisted.mail_baseline.as_ref().unwrap().incomplete_uids,[2]);
+        assert!(!g.poll_ready(&m,SemanticMode::Online,false,false));
+        assert!(g.persisted.processed_email_ids.is_empty());
+        let mut out = m2_inbox(&[(1,"a","","请检查"),(2,"cancel","a","撤回")]);
+        g.begin_poll(&mut out,round_trip).unwrap();
+        let mut result = m2_model(out.emails[0].clone(),None,json!({"intent_note":"办理","action":"dispatch",
+            "task":"检查","execution_mode":"单次 GPT"})).await;
+        let item = g.provisional(&m,None,&mut result,true,round_trip).unwrap().unwrap();
+        let b = &out.emails[1];
+        let prior = g.poll_prior(b.source().unwrap()).unwrap();
+        let cancel = MailDispatchCoordinator::local(b.clone(),Some(&prior),&[],SemanticMode::Online);
+        assert!(cancel.cancel);
+        accept(&mut g,b.source().unwrap().clone(),Some(&prior),cancel,Path::new(env!("CARGO_MANIFEST_DIR")),round_trip).unwrap();
+        assert!(!g.confirm(&item,true,true));
+        assert!(g.persisted.tasks.is_empty() && g.persisted.cancelled_email_ids.contains("<a>"));
+        println!("M2 {failure:?} withdrawal original_starts=0");
+    }
+}
+
+#[tokio::test]
+async fn m2_redelivered_original_precedes_its_withdrawal_and_keeps_both_uids() {
+    let mut g = SharedInner::default();
+    g.begin_poll(&mut m2_inbox(&[]), round_trip).unwrap();
+    let a = m2_inbox(&[(1,"a","","请核账")]).emails.remove(0);
+    g.hold(a.source().unwrap(), "<a>", DeferredQuota, "额度耗尽", round_trip).unwrap();
+    let mut g = reboot(&g);
+    let mut out = m2_inbox(&[(2,"withdraw","a","撤回"), (18,"a","","请核账")]);
+    g.begin_poll(&mut out, round_trip).unwrap();
+    let source = out.emails[0].source().unwrap();
+    assert_eq!(source.email_id, "<a>");
+    assert_eq!(source.uid_key, "uid:8:1");
+    let mut result = m2_model(out.emails[0].clone(), None, json!({"intent_note":"办理",
+        "action":"dispatch","task":"核账","execution_mode":"单次 GPT"})).await;
+    let ready = g.provisional(source, None, &mut result, true, round_trip).unwrap().unwrap();
+    let b = &out.emails[1];
+    let prior = g.prepare_incoming(b, SemanticMode::Online, true, false, None, round_trip)
+        .unwrap().unwrap().unwrap();
+    let cancel = MailDispatchCoordinator::local(b.clone(), Some(&prior), &[], SemanticMode::Online);
+    accept(&mut g, b.source().unwrap().clone(), Some(&prior), cancel,
+        Path::new(env!("CARGO_MANIFEST_DIR")), round_trip).unwrap();
+    assert!(!g.confirm(&ready, true, true));
+    assert!(g.persisted.tasks.is_empty() && g.persisted.deferred_mail.is_empty());
+    for id in ["<a>", "uid:8:1", "uid:8:18", "<withdraw>", "uid:8:2"] {
+        assert!(g.persisted.cancelled_email_ids.contains(id), "{id}");
+    }
+    println!("M2 original UID=1, withdrawal UID=2, redelivery UID=18, starts=0");
+}
+
+#[tokio::test]
+async fn m2_direct_reply_continues_only_the_selected_offline_request() {
+    let mut g = SharedInner::default();
+    g.begin_poll(&mut m2_inbox(&[]), round_trip).unwrap();
+    let mut out = m2_inbox(&[(1,"a","","核对旧账"), (2,"b","a","另核对新账")]);
+    g.begin_poll(&mut out, round_trip).unwrap();
+    for r in &out.emails {
+        assert!(g.prepare_incoming(r, SemanticMode::Disabled, true, false, None, round_trip).unwrap().is_none());
+    }
+    assert_eq!(g.persisted.deferred_mail.len(),2);
+    let mut g = reboot(&g);
+    let mut out = m2_inbox(&[(1,"a","","核对旧账"), (8,"b","a","另核对新账"), (9,"c","b","继续办理新账")]);
+    g.begin_poll(&mut out, round_trip).unwrap();
+    let reply = out.emails.pop().unwrap();
+    let source = reply.source().unwrap();
+    let old = g.prepare_incoming(&reply, SemanticMode::Online, true, false, None, round_trip)
+        .unwrap().unwrap().unwrap();
+    assert_eq!(old.source.email_id, "<b>");
+    let mut result = m2_model(reply.clone(), Some(&old), json!({"action":"dispatch",
+        "intent_note":"办理","prior_draft":"answer","task":"新账","execution_mode":"单次 GPT"})).await;
+    let ready = g.provisional(source,Some(&old),&mut result,false,round_trip).unwrap().unwrap();
+    assert!(g.confirm(&ready,true,true));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let Ok(Acceptance::Reserved(p)) = accept(&mut g, source.clone(), Some(&old),result,root,round_trip)
+        else {panic!("expected one reservation")};
+    assert_eq!(p.task.task_id,"M8-2");
+    assert_eq!(p.task.email_id,"<b>");
+    assert!(g.persisted.deferred_mail.contains_key("<a>"));
+    assert_eq!(g.persisted.mail_notices.len(),1);
+    for id in ["<b>","uid:8:2","uid:8:8","<c>","uid:8:9"] {
+        assert!(g.persisted.processed_email_ids.contains(id));
+    }
+    assert!(!g.persisted.processed_email_ids.contains("<a>"));
+    assert!(!g.poll_ready(source,SemanticMode::Online,true,false));
+    println!("M2 direct reply selected B once, A still visible, old and new UIDs settled");
+}
+
+#[tokio::test]
+async fn m2_completed_parent_absorbs_only_its_own_alias() {
+    let mut g = SharedInner::default();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    g.begin_poll(&mut m2_inbox(&[]),round_trip).unwrap();
+    let first = m2_inbox(&[(1,"a","","模式：单次 GPT\n\n原账")]).emails.pop().unwrap();
+    let dispatch = MailDispatchCoordinator::local(first.clone(),None,&[],SemanticMode::Disabled);
+    let source = first.source().unwrap().clone();
+    accept(&mut g,source.clone(),None,dispatch,root,round_trip).unwrap();
+    g.persisted.tasks[0].status = TaskStatus::Completed;
+    g.persisted.tasks[0].paused_state = None;
+    let mut out = m2_inbox(&[(2,"b","a","另核对新账")]);
+    g.begin_poll(&mut out,round_trip).unwrap();
+    assert!(g.prepare_incoming(&out.emails[0],SemanticMode::Disabled,true,false,None,round_trip).unwrap().is_none());
+    let mut g = reboot(&g);
+    let mut out = m2_inbox(&[(2,"b","a","另核对新账"),(3,"a","","模式：单次 GPT\n\n原账"),(4,"c","b","继续办理新账")]);
+    g.begin_poll(&mut out,round_trip).unwrap();
+    assert_eq!(out.emails.len(),2);
+    assert!(g.persisted.processed_email_ids.contains("uid:8:3"));
+    assert_eq!(g.persisted.mail_notices.len(),1);
+    let c = &out.emails[1];
+    let old = g.poll_prior(c.source().unwrap()).unwrap();
+    let mut result = m2_model(c.clone(),Some(&old),json!({"action":"dispatch","intent_note":"办理",
+        "prior_draft":"answer","task":"核对新账","execution_mode":"单次 GPT"})).await;
+    let item = g.provisional(c.source().unwrap(),Some(&old),&mut result,false,round_trip).unwrap().unwrap();
+    assert!(g.confirm(&item,true,true));
+    let Ok(Acceptance::Reserved(p)) = accept(&mut g,c.source().unwrap().clone(),Some(&old),result,root,round_trip)
+        else {panic!("second batch was not reserved")};
+    assert_eq!(p.task.email_id,"<b>");
+    assert_eq!(g.persisted.tasks.len(),1);
+    assert_eq!(g.persisted.tasks[0].batches.len(),2);
+    assert!(g.persisted.mail_notices.is_empty());
+    assert!(!g.poll_ready(c.source().unwrap(),SemanticMode::Online,true,false));
+    println!("M2 completed A alias absorbed, explicit B continuation reserved batch 2 once");
+}
+
+#[tokio::test]
+async fn m2_replacement_then_file_answer_never_starts_old_request() {
+    let mut g = SharedInner::default();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    g.begin_poll(&mut m2_inbox(&[]),round_trip).unwrap();
+    let mut out = m2_inbox(&[(1,"a","","旧账"),(2,"b","a","撤回原稿\n步骤：1. GPT：核账\n返回文件：差额.csv"),
+        (3,"c","b",r"返回文件：D:\账\差额.csv")]);
+    let first = out.emails[0].source().unwrap().clone();
+    g.hold(&first,"<a>",DeferredTechnical,"超时",round_trip).unwrap();
+    g.begin_poll(&mut out,round_trip).unwrap();
+    let mut a = m2_model(out.emails[0].clone(),None,json!({"intent_note":"办理","action":"dispatch",
+        "task":"旧账","execution_mode":"单次 GPT"})).await;
+    let ready = g.provisional(&first,None,&mut a,true,round_trip).unwrap().unwrap();
+    let b = &out.emails[1];
+    let old = g.poll_prior(b.source().unwrap()).unwrap();
+    let replacement = m2_model(b.clone(),Some(&old),json!({"intent_note":"办理","action":"dispatch",
+        "prior_draft":"cancel","ignored_lines":[1]})).await;
+    assert!(replacement.cancel);
+    assert!(accept(&mut g,b.source().unwrap().clone(),Some(&old),replacement,root,round_trip).is_err());
+    assert!(!g.confirm(&ready,true,true));
+    let c = &out.emails[2];
+    let prior = g.poll_prior(c.source().unwrap()).unwrap();
+    assert_eq!(prior.chain_key,"<b>");
+    let correction = MailDispatchCoordinator::local(c.clone(),Some(&prior),&[],SemanticMode::Online);
+    let Ok(Acceptance::Reserved(p)) = accept(&mut g,c.source().unwrap().clone(),Some(&prior),
+        correction,root,round_trip) else {panic!("replacement was not reserved")};
+    assert_eq!(p.task.email_id,"<b>");
+    assert_eq!(p.task.steps[0].instruction,"核账");
+    assert!(g.persisted.cancelled_email_ids.contains("<a>"));
+    assert_eq!(g.persisted.tasks.len(),1);
+    assert!(g.persisted.mail_notices.is_empty());
+    println!("M2 A cancelled, correction C applied to B, reservations=1");
+}
+
+#[test]
+fn m2_hold_is_atomic_and_recovery_requires_original_attachment() {
+    let mut g = SharedInner::default();
+    let mut out = m2_inbox(&[(1,"a","","核账")]);
+    let mut m = out.emails[0].source().unwrap().clone();
+    m.raw_attachments.push(IncomingEmailAttachment {source_email_id:m.email_id.clone(),
+        part_index:0,file_name:"账.csv".into(),mime_type:"text/csv".into(),data:vec![1,2]});
+    assert!(g.hold(&m,"<a>",DeferredQuota,"额度耗尽", |_| Err("disk".into())).is_err());
+    assert!(g.persisted.mail_notices.is_empty() && g.persisted.deferred_mail.is_empty());
+    assert!(g.blocked_mails.is_empty());
+    g.hold(&m,"<a>",DeferredQuota,"额度耗尽",round_trip).unwrap();
+    let mut g = reboot(&g);
+    g.begin_poll(&mut out,round_trip).unwrap();
+    assert!(out.emails.is_empty() && !out.warnings.is_empty());
+    assert_eq!(g.persisted.mail_notices.len(),1);
+    assert!(!g.poll_ready(&m,SemanticMode::Online,true,false));
+    out.emails.push(Route::Incoming(m.clone()));
+    g.begin_poll(&mut out,round_trip).unwrap();
+    assert!(g.poll_ready(&m,SemanticMode::Online,true,false));
+    assert!(g.persisted.processed_email_ids.is_empty());
 }

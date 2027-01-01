@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke as native } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import "./mobileAccess.css";
+import { AlertDialog, Collapsible, Select, Switch } from "./ui/primitives";
 
 type DeviceInfo = {
   id: string; name?: string; permissions: string[]; expires: number;
@@ -27,6 +27,18 @@ type Status = {
 type Code = { pixels: string; expires: number };
 const labels = { view: "查看", tasks: "任务控制", accounts: "账号调整" };
 const isTail = (ip: string) => ip.startsWith("100.") && +ip.split(".")[1] >= 64 && +ip.split(".")[1] <= 127;
+
+// Keep Android's system picker so Back dismisses it before leaving settings.
+export function SettingsSelect({ mobile, label, value, items, onChange, disabled }: {
+  mobile: boolean; label: string; value: string; disabled?: boolean;
+  items: {value: string; label: string; disabled?: boolean}[]; onChange: (value: string) => void;
+}) {
+  if (mobile) return <select aria-label={label} value={value} disabled={disabled} onChange={e => onChange(e.target.value)}>
+    {items.map(item => <option key={item.value} value={item.value} disabled={item.disabled}>{item.label}</option>)}
+  </select>;
+  return <Select label={label} value={value} items={items} disabled={disabled}
+    onValueChange={next => { if (next !== null) onChange(next); }} />;
+}
 
 function PairImage({ pixels }: { pixels: string }) {
   const size = Math.sqrt(pixels.length);
@@ -109,8 +121,8 @@ export function MobileAccessSettings({remoteInvoke,canPair=true}:{remoteInvoke?:
   });
   useEffect(() => { setAccounts(false); setTasks(true); }, [pending?.id]);
   const remaining = qr ? qr.expires - Math.floor(Date.now()/1000) : 0;
-  return <section className="ag-card phone-access">
-    <div className="section-title">手机访问</div>
+  return <section className="settings-section phone-access">
+    <h2>手机访问</h2>
     {remoteInvoke && <p>临时离线请在连接页点“断开连接”，可从手机重新连接。关闭电脑访问后，需要在电脑上重新开启。</p>}
     {(error || status?.error) && <p role="alert">{error || status?.error}</p>}
     {status?.can_manage && <fieldset disabled={busy}>
@@ -127,17 +139,17 @@ export function MobileAccessSettings({remoteInvoke,canPair=true}:{remoteInvoke?:
         {!remote && <p>尚未配置中继。远程配对时可在批准时选择任务和账号权限。</p>}
         {remote && <>
           <p>桌面 {remote.instance.slice(0,8)} · {remote.relay_url}</p>
-          <details><summary>中继登记信息</summary>
-            <p>房间 {remote.room}</p><p style={{overflowWrap:"anywhere"}}>验签公钥 {remote.public_key}</p>
-          </details>
+          <Collapsible trigger="中继登记信息">
+            <p>房间 {remote.room}</p><p>验签公钥 {remote.public_key}</p>
+          </Collapsible>
           {remote.renew && <p role="alert">远程证书已到期或将在 30 天内到期。请关闭远程访问，更新证书并重新扫码。</p>}
           <div className="phone-row">
             {remote.enabled && <strong>{remote.online ? "远程已连接" : "等待中继登记确认"}</strong>}
             {(!remote.enabled || (!remote.online && status.error)) &&
               <button disabled={relay !== remote.relay_url} onClick={() => run("remote_enable")}>{remote.enabled ? "重新连接" : "启用远程"}</button>}
-            {remote.enabled && <button onClick={() => {
-              if (window.confirm("关闭将作废全部远程设备授权和配对码。继续关闭？")) void run("remote_disable");
-            }}>关闭远程访问</button>}
+            {remote.enabled && <AlertDialog trigger="关闭远程访问" title="关闭远程访问？"
+              description="关闭将作废全部远程设备授权和配对码。" confirmLabel="继续关闭"
+              onConfirm={() => void run("remote_disable")} />}
           </div>
           {remote.activating && <p role="status">已批准，等待手机激活。激活后将与现有设备并存，不影响已在线设备。</p>}
         </>}
@@ -162,11 +174,12 @@ export function MobileAccessSettings({remoteInvoke,canPair=true}:{remoteInvoke?:
         {canPair && pending && <div role="group" aria-label="待确认的手机">
           <p>{pending.name} 请求配对。请核对手机上的确认码 <strong>{pending.code}</strong>。</p>
           {activeCount > 0 && <p>{lan ? "批准" : "手机激活"}后会新增设备槽位，现有 {activeCount} 台设备保持可用。</p>}
-          <div className="phone-row">
-            <label><input type="checkbox" checked disabled />查看项目、会话、任务、交付文件、额度和基本设置</label>
-            <label><input type="checkbox" checked={tasks} onChange={e => setTasks(e.target.checked)} />任务控制（派发、追加要求、审批、打断、暂停与接手）</label>
-            <label><input type="checkbox" checked={accounts} onChange={e => setAccounts(e.target.checked)} />账号调整、配置与设置</label>
-          </div>
+          <label className="settings-switch">查看项目、会话、任务、交付文件、额度和基本设置
+            <Switch label="查看" checked disabled /></label>
+          <label className="settings-switch">任务控制（派发、追加要求、审批、打断、暂停与接手）
+            <Switch label="任务控制" disabled={busy} checked={tasks} onCheckedChange={setTasks} /></label>
+          <label className="settings-switch">账号调整、配置与设置
+            <Switch label="账号调整、配置与设置" disabled={busy} checked={accounts} onCheckedChange={setAccounts} /></label>
           <div className="phone-row">
             <button className="ag-btn-primary" disabled={atLimit} onClick={() => decide(true)}>确认码一致，{tasks ? "批准任务控制" : accounts ? "批准查看和账号调整" : "仅批准查看"}</button>
             <button onClick={() => decide(false)}>拒绝</button>
@@ -175,10 +188,12 @@ export function MobileAccessSettings({remoteInvoke,canPair=true}:{remoteInvoke?:
       </> : lan && <>
         <p>已关闭。优先选择 Tailscale，也可使用可信局域网。只监听所选地址的 {status.port} 端口。</p>
         <div className="phone-row">
-          <select aria-label="私网地址" value={ip} onChange={e => {setIp(e.target.value); setHost("");}}>
-            {!status.addresses.includes(ip) && <option value={ip} disabled>请选择可用私网地址</option>}
-            {status.addresses.map(a => <option key={a} value={a}>{isTail(a) ? "Tailscale 地址段" : "局域网"} · {a}</option>)}
-          </select>
+          <SettingsSelect mobile={!!remoteInvoke} label="私网地址" disabled={busy} value={ip}
+            onChange={value => { setIp(value); setHost(""); }}
+            items={[
+              ...(!status.addresses.includes(ip) ? [{ value: ip, label: "请选择可用私网地址", disabled: true }] : []),
+              ...status.addresses.map(a => ({value: a, label: (isTail(a) ? "Tailscale 地址段" : "局域网") + " · " + a})),
+            ]} />
           {isTail(ip) && <input aria-label="MagicDNS 名称" placeholder="可选，完整 .ts.net 名称" value={host} onChange={e => setHost(e.target.value)} />}
           <button className="ag-btn-primary" disabled={!status.addresses.includes(ip)} onClick={() => run("enable", {ip,host})}>开启访问</button>
           <button onClick={() => run("status")}>刷新</button>

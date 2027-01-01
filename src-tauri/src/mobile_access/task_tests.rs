@@ -243,8 +243,8 @@ fn gemini_acp_end_turn_keeps_review_body_results_and_notification() {
         assert_eq!(restored.sessions[0].messages[0].content, desktop);
         let body = notification_body(&AppConfig::default(), &rows(&restored, &[], &[])[0], "completed");
         assert_eq!(body, match verdict {
-            "通过" => "已完成，审查通过。",
-            "不通过" => "审查未通过，请查看审查意见并决定如何修改。",
+            "通过" => "审查通过，ACP protocol echo",
+            "不通过" => "审查不通过，ACP echo T467",
             _ => "已完成，审查结论未明确，请核对答复。",
         });
         if verified {
@@ -625,6 +625,215 @@ fn failure_notice_selects_its_own_message_instead_of_an_earlier_step_or_next_bat
 }
 
 #[test]
+fn notification_background_lan_negotiates_pause_before_clipping_64_alerts() {
+    use crate::mobile_protocol::{ClientHello, DesktopMeta};
+    use axum::http::HeaderMap;
+    let mut g = SharedInner::default();
+    g.persisted = fixture();
+    let r = &mut g.persisted.tasks[0];
+    r.batches[0].outcome = None;
+    r.batches[0].control.generation = 5;
+    r.status = TaskStatus::Paused;
+    r.paused_state = Some(serde_json::from_value(json!({
+        "task":dispatch("first"),"session_id":"s","session_title":"会话","failed_step_pos":0,
+        "failed_agent":"Gpt","pause_reason":"StepFailed","failure_reason":"无法读取清单"
+    })).unwrap());
+    let pause = runner::mobile::pause_target(r, &g.persisted.sessions[0]).unwrap();
+    let source = std::sync::Arc::new(Mutex::new(g));
+    let receive = |headers: &HeaderMap| {
+        let hello = super::super::server::client_hello(headers).unwrap();
+        let meta = DesktopMeta {
+            alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(), alert_targets: Default::default(),
+            desktop_version: env!("CARGO_PKG_VERSION").into(), protocol_major: 1, protocol_minor: 0,
+            instance_id: "a".repeat(32), receipt_scope: None, permissions: vec!["view".into()], features: vec![],
+        }.negotiate(hello.as_ref()).unwrap();
+        with_alerts(meta, &std::sync::Arc::downgrade(&source))
+    };
+    let mut headers = HeaderMap::new();
+    let old = receive(&headers);
+    let old_wire = serde_json::to_string(&old).unwrap();
+    assert!(!old_wire.contains("alert_targets"));
+    let mut hello = ClientHello::current();
+    headers.insert("X-Harness-Client", serde_json::to_string(&hello).unwrap().parse().unwrap());
+    let meta = receive(&headers);
+    let id = &pause.batch;
+    assert_eq!(meta.alerts.as_ref().unwrap(), &[(id.clone(), "takeover".into(), "5".into())]);
+    assert_eq!(serde_json::to_value(&meta.alert_targets[id]).unwrap(),
+        json!({"b":id,"s":pause.step,"r":pause.revision}));
+    assert!(meta.alert_bodies[id].contains("无法读取清单"));
+    println!("one pause: {} bytes", serde_json::to_vec(&meta).unwrap().len());
+    {
+        let mut state = source.lock().unwrap();
+        let batches = &mut state.persisted.tasks[0].batches;
+        for i in 0..63 {
+            let mut b = batches.last().unwrap().clone();
+            b.id = digest(i.to_string());
+            b.outcome = Some("completed".into());
+            batches.insert(0,b);
+        }
+    }
+    let full = receive(&headers);
+    let size = serde_json::to_vec(&full).unwrap().len();
+    assert_eq!(full.alerts.as_ref().unwrap().len(),64);
+    assert!(size <= 8192);
+    assert!(full.alert_bodies[id].contains("无法读取清单") && full.alert_titles.contains_key(id));
+    assert!(full.alert_targets.contains_key(id) && full.alert_targets.len() < 64);
+    assert!(full.alerts.as_ref().unwrap().iter().take(full.alert_targets.len()).all(|a| full.alert_targets.contains_key(&a.0)));
+    println!("64 alerts: {size} bytes, targets {}, titles {}, bodies {}",
+        full.alert_targets.len(), full.alert_titles.len(), full.alert_bodies.len());
+    hello.features.retain(|f| f != "alert_targets");
+    headers.insert("X-Harness-Client", serde_json::to_string(&hello).unwrap().parse().unwrap());
+    let previous = receive(&headers);
+    assert!(!serde_json::to_string(&previous).unwrap().contains("alert_targets"));
+    assert_eq!(previous.alerts, full.alerts);
+
+    // A full window of pending actions costs more than a mix of replies and pauses.
+    // No target may keep just a step or a revision to make it fit.
+    {
+        let mut state = source.lock().unwrap();
+        let tasks = &mut state.persisted.tasks;
+        let batch = tasks[0].batches.pop().unwrap();
+        tasks[0].batches = vec![batch];
+        for i in 1..64 {
+            let mut other = tasks[0].clone();
+            other.task_id = format!("T{}", 103 + i);
+            other.paused_state.as_mut().unwrap().task.task_id = other.task_id.clone();
+            other.batches[0].id = key("s", &format!("start-{i}"));
+            tasks.push(other);
+        }
+    }
+    headers.insert("X-Harness-Client", serde_json::to_string(&ClientHello::current()).unwrap().parse().unwrap());
+    let pending = receive(&headers);
+    let bytes = serde_json::to_vec(&pending).unwrap().len();
+    let rows = pending.alerts.as_ref().unwrap();
+    assert!(bytes <= 8192 && rows.len() == 64);
+    assert!((1..64).contains(&pending.alert_targets.len()));
+    for (i, (id, kind, token)) in rows.iter().enumerate() {
+        assert_eq!((kind.as_str(), token.as_str()), ("takeover", "5"));
+        let target = pending.alert_targets.get(id);
+        assert_eq!(target.is_some(), i < pending.alert_targets.len());
+        if let Some(target) = target {
+            assert_eq!(target.batch.as_ref(), Some(id));
+            assert_eq!(target.step, Some(pause.step));
+            assert_eq!(target.revision.as_ref().unwrap().len(), 64);
+        }
+    }
+    {
+        let mut state = source.lock().unwrap();
+        let record = state.persisted.tasks.last_mut().unwrap();
+        record.updated_at = "z".into();
+        record.status = TaskStatus::Completed;
+        record.paused_state = None;
+        record.batches[0].outcome = Some("completed".into());
+        record.batches[0].steps[0].reply = Some("newest".into());
+    }
+    let recent = receive(&headers);
+    let newest = &recent.alerts.as_ref().unwrap().last().unwrap().0;
+    assert_eq!(recent.alert_targets[newest].message.as_deref(), Some("newest"));
+    assert!(recent.alert_titles.contains_key(newest) && recent.alert_bodies.contains_key(newest));
+    println!("64 pauses: {bytes} bytes, targets {}, titles {}, bodies {}",
+        pending.alert_targets.len(), pending.alert_titles.len(), pending.alert_bodies.len());
+}
+
+#[test]
+fn notification_failure_evidence_never_crosses_batch_or_uses_success() {
+    let mut g = SharedInner::default();
+    g.persisted = fixture();
+    let messages = &mut g.persisted.sessions[0].messages;
+    messages.swap(0, 1);
+    messages[0].id = "start".into();
+    messages[1].content = "早先成功".into();
+    let mut trigger = messages[0].clone();
+    trigger.id = "next".into();
+    messages.push(trigger);
+    let mut other = messages[1].clone();
+    other.id = "new".into();
+    other.content = "后一批答复".into();
+    other.turn_meta = Some(MessageTurnMeta { status: Some("failed".into()), ..Default::default() });
+    messages.push(other.clone());
+    let task = dispatch("second");
+    let r = &mut g.persisted.tasks[0];
+    Batch::finish(r, "failed");
+    r.batches.push(Batch::new("s","next","second",&task.steps,false));
+    Batch::index(r, &task, "s", &task.steps[0], "new", Some("后一批答复"));
+    Batch::finish(r,"completed");
+    r.current_step = "已完成".into();
+    let old = |g: &SharedInner| task_alerts(g,2).into_iter().find(|a|a.id==key("s","start")).unwrap();
+    assert_eq!(old(&g).body, "执行失败（原因未提供），请查看对话和日志。");
+    g.persisted.tasks[0].batches[0].outcome = Some("partial".into());
+    assert_eq!(old(&g).body, "部分步骤失败（原因未提供），请查看结果和日志。");
+    other.id = "broken".into();
+    other.content = "文件不可读 token=secret-value\n下一行".into();
+    g.persisted.sessions[0].messages.insert(2, other);
+    assert_eq!(old(&g).body, "部分步骤失败（文件不可读 [已隐藏]），请查看结果和日志。");
+    assert_eq!(old(&g).message.as_deref(), Some("broken"));
+    let r = &mut g.persisted.tasks[0];
+    r.batches.pop();
+    r.batches[0].steps[0].reply = None;
+    r.paused_state = Some(serde_json::from_value(json!({"task":dispatch("first"),"session_id":"s",
+        "session_title":"会话","failed_step_pos":0,"failed_agent":"Gpt","pause_reason":"StepFailed",
+        "failure_reason":"文件损坏"})).unwrap());
+    Batch::finish(r,"failed");
+    r.paused_state = None;
+    assert_eq!(old(&g).body, "执行失败（文件损坏），请查看对话和日志。");
+}
+
+#[test]
+fn notification_uses_answer_for_pass_and_blocker_for_failure() {
+    let mut g = SharedInner::default();
+    g.persisted = fixture();
+    let mut msg = g.persisted.sessions[0].messages[0].clone();
+    msg.id = "answer".into();
+    msg.content = "## 提示词要求的\n实际执行模型及生效档位均为执行端未提供。\n- 合计 408 元".into();
+    g.persisted.sessions[0].messages.insert(0, msg);
+    let steps = &mut g.persisted.tasks[0].batches[0].steps;
+    let mut step = steps[0].clone();
+    step.review = false;
+    step.reply = Some("answer".into());
+    steps.insert(0, step);
+    assert_eq!(task_alerts(&g,1)[0].body, "审查通过，合计 408 元");
+    g.persisted.sessions[0].messages[1].content = r#"{"verdict":"不通过","reason":"缺少收据"}"#.into();
+    let alert = task_alerts(&g,1).pop().unwrap();
+    assert_eq!(alert.body, "审查不通过，缺少收据");
+    assert_eq!(alert.message.as_deref(), Some("m"));
+}
+
+#[test]
+fn notification_skips_markdown_fences_headers_and_execution_fields() {
+    let mut g = SharedInner::default();
+    g.persisted = fixture();
+    g.persisted.tasks[0].batches[0].steps[0].review = false;
+    let text = concat!(
+        "## **提示词要求的**：\n```text\n```\n~~~\n~~~\n> **执行信息：**\n",
+        "- **执行端信息**:\n**模型与推理强度**\n• **本次会话实际执行模型**：gpt-6.3-astra\n",
+        "本次实际模型：unknown\n实际生效档位：high\n实际推理强度: max\n独立性待核实（旧消息）\n",
+        "本次审查回报模型：Gemini，生效档位：high。\n**执行结果：**\n"
+    );
+    g.persisted.sessions[0].messages[0].content = format!("{text}**合计 408 元**：\n下一行");
+    assert_eq!(task_alerts(&g, 1)[0].body, "合计 408 元");
+    g.persisted.sessions[0].messages[0].content = text.into();
+    assert_eq!(task_alerts(&g, 1)[0].body, "已完成，点按查看答复。");
+}
+
+#[test]
+fn notification_summary_requires_verified_reply_and_redacts_before_shortening() {
+    let mut g = SharedInner::default();
+    g.persisted = fixture();
+    g.config.deepseek_api_key = "private-value".into();
+    let s = &mut g.persisted.tasks[0].batches[0].steps[0];
+    s.review = false;
+    let body = format!("{}private-value\n别的行","好".repeat(55));
+    g.persisted.sessions[0].messages[0].content = body.clone();
+    let summary = &task_alerts(&g,1)[0].body;
+    assert_eq!(summary, &format!("{}[已隐藏]", "好".repeat(55)));
+    g.persisted.tasks[0].batches[0].steps[0].agent = AgentKind::Gemini;
+    g.persisted.sessions[0].messages[0].sender = ChatSender::Gemini;
+    assert_eq!(task_alerts(&g,1)[0].body, "已完成，点按查看答复。");
+    g.persisted.tasks[0].batches[0].steps[0].gemini_body_sha256 = Some(digest(body));
+    assert_eq!(task_alerts(&g,1)[0].body, *summary);
+}
+
+#[test]
 fn notification_titles_verdict_legacy_search_and_metadata_budget() {
     let mut g = SharedInner::default();
     g.persisted = fixture();
@@ -638,7 +847,7 @@ fn notification_titles_verdict_legacy_search_and_metadata_budget() {
     assert_eq!(alert.title,"检查界面");
     assert!(alert.body.contains("审查通过"));
     g.persisted.sessions[0].messages[0].content = r#"{"verdict":"不通过"}"#.into();
-    assert!(task_alerts(&g,1)[0].body.contains("审查未通过"));
+    assert!(task_alerts(&g,1)[0].body.contains("审查不通过"));
     g.persisted.tasks[0].batches[0].steps[0].confirmed = false;
     assert!(task_alerts(&g,1)[0].body.contains("未明确"));
     let mut session = g.persisted.sessions[0].clone();
@@ -656,7 +865,7 @@ fn notification_titles_verdict_legacy_search_and_metadata_budget() {
     }
     let source = std::sync::Arc::new(Mutex::new(g));
     let meta = with_alerts(crate::mobile_protocol::DesktopMeta {
-        alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(),
+        alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(), alert_targets: Default::default(),
         desktop_version: "test".into(), protocol_major: 1, protocol_minor: 0, instance_id: "test".into(),
         receipt_scope: None, permissions: vec!["view".into()], features: vec![],
     }, &std::sync::Arc::downgrade(&source));
@@ -897,6 +1106,22 @@ fn redact_before_unicode_paging_and_remove_paths() {
 }
 
 #[test]
+fn notification_deleted_session_requires_original_batch_or_legacy_owner() {
+    let mut state = SharedInner::default();
+    state.persisted = fixture();
+    let id = state.persisted.tasks[0].batches[0].id.clone();
+    state.persisted.tasks[0].batches[0].outcome = None;
+    state.persisted.tasks[0].status = TaskStatus::Running;
+    assert!(lookup_task_alert(&state, &id, None).is_null());
+    assert!(lookup_task_alert(&state, "unknown", None).is_null());
+    state.persisted.sessions[0].id = "other".into();
+    assert_eq!(lookup_task_alert(&state, &id, None), json!({"deleted":true}));
+    state.persisted.tasks[0].batches.clear();
+    assert_eq!(lookup_task_alert(&state, &key("s", "legacy:T103"), None), json!({"deleted":true}));
+    assert!(lookup_task_alert(&state, &id, None).is_null());
+}
+
+#[test]
 fn mail_notice_precedes_record_filter_and_phone_only_sends_v1_tuple() {
     let mut state=SharedInner::default();
     let n=MailNotice{id:digest("test"),chain_key:"<mail>".into(),session_id:"s".into(),message_id:"m".into(),
@@ -922,6 +1147,11 @@ fn mail_notice_precedes_record_filter_and_phone_only_sends_v1_tuple() {
         assert_eq!(phone_alerts(&std::sync::Arc::downgrade(&source)).unwrap(),[(n.id.clone(),"rejected".into(),n.token.clone())]);
         state=std::sync::Arc::into_inner(source).unwrap().into_inner().unwrap();
     }
+    state.persisted.mail_notices.clear();
+    assert!(lookup_task_alert(&state, &n.id, Some("m")).is_null());
+    state.persisted.sessions[0].messages.clear();
+    state.persisted.sessions[0].id = "other".into();
+    assert_eq!(lookup_task_alert(&state, &n.id, Some("m")), json!({"deleted":true}));
 }
 
 #[test]
@@ -1017,4 +1247,37 @@ fn session_batches_isolates_conversation_and_exposes_session_id_and_queued_pause
     }));
     let tasks: Vec<_> = batches.iter().map(|b| b["task"].as_str().unwrap()).collect();
     assert!(tasks.contains(&"M012") && tasks.contains(&"M013") && !tasks.contains(&"M014"));
+}
+
+#[test]
+fn completed_collaboration_distinguishes_decisions_without_takeover() {
+    let mut g = SharedInner::default();
+    g.persisted = fixture();
+    g.persisted.tasks[0].mode = ExecutionMode::Collab;
+    g.persisted.sessions[0].messages.truncate(1);
+    for verdict in ["通过", "不通过"] {
+        let label = format!("已完成（审查{verdict}）");
+        let m = &mut g.persisted.sessions[0].messages[0];
+        m.turn_meta = Some(serde_json::from_value(json!({
+            "mode":"Collab","status":"completed","role":"review",
+            "review":{"verdict":verdict,"reason":"核对负数边界 token=secret-value\n其他详情","independence":"待核实"}
+        })).unwrap());
+        let snap = AppController::state_snapshot(&g, true, |_|0);
+        assert_eq!(snap.sessions[0].review_status.as_ref(), Some(&label));
+        assert!(snap.tasks.is_empty());
+        let alert = task_alerts(&g, 1).pop().unwrap();
+        assert_eq!(alert.kind, "completed");
+        assert!(alert.pause.is_none());
+        assert_eq!(alert.message.as_deref(), Some("m"));
+        assert_eq!(alert.body, format!("审查{verdict}，核对负数边界 [已隐藏]"));
+        for item in list_and_detail(&g.persisted, &g.config) {
+            assert_eq!(item["status"], "completed");
+            assert_eq!(item["review_status"], label);
+            assert!(!item["summary"].as_str().unwrap().contains("secret-value"));
+        }
+    }
+    g.persisted.sessions[0].messages.push(serde_json::from_value(json!({
+        "id":"new","sender":"Me","timestamp":"now","content":"下一轮"
+    })).unwrap());
+    assert!(AppController::state_snapshot(&g,true,|_|0).sessions[0].review_status.is_none());
 }

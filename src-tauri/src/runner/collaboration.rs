@@ -197,14 +197,19 @@ async fn evidence(root: &Path, execution: Option<&ChatMessage>) -> String {
     )
 }
 
-fn normalized(model: Option<&str>) -> Option<String> {
+pub(super) fn concrete_model(model: Option<&str>) -> Option<String> {
     let id = model?.trim().to_ascii_lowercase();
     if matches!(
         id.as_str(),
-        "" | "未知" | "未提供" | "执行端未提供" | "unknown"
+        "" | "未知" | "未提供" | "执行端未提供" | "unknown" | "默认模型" | "工具默认模型" | "默认"
     ) {
         return None;
     }
+    Some(id)
+}
+
+pub(super) fn normalized(model: Option<&str>) -> Option<String> {
+    let id = concrete_model(model)?;
     let base = id
         .rsplit_once('-')
         .filter(|(_, level)| PROTOCOL_EFFORTS.contains(level))
@@ -337,6 +342,7 @@ pub(super) fn metadata(p: &PausedTaskState, step: &TaskStep, status: &str) -> Me
     MessageTurnMeta {
         loop_attempt: p.loop_attempt.clone(),
         step: step.index,
+        total_steps: (p.task.mode == ExecutionMode::Custom).then_some(p.task.steps.len()),
         role: if p.review_step_indices.contains(&step.index) {
             "review"
         } else {
@@ -353,38 +359,18 @@ pub(super) fn metadata(p: &PausedTaskState, step: &TaskStep, status: &str) -> Me
     }
 }
 
-// A negative decision ends this assignment at a user-controlled checkpoint.
-// No second execution is scheduled. Only an explicit takeover can claim it.
-pub(super) fn pending_review(r: &mut TaskRecord, s: &Session, p: &PausedTaskState) -> bool {
-    let Some(message) = s.messages.last() else {
-        return false;
-    };
-    let Some(result) = message.turn_meta.as_ref().and_then(|m| m.review.as_ref()) else {
-        return false;
-    };
-    if result.verdict == "通过" {
-        return false;
-    }
+// Only unclear decisions need human input. Keep the execution and retry just the review.
+pub(super) fn pause_unclear(r: &mut TaskRecord, p: &PausedTaskState, reason: &str) {
     let mut next = p.clone();
-    if result.verdict == "不通过" {
-        next.task.steps[0].instruction = format!(
-            "{}\n\n上一轮审查未通过，请逐项修正以下意见并核对原产物。\n{}",
-            p.task.description, message.content
-        );
-        next.failed_step_pos = 0;
-        next.completed_outputs.clear();
-    } else {
-        next.failed_step_pos = 1;
-        next.completed_outputs.retain(|o| !o.is_review_step);
-    }
+    next.failed_step_pos = 1;
+    next.completed_outputs.retain(|o| !o.is_review_step);
     next.failed_agent = next.task.steps[next.failed_step_pos].agent;
     next.pause_reason = PauseReason::StepBoundary;
-    next.failure_reason = format!("审查{}，{}", result.verdict, result.reason);
+    next.failure_reason = format!("审查未明确，{reason}");
     next.quota_wait = None;
     next.partial_progress_summary.clear();
     mobile::boundary(r, next);
-    r.current_step = format!("审查{}，等待接手", result.verdict);
-    true
+    r.current_step = "审查未明确，等待核对".into();
 }
 
 #[cfg(test)]

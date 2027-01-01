@@ -77,8 +77,11 @@ export default {
     }
     // One configured room. Never forward client headers, cookies, extensions or the ticket.
     const room = env.ROOM.get(env.ROOM.idFromName(env.ROOM_ID))
+    // The previous READY channel is random and scoped to this live socket.
+    const previous = request.headers.get("Relay-Previous-Channel")
+    const route = ticket.role === "device" && id(previous) ? { ...ticket, previous } : ticket
     return room.fetch("https://room.invalid/", {
-      headers: { Upgrade: "websocket", "X-Route": JSON.stringify(ticket) }
+      headers: { Upgrade: "websocket", "X-Route": JSON.stringify(route) }
     })
   }
 }
@@ -160,7 +163,7 @@ export class Room {
   }
 
   fetch(request: Request) {
-    const ticket: Ticket = JSON.parse(request.headers.get("X-Route")!)
+    const ticket: Ticket & { previous?: string } = JSON.parse(request.headers.get("X-Route")!)
     const { role, jti, exp, generation } = ticket
     if (exp <= now()) return deny(401, "EXPIRED")
     const { desktop, desk, phones } = this.live()
@@ -193,10 +196,10 @@ export class Room {
         if (phone.role !== key) continue
         if (key !== "device") return deny(409)
         if (phone.route_id !== jti) continue
-        // Only a verified reconnect to the same active slot can retire a
-        // silent channel. Keep pairing, activation and live sessions exclusive.
-        if (!desk.revision || phone.second === undefined || now() - phone.second < DEVICE_IDLE_SECONDS)
-          return deny(409)
+        // Only the holder of both the verified ticket and this socket's READY
+        // channel can hand off immediately. Every replacement rotates the channel.
+        if (!desk.revision || (ticket.previous !== phone.channel &&
+            (phone.second === undefined || now() - phone.second < DEVICE_IDLE_SECONDS))) return deny(409)
         this.depart(peer, "CLOSED")
       }
       const channel = hex(crypto.getRandomValues(new Uint8Array(16)))

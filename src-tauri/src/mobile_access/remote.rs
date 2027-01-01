@@ -985,7 +985,7 @@ impl Desk {
                 Some(hello)
             };
             let meta = DesktopMeta {
-                alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(),
+                alerts: None, alert_titles: Default::default(), alert_bodies: Default::default(), alert_targets: Default::default(),
                 desktop_version: env!("CARGO_PKG_VERSION").into(),
                 protocol_major: PROTOCOL_MAJOR,
                 protocol_minor: 0,
@@ -1390,6 +1390,10 @@ async fn maintain_remote(
     }
 }
 
+// At most 24 binary frames per second against the relay's 32-frame fixed bucket.
+// Schedule from completion so a slow write never creates a catch-up burst.
+const FRAME_GAP: Duration = Duration::from_millis(42);
+
 // A single writer serializes control ACKs and TLS records. Never hold the Hub
 // lock over network I/O or while waiting for human approval.
 pub(super) async fn drive(
@@ -1403,7 +1407,7 @@ pub(super) async fn drive(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut missed = 0;
     let mut incoming: Option<axum::body::Bytes> = None;
-    let mut sent = std::collections::VecDeque::new();
+    let mut next_frame = tokio::time::Instant::now();
     loop {
         let (mut batch, calls, unlinks) = {
             let mut hub = service.0.lock().map_err(|_| OFFLINE)?;
@@ -1437,11 +1441,7 @@ pub(super) async fn drive(
             protected.extend(call.append_reply(service, epoch, generation, &mut batch).await?);
         }
         for (index, bytes) in batch.into_iter().enumerate() {
-            // One maximum-size page spans more than the Room's 32 frames/s.
-            if sent.len() == 32 {
-                let oldest: tokio::time::Instant = sent.pop_front().unwrap();
-                tokio::time::sleep_until(oldest + Duration::from_secs(1)).await;
-            }
+            tokio::time::sleep_until(next_frame).await;
             {
                 let hub = service.0.lock().map_err(|_| OFFLINE)?;
                 if hub.epoch != epoch {
@@ -1462,7 +1462,6 @@ pub(super) async fn drive(
                     continue;
                 }
             }
-            sent.push_back(tokio::time::Instant::now());
             tokio::time::timeout(
                 Duration::from_secs(8),
                 socket.send(Ws::Binary(bytes.into())),
@@ -1470,6 +1469,7 @@ pub(super) async fn drive(
             .await
             .map_err(|_| OFFLINE)?
             .map_err(|_| OFFLINE)?;
+            next_frame = tokio::time::Instant::now() + FRAME_GAP;
         }
         tokio::select! {
             _=tick.tick()=>{},

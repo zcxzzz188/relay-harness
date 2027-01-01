@@ -89,7 +89,7 @@ pub fn format_bytes_human(bytes: u64) -> String {
 }
 
 pub fn done_bundles_dir() -> PathBuf {
-    config::resolve_data_dir().join("logs").join("done_bundles")
+    config::cache_dir().join("done_bundles")
 }
 
 /// Prepare DONE email attachments from an ordered list of raw paths using production thresholds

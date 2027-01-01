@@ -1,4 +1,4 @@
-export type ExecutionMode = "Serial" | "Parallel" | "Collab" | "Loop";
+export type ExecutionMode = "Serial" | "Parallel" | "Collab" | "Loop" | "Custom";
 export type AgentKind = "Gemini" | "Gpt" | "DeepSeek";
 export type DispatchTarget = "Auto" | AgentKind;
 export type ChatSender = "Me" | "Muse" | "Gemini" | "Gpt" | "DeepSeek";
@@ -18,7 +18,8 @@ export type EffortLevel = "Ultra" | "Max" | "XHigh" | "High" | "Medium" | "Low";
 
 export type StepRole = "execute" | "review";
 export type ModelChoice = { model?: string | null; effort?: string | null };
-export type RoleChoices = Record<StepRole, ModelChoice & { agent: AgentKind }>;
+export type StepChoice = ModelChoice & { agent: AgentKind };
+export type RoleChoices = Record<StepRole, StepChoice>;
 
 export interface TaskStep {
   role?: StepRole;
@@ -98,7 +99,32 @@ export interface PendingApproval {
   detail: string;
 }
 
+export interface ContextUsageSnapshot {
+  agent: AgentKind;
+  model?: string;
+  native_session_id?: string;
+  isolated: boolean;
+  accuracy: "ExactOfficial" | "UsageOnlyNoLimit" | "EstimatedOfficial" | "EstimatedLocal" | "Unknown";
+  used_tokens?: number;
+  limit_tokens?: number;
+  source: "codex_app_server" | "codex_rollout" | "agy_acp_usage_update" | "prompt_events" | "conversation_text" | "unavailable";
+  compacted?: boolean;
+  reason_code?: string;
+  stale_from_previous_turn?: boolean;
+  updated_at: string;
+  breakdown?: {
+    input_tokens?: number;
+    cached_input_tokens?: number;
+    cache_write_input_tokens?: number;
+    output_tokens?: number;
+    reasoning_tokens?: number;
+    reference_total_tokens?: number;
+    reference_label?: string;
+  };
+}
+
 export interface LiveStepRun {
+  context_usage?: ContextUsageSnapshot;
   turn_meta?: ChatMessage["turn_meta"];
   target?: { id: string; revision: string; expected: number; live_key: string };
   run_id: string;
@@ -147,9 +173,10 @@ export interface TaskRecord {
 
 export interface ChatMessage {
   turn_meta?: {
+    context_usage?: ContextUsageSnapshot;
     loop_attempt?: { batch_id: string; round: number; max_rounds: number; phase_attempt_id: number };
     superseded?: boolean;
-    step: number; role: StepRole; requested: string; mapped?: string | null;
+    step: number; total_steps?: number; role: StepRole; requested: string; mapped?: string | null;
     group?: string; mode?: ExecutionMode; status?: "completed" | "failed" | "paused" | "stopped" | "running";
     model?: string; reported_model?: string; reported_effort?: string;
     review?: { verdict: string; reason: string; independence: string };
@@ -183,6 +210,7 @@ export interface ActiveLoop {
 }
 
 export interface Session {
+  context_usage?: Partial<Record<AgentKind, ContextUsageSnapshot>>;
   active_loop?: ActiveLoop;
   search_aliases?: string[];
   id: string;
@@ -193,6 +221,7 @@ export interface Session {
   message_edits: number;
   last_execution?: string | null;
   running_count: number;
+  review_status?: string;
   route_key?: string;
   queued_count?: number;
   project_id?: string | null;
@@ -255,6 +284,7 @@ export interface SendMessageResult {
 }
 
 export interface AppSnapshot {
+  context_meter?: boolean;
   chat_options?: boolean;
   tasks: TaskRecord[];
   sessions: Session[];

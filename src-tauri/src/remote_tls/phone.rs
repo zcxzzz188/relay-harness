@@ -559,6 +559,18 @@ fn step(op: i32, b: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_harness_mobile_AlertJob_clientHello(
+    env: jni::JNIEnv,
+    _: jni::objects::JObject,
+) -> jni::sys::jstring {
+    serde_json::to_string(&ClientHello::current())
+        .ok()
+        .and_then(|hello| env.new_string(hello).ok())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_harness_mobile_RemotePair_step(
     env: jni::JNIEnv,
     _: jni::objects::JObject,

@@ -22,6 +22,24 @@ internal fun remoteReplySeconds(operation: Int, task: String?): Long = when {
     else -> 12L
 }
 
+// The previous channel is scoped to one signed route and WSS endpoint.
+internal class RelayHandoff {
+    private var endpoint: okhttp3.HttpUrl? = null
+    private var ticket: String? = null
+    private var previous: String? = null
+
+    fun remember(request: Request, route: String, channel: String) {
+        endpoint = request.url
+        ticket = route
+        previous = channel
+    }
+
+    fun upgrade(request: Request, route: String): Request {
+        if (request.url != endpoint || route != ticket) return request
+        return request.newBuilder().header("Relay-Previous-Channel", requireNotNull(previous)).build()
+    }
+}
+
 // Callbacks enqueue ciphertext only. The plugin's single worker owns the JNI
 // session and both storage barriers, even when a socket callback races onStop.
 @Keep
@@ -44,6 +62,15 @@ internal class RemotePair @JvmOverloads constructor(
     private val released = AtomicBoolean(false)
     @Volatile private var stage = "relay_connect"
 
+    @Volatile private var switchingNetwork = false
+    var channel: String? = null
+        private set
+
+    fun networkChanged() {
+        switchingNetwork = true
+        closeGracefully()
+    }
+
     private var client: OkHttpClient? = null
     val available get() = stopped == null && !closing && socket != null
 
@@ -54,7 +81,7 @@ internal class RemotePair @JvmOverloads constructor(
             cancel()
         } else {
             closeGracefully()
-            if (!released.get() && socket != null && gracefulWaitMs > 0) {
+            if (!switchingNetwork && !released.get() && socket != null && gracefulWaitMs > 0) {
                 try {
                     closedLatch.await(gracefulWaitMs, TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
@@ -255,6 +282,11 @@ internal class RemotePair @JvmOverloads constructor(
                     live()
                     if (data.isEmpty()) throw LinkError(if (waiting) "verify_later" else "interrupted")
                     reply = runStep(4, data)
+                    // Keep the authenticated WSS READY channel in memory only.
+                    if (channel == null && data.size == 24 && data[0].toInt() == 2 && data[1].toInt() == 3 &&
+                        ByteBuffer.wrap(data, 18, 4).int == 2 && data[22] == 123.toByte() && data[23] == 125.toByte()) {
+                        channel = data.toByteString(2, 16).hex()
+                    }
                     break
                 }
             }
