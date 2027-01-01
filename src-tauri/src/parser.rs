@@ -854,6 +854,11 @@ pub fn parse_dispatch_body(
         if let Some(field) = active_field {
             let trimmed = line.trim();
             match field {
+                // Legacy DISPATCH tables can start directly after 执行方式.
+                "执行方式" if strip_step_number_prefix(trimmed).is_some() => {
+                    active_field = Some("步骤");
+                    push_step(&mut raw_steps, trimmed)?;
+                }
                 "步骤" => push_step(&mut raw_steps, trimmed)?,
                 "任务" => append_text(&mut description, trimmed),
                 "要求" => append_text(&mut requirements, trimmed),

@@ -250,6 +250,7 @@ impl MailDispatchCoordinator {
     }
 
     pub(crate) fn local(route: RoutedDispatchEmail, prior: Option<&Draft>, states: &[MailState], mode: SemanticMode) -> Interpretation {
+        let protocol = matches!(route, RoutedDispatchEmail::Protocol(_));
         let mail = match route {
             RoutedDispatchEmail::FastControl { task, mail } if prior.is_none() => {
                 return Interpretation {
@@ -263,7 +264,7 @@ impl MailDispatchCoordinator {
                     outcome: Outcome::Notify(None),
                 }
             }
-            RoutedDispatchEmail::Incoming(mail) | RoutedDispatchEmail::FastControl { mail, .. } => {
+            RoutedDispatchEmail::Protocol(mail) | RoutedDispatchEmail::Incoming(mail) | RoutedDispatchEmail::FastControl { mail, .. } => {
                 mail
             }
         };
@@ -274,6 +275,24 @@ impl MailDispatchCoordinator {
             if let Some(d) = mode_line::parse(&mail, prior) {
                 return Interpretation { cancel: false, outcome: Outcome::Work(d) };
             }
+        }
+        if protocol {
+            let draft = match parser::parse_dispatch_body(
+                &mail.raw_body, Some(&mail.task_id), mail.reply_to.as_deref(), &mail.email_id,
+            ) {
+                Ok(mut task) => {
+                    task.raw_attachments = mail.raw_attachments.clone();
+                    Draft::explicit(mail, task)
+                }
+                Err(error) => {
+                    let mut d = Draft::unresolved(mail);
+                    d.request.task.task_id = d.source.task_id.clone();
+                    d.source.error = error;
+                    d.pending_slot = Some(Slot::Retry);
+                    d
+                }
+            };
+            return Interpretation { cancel: false, outcome: Outcome::Work(draft) };
         }
         if mode == SemanticMode::Online && prior.is_some() && matches!(mail.raw_body.trim().trim_end_matches('。'), "撤回" | "撤回待补稿" | "撤回原稿" | "取消待补稿") {
             return Interpretation { cancel: true, outcome: Outcome::Notify(None) };

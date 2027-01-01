@@ -3445,9 +3445,7 @@ impl AppController {
                 let mode = dispatch_fallback::SemanticMode::select(router::get_llm_parser_fallback_enabled());
                 let (cfg, skip_ids) = {
                     let g = controller.inner.lock().unwrap();
-                    let mut filter = g.filter();
-                    filter.technical.clear();
-                    (g.config.clone(), filter)
+                    (g.config.clone(), g.inbox_filter(mode))
                 };
 
                 let interval_secs = cfg.poll_interval_secs.max(5);

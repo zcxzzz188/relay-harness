@@ -72,11 +72,13 @@ pub enum ParsedDispatchEmail {
 pub enum RoutedDispatchEmail {
     Ignored { message_id: Option<String>, record_message_id: bool },
     FastControl { task: DispatchTask, mail: FailedDispatchEmail },
+    Protocol(FailedDispatchEmail),
     Incoming(FailedDispatchEmail),
 }
 
 #[derive(Clone,Default)]
 pub(crate) struct PollFilter {
+    pub rules_only: bool,
     pub baseline: Option<crate::config::MailBaseline>,
     pub done_ids: HashSet<String>,
     pub processed:HashSet<String>,
@@ -126,6 +128,8 @@ impl PollFilter {
             return Ok(());
         }
         match route_email(&parsed,&key,mid) {
+            RoutedDispatchEmail::Incoming(mail) if self.rules_only =>
+                out.emails.push(RoutedDispatchEmail::Protocol(mail)),
             RoutedDispatchEmail::Ignored{message_id,record_message_id}=>{
                 out.newly_seen_ids.push(key);
                 if record_message_id {out.newly_seen_ids.extend(message_id)}
@@ -148,7 +152,7 @@ pub struct IncompleteUid {
 impl RoutedDispatchEmail {
     pub(crate) fn source(&self) -> Option<&FailedDispatchEmail> {
         match self {
-            Self::Incoming(m) | Self::FastControl { mail: m, .. } => Some(m),
+            Self::Protocol(m) | Self::Incoming(m) | Self::FastControl { mail: m, .. } => Some(m),
             Self::Ignored { .. } => None,
         }
     }

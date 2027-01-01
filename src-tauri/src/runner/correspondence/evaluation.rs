@@ -1500,6 +1500,62 @@ async fn m1_receipts_survive_redispatch_and_reload() {
 
 
 #[tokio::test]
+async fn disabled_inbox_dispatch_uses_protocol_without_hold_or_alert() {
+    let mut g = m2_established();
+    let mut out = m2_inbox(&[]);
+    let body = "任务：只回复收到，不改文件\r\n准入：GPT\r\n返回文件：无";
+    let raw = format!("From: owner@example.org\r\nSubject: [HARNESS] T522 DISPATCH\r\nMessage-ID: <exact>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}");
+    g.inbox_filter(SemanticMode::Disabled).accept(8, 1, raw.as_bytes(), &mut out).unwrap();
+    assert!(matches!(out.emails.as_slice(), [Route::Protocol(_)]));
+    let counts = m2_poll(&mut g, out, false, false).await;
+    assert!(g.persisted.deferred_mail.is_empty(), "{:?}", g.persisted.mail_notices);
+    assert_eq!(counts, (1, 0, 0));
+    assert_eq!(g.persisted.tasks.len(), 1);
+    assert!(crate::mobile_access::tasks::task_alerts(&g, usize::MAX).is_empty());
+    let queued = mail_recovery::pending(&g.persisted.tasks[0]).unwrap().clone();
+    let (claimed, _) = mail_recovery::claim(&mut g.persisted, &queued, round_trip).unwrap().unwrap();
+    assert_eq!(g.persisted.tasks[0].status, TaskStatus::Running);
+    let task = &claimed.task;
+    assert_eq!(task.task_id, "T522");
+    assert_eq!(task.steps.len(), 1);
+    assert_eq!(task.steps[0].instruction, "只回复收到，不改文件");
+    assert_eq!(task.reply_to, "owner@example.org");
+    assert!(g.persisted.processed_email_ids.contains("<exact>"));
+    assert!(g.pending_mail.is_empty() && g.notice_view().mail_notices.is_empty());
+    assert!(crate::mobile_access::tasks::task_alerts(&g, usize::MAX).is_empty());
+    println!("{} {:?}, steps={}, deferred={} notices={} alerts={}", task.task_id,
+        g.persisted.tasks[0].status, task.steps.len(), g.persisted.deferred_mail.len(),
+        g.notice_view().mail_notices.len(), crate::mobile_access::tasks::task_alerts(&g, usize::MAX).len());
+}
+
+#[test]
+fn online_inbox_keeps_existing_dispatch_route() {
+    let g = m2_established();
+    let mut out = m2_inbox(&[]);
+    let raw = "Subject: [HARNESS] T522 DISPATCH\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n任务：只回复收到，不改文件";
+    g.inbox_filter(SemanticMode::Online).accept(8, 1, raw.as_bytes(), &mut out).unwrap();
+    assert!(matches!(out.emails.as_slice(), [Route::Incoming(_)]));
+}
+
+#[tokio::test]
+async fn disabled_inbox_ignores_other_subjects_without_hold_or_alert() {
+    let mut g = m2_established();
+    let mut out = m2_inbox(&[]);
+    for (i, subject) in ["普通邮件", "Re: [HARNESS] T522 DISPATCH", "[HARNESS] T522 dispatch",
+        "[HARNESS]  T522 DISPATCH", "[HARNESS] T522 DISPATCH extra", "[HARNESS] T522 DONE"]
+        .iter().enumerate() {
+        let raw = format!("Subject: {subject}\r\nMessage-ID: <other{i}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n步骤：1. GPT：只回复收到");
+        g.inbox_filter(SemanticMode::Disabled).accept(8, i as u32 + 1, raw.as_bytes(), &mut out).unwrap();
+    }
+    assert!(out.emails.is_empty() && out.warnings.is_empty());
+    assert_eq!(m2_poll(&mut g, out, false, false).await, (0, 0, 0));
+    assert!(g.persisted.tasks.is_empty() && g.persisted.sessions.is_empty());
+    assert!(g.persisted.deferred_mail.is_empty() && g.pending_mail.is_empty());
+    assert!(g.notice_view().mail_notices.is_empty());
+    assert!(crate::mobile_access::tasks::task_alerts(&g, usize::MAX).is_empty());
+}
+
+#[tokio::test]
 async fn t518_dispatch_only_and_legacy_numbered_table() {
     for online in [false, true] {
         let mut g = m2_established();
@@ -1508,7 +1564,7 @@ async fn t518_dispatch_only_and_legacy_numbered_table() {
             "广告", "个人邮件", "Re: [HARNESS] T9 DISPATCH", "[HARNESS] T9 TAKEOVER DISPATCH",
             "[HARNESS] T9 DISPATCH extra", "[HARNESS]T9 DISPATCH"].iter().enumerate() {
             let raw = format!("Subject: {subject}\r\nMessage-ID: <x{i}>\r\nContent-Transfer-Encoding: base64\r\n\r\n!!!");
-            g.filter().accept(8, i as u32 + 1, raw.as_bytes(), &mut out).unwrap();
+            g.inbox_filter(SemanticMode::select(online)).accept(8, i as u32 + 1, raw.as_bytes(), &mut out).unwrap();
         }
         assert!(out.emails.is_empty() && out.newly_seen_ids.is_empty() && out.warnings.is_empty());
         assert_eq!(m2_poll(&mut g, out, online, false).await, (0,0,0));
@@ -1519,7 +1575,7 @@ async fn t518_dispatch_only_and_legacy_numbered_table() {
         let mut g = m2_established();
         let mut out = m2_inbox(&[]);
         let raw = format!("Subject: [HARNESS] T518 DISPATCH\r\nMessage-ID: <original>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n任务编号：T518\n\n准入：GPT、Gemini\n\n执行方式：{execution}\n\n1. GPT：检查，模型：gpt-6.3-astra，推理强度：xhigh\n2. Gemini：复核，模型：gemini-4-neon，推理强度：xhigh\n\n要求：核对\n返回文件：无");
-        g.filter().accept(8, 1, raw.as_bytes(), &mut out).unwrap();
+        g.inbox_filter(SemanticMode::Disabled).accept(8, 1, raw.as_bytes(), &mut out).unwrap();
         let source = out.emails[0].source().unwrap().clone();
         let mut held = m2_established();
         held.hold(&source, &source.email_id, DeferredOffline, "语义关闭期间未执行", round_trip).unwrap();
@@ -1527,26 +1583,83 @@ async fn t518_dispatch_only_and_legacy_numbered_table() {
         assert_eq!(m2_poll(&mut held, out.clone(), false, false).await,(0,0,0));
         assert_eq!(m2_poll(&mut g, out, false, false).await, (1,0,0));
         assert_eq!(g.persisted.tasks[0].task_id, "T518");
+        assert_eq!(mail_recovery::pending(&g.persisted.tasks[0]).unwrap().task.steps.len(), 2);
         assert_eq!(g.persisted.tasks[0].mode == ExecutionMode::Parallel, execution == "并发");
         let mut replay = m2_inbox(&[]);
-        g.filter().accept(8, 42, raw.as_bytes(), &mut replay).unwrap();
+        g.inbox_filter(SemanticMode::Disabled).accept(8, 42, raw.as_bytes(), &mut replay).unwrap();
         assert_eq!(m2_poll(&mut g, replay, false, false).await, (0,0,0));
     }
+}
+
+fn t518_invalid_dispatches(g: &SharedInner) -> mail::PollOutcome {
+    let mut out = m2_inbox(&[]);
+    for (uid, text) in [(244, "两步骤（执行 + 独立审查）"), (246, "单步骤只读评估")] {
+        let raw = format!("Subject: [HARNESS] T{uid} DISPATCH\r\nMessage-ID: <t{uid}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n执行方式：{text}\n步骤：\n1. GPT：核对");
+        g.inbox_filter(SemanticMode::Disabled).accept(8, uid, raw.as_bytes(), &mut out).unwrap();
+    }
+    assert_eq!(out.emails.len(), 2);
+    out
 }
 
 #[tokio::test]
 async fn t518_rebuild_old_errors_without_reporting_them_as_new() {
     let mut g = m2_established();
-    let mut out = m2_inbox(&[]);
-    for (uid, text) in [(244,"两步骤（执行 + 独立审查）"), (246,"单步骤只读评估")] {
-        let raw = format!("Subject: [HARNESS] T{uid} DISPATCH\r\nMessage-ID: <t{uid}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n执行方式：{text}\n步骤：\n1. GPT：核对");
-        g.filter().accept(8,uid,raw.as_bytes(),&mut out).unwrap();
-    }
+    let out = t518_invalid_dispatches(&g);
     assert_eq!(m2_poll(&mut g,out.clone(),false,false).await,(0,2,0));
+    let notice = g.persisted.mail_notices.iter().find(|n| n.chain_key == "<t244>").unwrap();
+    assert_eq!(notice.task_label, "T244");
+    let session = g.persisted.sessions.iter().find(|s| s.id == notice.session_id).unwrap();
+    assert_eq!(session.title, "T244 · 待补邮件");
+    assert!(notice.summary.ends_with("请排除上述问题后重新发送 DISPATCH。"));
     let mut restart = SharedInner { persisted:g.persisted, ..Default::default() };
     assert_eq!(m2_poll(&mut restart,out,false,false).await,(0,0,0));
     assert_eq!(restart.pending_mail.len(),2);
     assert!(restart.persisted.tasks.is_empty());
+}
+
+#[tokio::test]
+async fn t518_upgrade_v2_2_27_keeps_pending_sessions_and_alert_tokens() {
+    let mut old = m2_established();
+    for uid in [244, 246] {
+        let id = format!("<t{uid}>");
+        let summary = format!("待补邮件 · 本次请求尚未执行 · [HARNESS] T{uid} DISPATCH\nDISPATCH 校验失败：执行方式应为串行或并发\n请回复原邮件补齐上述信息，或回复“撤回待补稿”。");
+        let n = mail_notice(&old, &id, &id, format!("T{uid}"), MailNoticeKind::Clarify, summary);
+        old.persisted.store_notice(&n);
+    }
+    let alerts = |g: &SharedInner| crate::mobile_access::tasks::task_alerts(g, usize::MAX)
+        .into_iter().map(|a| (a.id, a.token)).collect::<HashMap<_, _>>();
+    let before = alerts(&old);
+    assert_eq!(before.len(), 2);
+    let mut g = reboot(&old);
+    let out = t518_invalid_dispatches(&g);
+    assert_eq!(m2_poll(&mut g, out, false, false).await, (0, 0, 0));
+    assert_eq!(g.pending_mail.len(), 2);
+    assert!(g.persisted.tasks.is_empty());
+    assert_eq!(g.persisted.sessions.len(), 2);
+    assert_eq!(json!(g.persisted.mail_notices), json!(old.persisted.mail_notices));
+    assert_eq!(alerts(&g), before);
+    for p in &g.pending_mail {
+        let d = &p.draft;
+        assert_eq!(d.request.task.task_id, d.source.task_id);
+        let title = format!("{} · 待补邮件", d.source.task_id);
+        let session = g.persisted.sessions.iter().find(|s| s.title == title).unwrap();
+        assert_eq!(session.messages.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn t518_changed_error_and_new_chain_are_still_reported() {
+    let mut old = m2_established();
+    let summary = "待补邮件 · 本次请求尚未执行 · [HARNESS] T244 DISPATCH\nDISPATCH 校验失败：步骤字段不能为空\n请回复原邮件补齐上述信息，或回复“撤回待补稿”。";
+    let n = mail_notice(&old, "<t244>", "<t244>", "T244".into(), MailNoticeKind::Clarify, summary.into());
+    old.persisted.store_notice(&n);
+    let mut g = reboot(&old);
+    let out = t518_invalid_dispatches(&g);
+    assert_eq!(m2_poll(&mut g, out, false, false).await, (0, 2, 0));
+    assert_eq!(g.persisted.mail_notices.len(), 2);
+    let changed = g.persisted.mail_notices.iter().find(|v| v.chain_key == n.chain_key).unwrap();
+    assert_eq!(changed.session_id, n.session_id);
+    assert_ne!(changed.token, n.token);
 }
 
 #[test]

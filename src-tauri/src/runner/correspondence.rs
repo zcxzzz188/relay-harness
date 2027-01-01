@@ -133,7 +133,7 @@ impl SharedInner {
         let mut routes = Vec::new();
         for mut route in std::mem::take(&mut out.emails) {
             let m = match &mut route {
-                Route::Incoming(m) | Route::FastControl { mail:m, .. } => m,
+                Route::Protocol(m) | Route::Incoming(m) | Route::FastControl { mail:m, .. } => m,
                 _ => continue,
             };
             let old = self.persisted.deferred_mail.get(&m.email_id);
@@ -237,6 +237,13 @@ impl SharedInner {
                 && p.draft.pending_slot == Some(Slot::Retry)
         })
     }
+    pub(super) fn inbox_filter(&self, mode: SemanticMode) -> mail::PollFilter {
+        let mut filter = self.filter();
+        filter.rules_only = mode == SemanticMode::Disabled;
+        filter.technical.clear();
+        filter
+    }
+
     pub(super) fn filter(&self) -> mail::PollFilter {
         let mut done_ids = HashSet::new();
         for r in &self.persisted.tasks {
@@ -245,6 +252,7 @@ impl SharedInner {
         }
         done_ids.extend(self.persisted.sent_done_tasks.values().filter_map(|v|v.message_id.clone()));
         mail::PollFilter {
+            rules_only: false,
             baseline: self.persisted.mail_baseline.clone(),
             done_ids,
             processed: self.persisted.processed_email_ids.clone(),
@@ -1166,7 +1174,18 @@ fn defer(
         _ => "请回复原邮件补齐上述信息，或回复“撤回待补稿”。",
     };
     let summary = format!("待补邮件 · 本次请求尚未执行 · {}\n{error}\n{action}", d.source.subject);
-    let n = mail_notice(g, &d.chain_key, &d.source.email_id, label, kind, summary);
+    // Rebuilding the original mail can change v2.2.27's reply hint to Retry.
+    // Keep the existing notice and its alert token when the error is unchanged.
+    let previous = if slot == Slot::Retry && d.chain_key == d.source.email_id && kind == MailNoticeKind::Clarify {
+        g.persisted.mail_notices.iter().find(|n| {
+            n.chain_key == d.chain_key && n.kind == kind && n.summary.lines().nth(1) == Some(error.as_str())
+        })
+    } else {
+        None
+    };
+    let n = previous.cloned().unwrap_or_else(|| {
+        mail_notice(g, &d.chain_key, &d.source.email_id, label, kind, summary)
+    });
     g.pending(d.clone(), None);
     g.ephemeral_mail_notices.retain(|old| old.chain_key != n.chain_key);
     if let Some(save) = save {
