@@ -108,6 +108,7 @@ pub(crate) struct TakeoverRequest {
 pub(crate) struct MailExecutionRequest {
     pub sender: String,
     pub title: Option<String>,
+    pub unnumbered: bool,
     pub max_rounds: Option<u8>,
     pub action: MailBusinessAction,
     pub task: DispatchTask,
@@ -165,6 +166,7 @@ impl Draft {
         let request = MailExecutionRequest {
             sender: source.sender.clone(),
             title: None,
+            unnumbered: crate::mail::unnumbered_dispatch(&source.subject),
             max_rounds: None,
             task,
             action,

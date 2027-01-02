@@ -879,24 +879,25 @@ async fn refresh_usage(ctx: Context, provider: String) {
                 .unwrap()
                 .remote_refreshes
                 .push(provider.clone());
-            return true;
+            return None;
         }
         if provider == "usage:gemini" {
-            crate::usage::refresh_gemini(true).await.error.is_none()
+            let usage = crate::usage::refresh_gemini(true).await;
+            crate::usage::gemini_failure_reason(&usage).map(str::to_owned)
         } else {
-            store.refresh_usage(true).await.is_ok()
+            store.refresh_usage(true).await.err().map(|_| "无法刷新 Codex 官方用量，请回桌面检查授权或服务状态".to_string())
         }
     };
-    let success = query.await;
+    let failure = query.await;
     let Ok(h) = ctx.service.0.lock() else { return };
     let Ok(mut g) = source.lock() else { return };
     for (key, r) in g.persisted.operations.iter_mut().filter(|(_, r)| pending(r)) {
         if !authorized(&h, key) {
             r.finish("rejected", "设备授权已失效");
-        } else if success {
-            r.finish("done", "已完成查询，请核对各组用量状态");
+        } else if let Some(reason) = &failure {
+            r.finish("rejected", reason);
         } else {
-            r.finish("rejected", "无法刷新官方用量，请回桌面检查授权或服务状态");
+            r.finish("done", "已完成查询，请核对各组用量状态");
         }
     }
     let _ = (h.save)(&g.persisted);

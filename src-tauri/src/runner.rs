@@ -805,7 +805,7 @@ mod overhaul_tests {
         assert!(task.takeover.is_none());
         correspondence::route_steps(&mut task,&[AgentKind::Gpt],&caps).unwrap();
         let before=paused.task.steps.clone();
-        let mut req=dispatch_fallback::MailExecutionRequest{sender:String::new(),title:None,max_rounds:None,action:dispatch_fallback::MailBusinessAction::Followup,task,
+        let mut req=dispatch_fallback::MailExecutionRequest{sender:String::new(),title:None,unnumbered:false,max_rounds:None,action:dispatch_fallback::MailBusinessAction::Followup,task,
             independent_steps:true,chain_seen_ids:vec!["followup".into()],takeover_request:None,fallback_audit:None};
         correspondence::extend_resume(&mut paused,&mut req,&[AgentKind::Gpt,AgentKind::Gemini],&caps, false).unwrap();
         assert_eq!(&paused.task.steps[..2],&before);

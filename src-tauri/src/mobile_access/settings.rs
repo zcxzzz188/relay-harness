@@ -17,6 +17,12 @@ const LAST: &str = "停用后将没有可用账号，请确认影响后再试";
 const SAVE: &str = "无法保存配置，请回桌面核实";
 
 fn usage(data: &Usage, gemini: bool) -> Value {
+    if gemini {
+        if let Some(reason) = crate::usage::gemini_failure_reason(data) {
+            return json!({"checked":data.checked_at,"updated":data.updated_at,
+                "failed":true,"fresh":false,"reason":reason,"windows":[]});
+        }
+    }
     // Group names and diagnostics from provider output are not trusted display text.
     let mut groups = Vec::new();
     let windows: Vec<_> = data
@@ -453,6 +459,36 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "uses the desktop user's Antigravity login to query official Gemini usage"]
+    async fn live_gemini_desktop_and_phone_read_the_same_result() {
+        let slow_codex = crate::usage::CODEX_REFRESH_LOCK.lock().await;
+        let desktop = tokio::time::timeout(std::time::Duration::from_secs(40),
+            crate::usage::refresh_gemini(true)).await.expect("Gemini queued behind Codex");
+        drop(slow_codex);
+        let cached = crate::usage::cached_gemini().unwrap();
+        let view = accounts(&[], "test", Some(&cached));
+        let page: crate::mobile_protocol::TaskPage = serde_json::from_value(json!({"data":view})).unwrap();
+        let phone = &json!(page)["data"]["gemini"];
+        println!("desktop checked={} failure={:?} windows={}", desktop.checked_at,
+            crate::usage::gemini_failure_reason(&desktop), desktop.windows.len());
+        println!("phone={phone}");
+        assert_eq!(phone["checked"], desktop.checked_at);
+        assert_eq!(phone["failed"], desktop.error.is_some());
+        if let Some(reason) = &desktop.error {
+            assert_eq!(phone["reason"], *reason);
+            assert!(desktop.windows.is_empty());
+            assert_eq!(phone["windows"], json!([]));
+            assert_eq!(phone["fresh"], false);
+        } else {
+            assert!(!desktop.windows.is_empty());
+            for (index, window) in desktop.windows.iter().enumerate() {
+                assert_eq!(phone["windows"][index]["used"], json!(window.used_percent));
+                assert_eq!(phone["windows"][index]["remaining"], json!(window.remaining_amount));
+            }
+        }
+    }
+
     #[test]
     fn mobile_settings_only_whitelisted_usage_and_known_models() {
         let f = Fixture::new();
@@ -461,12 +497,18 @@ mod tests {
         let mut u=crate::usage::parse_gemini(&json!({"command":{"data":{"groups":[
             {"name":"private-group","buckets":[{"window":"private-window","remaining_fraction":0.5}]},
             {"name":"Gemini Models","buckets":[{"window":"weekly","disabled":true}]}]}}})).unwrap();
-        u.error = Some("private-error".into());
         let result = accounts(&f.0.configure(None).unwrap(), "device", Some(&u));
         assert_eq!(result["accounts"][0]["usage"]["windows"][1]["used"], 33.0);
         assert_eq!(result["gemini"]["windows"][0]["used"], 50.0);
         assert_eq!(result["gemini"]["windows"][1]["disabled"], true);
+        assert_eq!(result["gemini"]["failed"], false);
+        u.error = Some("private-error".into());
+        let result = accounts(&f.0.configure(None).unwrap(), "device", Some(&u));
         assert_eq!(result["gemini"]["failed"], true);
+        assert_eq!(result["gemini"]["windows"], json!([]));
+        assert_eq!(result["gemini"]["fresh"], false);
+        let page: crate::mobile_protocol::TaskPage = serde_json::from_value(json!({"data":result})).unwrap();
+        assert_eq!(json!(page)["data"]["gemini"]["reason"], "agy 官方用量查询失败，未提供可显示的原因");
         for field in [
             "private",
             "login_command",

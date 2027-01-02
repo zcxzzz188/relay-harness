@@ -667,6 +667,11 @@ pub(super) mod tests {
                 panic!("no DONE for {id}");
             };
             if phase == "workspace" {
+                // The roles lookup searches the working directory before HARNESS_CONFIG_DIR.
+                std::env::set_current_dir(dir).unwrap();
+                let roles = dir.join("agent-roles.json");
+                fs::write(&roles, include_bytes!("../../../agent-roles.json")).unwrap();
+                assert_eq!(crate::router::resolve_roles_json_path(), roles);
                 tauri::async_runtime::block_on(crate::mobile_access::workspace_desktop_roundtrip(c));
             } else if phase == "unified" {
                 tauri::async_runtime::block_on(mobile::unified_tests::exercise(&c,
@@ -853,6 +858,7 @@ pub(super) mod tests {
         }
         let paths = [
             "harness.config.json",
+            "agent-roles.json",
             "harness.state.json",
             "harness.state.lock",
             "logs/T918.log", "done_sent/T918.json",
@@ -901,7 +907,7 @@ pub(super) mod tests {
                 .env("HARNESS_CONFIG_DIR", dir)
                 .status()
                 .unwrap();
-            for path in &paths[usize::from(phase != "workspace")..] {
+            for path in &paths[if phase == "workspace" { 0 } else { 2 }..] {
                 if !status.success() || phase != "accept" {
                     let file = dir.join(path);
                     if file.is_file() {

@@ -1092,7 +1092,11 @@ fn assemble(
         task.task_id = id
     } else if task.task_id.is_empty() && base.is_none() {
         if action == Action::Dispatch {
-            task.task_id = crate::mail::generated_id(&mail.uid_key);
+            task.task_id = if crate::mail::unnumbered_dispatch(&mail.subject) {
+                mail.task_id.clone()
+            } else {
+                crate::mail::generated_id(&mail.uid_key)
+            };
         } else if let Some(id) = envelope {
             task.task_id = id;
         } else if let [only] = states {
@@ -1514,8 +1518,7 @@ pub(super) fn parse_offline_explicit(
     let m = Material::read(&lines, &o);
     if mode == SemanticMode::Disabled {
         if parser::is_harness_subject(&mail.subject) && !crate::mail::done_subject(&mail.subject)
-            && !parser::parse_dispatch_subject(&mail.subject).is_some_and(|id|
-                parser::normalize_reply_subject(&mail.subject) == format!("[HARNESS] {id} DISPATCH"))
+            && !crate::mail::dispatch_subject(parser::normalize_reply_subject(&mail.subject))
         {
             return unavailable("派发主题格式不符");
         }

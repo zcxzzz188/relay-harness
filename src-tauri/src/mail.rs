@@ -86,8 +86,13 @@ pub(crate) struct PollFilter {
     pub technical:HashSet<String>,
     pub in_flight:HashSet<String>,
 }
+pub(crate) fn unnumbered_dispatch(subject: &str) -> bool {
+    subject.trim() == "[HARNESS] DISPATCH"
+}
+
 pub(crate) fn dispatch_subject(subject: &str) -> bool {
-    parse_dispatch_subject(subject).is_some_and(|id| subject.trim() == format!("[HARNESS] {id} DISPATCH"))
+    unnumbered_dispatch(subject)
+        || parse_dispatch_subject(subject).is_some_and(|id| subject.trim() == format!("[HARNESS] {id} DISPATCH"))
 }
 
 fn dispatch_headers(raw: &[u8]) -> Result<bool,String> {
@@ -182,7 +187,7 @@ impl PollOutcome {
     }
 }
 
-/// Poll Gmail inbox via IMAPS (imap.gmail.com:993) for unprocessed `[HARNESS] <id> DISPATCH` emails.
+/// Poll Gmail inbox via IMAPS for unprocessed DISPATCH emails with or without a task ID.
 pub type PollProgress = Arc<dyn Fn(&str) + Send + Sync>;
 const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const IMAP_POLL_TIMEOUT: Duration = Duration::from_secs(90);
@@ -534,7 +539,7 @@ fn parse_dispatch_parsed_mail(
     let done = done_subject(&subject);
     let uncertain_origin = (!reply && done) || (!linked && parsed.headers.get_first_value("Auto-Submitted")
         .is_some_and(|v| !v.trim().eq_ignore_ascii_case("no")));
-    let selected = if interpret {
+    let selected = if interpret || unnumbered_dispatch(&subject) {
         Some(canonical.unwrap_or_else(||generated_id(uid_key)))
     }else{canonical};
     let Some(subject_task_id)=selected else {

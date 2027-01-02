@@ -189,11 +189,11 @@ fn browse_projects(raw: &str) -> Result<Value, String> {
 }
 
 fn usage_result(pool:Result<(),String>, gemini:&crate::usage::Usage) -> Result<Value,String> {
-    match (pool.is_err(), gemini.error.is_some()) {
-        (false,false) => Ok(Value::Null),
-        (true,false) => Err("Codex 官方用量同步失败".into()),
-        (false,true) => Err("Gemini 官方用量同步失败".into()),
-        (true,true) => Err("Codex 和 Gemini 官方用量同步失败".into()),
+    match (pool.is_err(), crate::usage::gemini_failure_reason(gemini)) {
+        (false, None) => Ok(Value::Null),
+        (true, None) => Err("Codex 官方用量同步失败".into()),
+        (false, Some(reason)) => Err(format!("Gemini 官方用量同步失败。{reason}")),
+        (true, Some(reason)) => Err(format!("Codex 和 Gemini 官方用量同步失败。Gemini 提示「{reason}」")),
     }
 }
 
@@ -204,7 +204,9 @@ fn phone_models(payload:&mut ModelSettingsPayload) {
 
 const MASK: &str = "••••••••";
 fn protect(cfg: &mut AppConfig) {
-    cfg.deepseek_api_key.clear();
+    if !cfg.deepseek_api_key.is_empty() {
+        cfg.deepseek_api_key = MASK.into();
+    }
     if !cfg.gmail_app_password.is_empty() {
         cfg.gmail_app_password = MASK.into();
     }
@@ -213,20 +215,18 @@ fn preserve(cfg: &mut AppConfig, old: &AppConfig) {
     if cfg.gmail_app_password == MASK {
         cfg.gmail_app_password.clone_from(&old.gmail_app_password)
     }
-    cfg.deepseek_api_key.clone_from(&old.deepseek_api_key);
+    if cfg.deepseek_api_key == MASK {
+        cfg.deepseek_api_key.clone_from(&old.deepseek_api_key);
+    }
 }
 
 fn merge_config(mut config: AppConfig, old: &AppConfig, fields: Option<Vec<String>>) -> Result<AppConfig, String> {
     preserve(&mut config, old);
-    let Some(fields) = fields else { return Ok(config) };
-    let mut merged = json!(old);
-    let proposed = json!(config);
-    for key in fields {
-        if let Some(value) = proposed.get(&key) {
-            merged[key] = value.clone();
-        }
+    // Earlier phones sent the entire form with a blank placeholder for the hidden key.
+    if fields.is_none() {
+        config.deepseek_api_key.clone_from(&old.deepseek_api_key);
     }
-    serde_json::from_value(merged).map_err(|_| "配置格式错误".into())
+    crate::config::merge_settings(config, old, fields)
 }
 
 fn clean_event(config: &AppConfig, event: &mut ProcessEvent) {
@@ -809,7 +809,7 @@ mod tests {
         let mut edit = old.clone();
         protect(&mut edit);
         assert_eq!(edit.gmail_app_password, MASK);
-        assert!(edit.deepseek_api_key.is_empty());
+        assert_eq!(edit.deepseek_api_key, MASK);
         edit.done_recipients = Some(vec!["a@b.co".into(), "c@d.co".into()]);
         preserve(&mut edit, &old);
         assert_eq!(edit.gmail_app_password, "password");
@@ -817,14 +817,36 @@ mod tests {
         assert_eq!(edit.done_recipients.unwrap().len(), 2);
     }
     #[test]
+    fn mobile_key_is_changed_only_by_explicit_edits() {
+        let old = AppConfig { deepseek_api_key:"original".into(), ..Default::default() };
+        for (input, fields, expected) in [
+            ("", None, "original"),
+            ("", Some(vec!["gmail_account".into()]), "original"),
+            (MASK, Some(vec!["deepseek_api_key".into()]), "original"),
+            ("changed", Some(vec!["deepseek_api_key".into()]), "changed"),
+            ("", Some(vec!["deepseek_api_key".into()]), ""),
+        ] {
+            let edit = AppConfig { deepseek_api_key:input.into(), ..Default::default() };
+            let mut saved = merge_config(edit, &old, fields).unwrap();
+            assert_eq!(saved.deepseek_api_key, expected);
+            protect(&mut saved);
+            assert_eq!(saved.deepseek_api_key, if expected.is_empty() { "" } else { MASK });
+        }
+    }
+
+    #[test]
     fn usage_failure_is_reported_without_provider_details() {
         let mut u=crate::usage::parse_gemini(&json!({"command":{"data":{"groups":[
             {"name":"Gemini","buckets":[{"window":"weekly","remaining_fraction":0.5}]}]}}})).unwrap();
         assert!(usage_result(Ok(()),&u).is_ok());
         assert!(usage_result(Err("private".into()),&u).unwrap_err().contains("Codex"));
         u.error=Some("private".into());
-        assert_eq!(usage_result(Ok(()),&u).unwrap_err(),"Gemini 官方用量同步失败");
-        assert_eq!(usage_result(Err("private".into()),&u).unwrap_err(),"Codex 和 Gemini 官方用量同步失败");
+        let error = usage_result(Ok(()), &u).unwrap_err();
+        assert!(error.starts_with("Gemini 官方用量同步失败") && !error.contains("private"));
+        let both = usage_result(Err("private".into()), &u).unwrap_err();
+        assert!(both.starts_with("Codex 和 Gemini 官方用量同步失败") && !both.contains("private"));
+        u.error = Some("agy 官方用量查询超时（25 秒）".into());
+        assert!(usage_result(Ok(()), &u).unwrap_err().contains("超时（25 秒）"));
     }
 
     #[test]

@@ -236,6 +236,9 @@ pub(super) fn mode(task: &mut DispatchTask, line: &str) -> Result<Option<u8>, St
 }
 
 pub(super) fn title(subject: &str) -> (Option<String>, Option<String>) {
+    if crate::mail::unnumbered_dispatch(subject) {
+        return (None, None);
+    }
     let text = parser::normalize_reply_subject(subject);
     let text = text.strip_prefix("[HARNESS]").unwrap_or(text).trim();
     let first = text.split_whitespace().next().unwrap_or("");
@@ -330,7 +333,7 @@ pub(super) fn parse(m: &Source, prior: Option<&Draft>) -> Option<Draft> {
     task.task_id = body_id
         .map(str::to_owned)
         .or(subject_id)
-        .unwrap_or_else(|| crate::mail::generated_id(&source.uid_key));
+        .unwrap_or_else(|| source.task_id.clone());
     task.session_name = h.value("会话").map(str::to_owned);
     task.project_name = h.value("项目").map(str::to_owned);
     if let Some(v) = h.value("准入") {

@@ -197,10 +197,52 @@ pub(crate) async fn workspace_desktop_roundtrip(controller: crate::runner::AppCo
     let cfg = crate::config::load_config();
     assert_eq!(cfg.poll_interval_secs, 47);
     assert_eq!(cfg.gmail_app_password, "unused");
+    let saved = workspace_value(&mut c, json!({"cmd":"save_settings",
+        "fields":["deepseek_api_key","done_recipients","context_max_messages","context_max_kb","context_quota_percent","permission_mode"],
+        "config":{"deepseek_api_key":"test-secret","done_recipients":["notify@example.invalid"],
+          "context_max_messages":123,"context_max_kb":221,"context_quota_percent":65,"permission_mode":"AskApproval"}})).await;
+    assert_eq!(saved["config"]["deepseek_api_key"], "••••••••");
+    assert!(!saved.to_string().contains("test-secret"));
+    let desktop = app.state::<crate::runner::AppController>();
+    let config = desktop.snapshot().config;
+    assert_eq!(config.deepseek_api_key, "test-secret");
+    assert_eq!(config.context_max_messages, 123);
+    assert_eq!(config.context_max_kb, 221);
+    assert_eq!(config.context_quota_percent, 65);
+    assert_eq!(config.poll_interval_secs, 47);
+    assert_eq!(config.done_recipients.unwrap(), ["notify@example.invalid"]);
+    let changes = crate::models::AppConfig { poll_interval_secs:51, ..Default::default() };
+    desktop.edit_config(|old| crate::config::merge_settings(changes, old,
+        Some(vec!["poll_interval_secs".into(),"permission_mode".into()]))).unwrap();
+    let read = workspace_value(&mut c, json!({"cmd":"get_snapshot"})).await;
+    assert_eq!(read["config"]["poll_interval_secs"], 51);
+    assert_eq!(read["config"]["permission_mode"], "FullControl");
+    assert_eq!(read["config"]["deepseek_api_key"], "••••••••");
+    assert_eq!(read["config"]["gmail_app_password"], "••••••••");
+    assert_eq!(crate::config::load_config().deepseek_api_key, "test-secret");
     let models = workspace_value(&mut c, json!({"cmd":"get_model_settings","refresh":false})).await;
     assert!(models["capabilities"].is_array());
     assert!(models["capabilities"].as_array().unwrap().iter().all(|cap| cap["agent"] != "DeepSeek"));
     assert!(models["selections"].get("DeepSeek").is_none());
+    // A second edit made during the first save must use the returned revision.
+    let original = models["watchdog_enabled"].as_bool().unwrap();
+    let mut gpt = models["selections"]["GPT"].clone();
+    gpt["effort"] = json!(if gpt["effort"] == "medium" { "high" } else { "medium" });
+    let first = workspace_value(&mut c, json!({"cmd":"save_model_settings",
+        "revision":models["revision"],"selections":{"GPT":gpt},"watchdogEnabled":original})).await;
+    let rev = &first["payload"]["revision"];
+    assert_ne!(rev, &models["revision"]);
+    let second = workspace_value(&mut c, json!({"cmd":"save_model_settings",
+        "revision":rev,"selections":{},"watchdogEnabled":!original})).await;
+    let saved = desktop.get_model_settings(false).await;
+    assert_eq!(saved.revision, second["payload"]["revision"]);
+    assert_ne!(saved.watchdog_enabled, original);
+    assert_eq!(saved.selections["GPT"].effort, gpt["effort"]);
+    let result = desktop.save_model_settings(&saved.revision, Default::default(), None, Some(original), None).unwrap();
+    let read = workspace_value(&mut c, json!({"cmd":"get_model_settings","refresh":false})).await;
+    assert_eq!(read["revision"], result.payload.revision);
+    assert_eq!(read["watchdog_enabled"], original);
+    assert_eq!(read["selections"]["GPT"]["effort"], gpt["effort"]);
     let status = workspace_value(&mut c, json!({"cmd":"mobile_access","command":{"action":"status"}})).await;
     assert!(status["can_manage"].is_boolean());
     let snap = workspace_value(&mut c, json!({"cmd":"add_project","path":std::env::temp_dir(),"name":"项目"})).await;

@@ -6,14 +6,14 @@ import { messages, type Connection } from "./connection";
 import { isConnectionLoss, mobileCapabilities, nextConnectionLoss, protocolLabel } from "./protocol";
 import { Icon, PhoneNav, usePhoneBack } from "./ChatChrome";
 import { desktopBridge } from "./workspace";
-import { missingCodexWindows } from "./usageWindows";
+import { geminiUsageFailure, missingCodexWindows } from "./usageWindows";
 import { usageGroupQuotaStatus } from "../quotaWait";
 import { QuotaWindow, quotaGroupLabel } from "../CodexAccountsSettings";
 import { Collapsible } from "../ui/primitives";
 
 type Desktop = NonNullable<Connection["meta"]>;
 type Usage = {
-  checked:number; updated:number|null; fresh:boolean; failed:boolean;
+  checked:number; updated:number|null; fresh:boolean; failed:boolean; reason?:string;
   windows:{group:string;window:string;used:number|null;remaining:number|null;reset:number|null;disabled:boolean}[];
 };
 type Account = {id:string;enabled:boolean;status:string;reset:number|null;usage:Usage|null};
@@ -29,6 +29,10 @@ const call=<T,>(query:Query)=>invoke<Connection & {page?:{data:T}}>("connection"
 
 function UsageBars({data,codex=false}:{data:Usage|null;codex?:boolean}) {
   if(!data)return <p>桌面暂无官方用量，剩余额度未知。正在同步，若持续无数据，请核实登录和网络。</p>;
+  if (!codex && data.failed) return <div className="usage">
+    <p>查询失败，剩余额度未知。{geminiUsageFailure(data)}</p>
+    <small>上次查询 {timestamp(data.checked)}</small>
+  </div>;
   const reported = data.windows ?? [];
   const missing=codex&&!data.failed?missingCodexWindows(reported):[];
   const groups = new Map<string, Usage["windows"]>();
@@ -44,7 +48,7 @@ function UsageBars({data,codex=false}:{data:Usage|null;codex?:boolean}) {
     {!codex&&!reported.length&&<small>官方未返回可用窗口，剩余额度未知</small>}
     {missing.map(message=><small key={message}>{message}</small>)}
     {Array.from(groups, ([group, windows]) => {
-      const info = codex ? null : usageGroupQuotaStatus(reported, group, data.failed);
+      const info = codex ? null : usageGroupQuotaStatus(reported, group, data.failed || !data.fresh);
       return <div key={group} className="usage-group">
         {!codex && <div className="task-line">
           <strong>{quotaGroupLabel(group)}</strong>
@@ -220,20 +224,28 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
         } catch (error) {
           // The usage provider may be unavailable while the desktop is online.
           // Read the overview anyway and let that request confirm connectivity.
-          const reason=error instanceof Error && /^(Codex|Gemini|Codex 和 Gemini) 官方用量同步失败$/.test(error.message)
-            ? error.message : "实时用量查询失败";
-          if(!stale())setUsageWarning(reason+"，下方为桌面已有数据，请稍后重试。");
+          const reason = error instanceof Error ? error.message : "";
+          if(!stale()) {
+            if (reason.includes("Gemini 官方用量同步失败")) setPool(undefined);
+            setUsageWarning(/^(Codex|Gemini|Codex 和 Gemini) 官方用量同步失败/.test(reason)
+              ? reason : "实时用量查询失败，下方仅为桌面已有数据。");
+          }
         } finally {bridge.close()}
         if(stale())return;
       }
       const a=await call<Pool>({operation:current.overview?"overview":"accounts"});
       if(stale())return;
       if(!a.page)return failure(a);
+      setPool(a.page.data);
+      // The overview includes the current Gemini status, also after a manual refresh or recovery.
+      if (a.page.data.gemini) setUsageWarning(prev =>
+        prev.startsWith("Gemini 官方用量同步失败") ? "" :
+        prev.startsWith("Codex 和 Gemini 官方用量同步失败") ? "Codex 官方用量同步失败" : prev);
       const m=current.canManage ? await call<Models>({operation:"models"}) : undefined;
       if(stale())return;
       if(m&&!m.page)return failure(m);
       setWaiting(pending);
-      setPool(a.page.data);setModels(m?.page?.data);
+      setModels(m?.page?.data);
       verified=!write && !key && current.canManage;
       lossStreak.current=0;
       setOnline(true);setLast(new Date().toLocaleTimeString());backoff.current=1;
@@ -292,7 +304,7 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
       <header className="phone-subbar">
         <button className="return-chat" onClick={back} aria-label="返回对话"><Icon name="back"/></button>
         <strong>剩余额度</strong>
-        {online===false ? <span className="phone-conn-pill">离线 · 重连中</span> : last ? <small>更新于 {last}</small> : null}
+        {online===false ? <span className="phone-conn-pill">离线 · 重连中</span> : last ? <small>读取于 {last}</small> : null}
       </header>
     ) : (
       <header><strong>桌面 {meta.instance_id.slice(0,8)}</strong><span className="status">{online?"已连接":online===false?"离线":busy||!notice?"同步中":"等待同步"}</span>
@@ -311,6 +323,7 @@ export function AccountScreen({desktop,setMeta,onExit}:{desktop:Desktop;setMeta:
       </Collapsible>}
       {notice&&<div role="status">{notice}</div>}
       {usageWarning&&<div role="status">{usageWarning}</div>}
+      {pool?.gemini?.failed && <div role="status">Gemini 官方用量同步失败。{geminiUsageFailure(pool.gemini)}</div>}
       {manage&&missing&&scope&&original.current?.key===missing&&<button className="tool-button" disabled={busy||!online}
         onClick={()=>void sync(original.current)}>已核对配置，按原内容和请求键重试</button>}
       {manage&&missing&&!scope&&<button className="tool-button" disabled={busy||!online} onClick={acknowledgeMissing}>已核对配置，停止查询本次回执</button>}

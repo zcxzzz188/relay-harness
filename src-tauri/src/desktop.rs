@@ -134,9 +134,10 @@ fn get_task_logs(controller: State<'_, AppController>, batch: String) -> Result<
 fn save_settings(
     controller: State<'_, AppController>,
     config: AppConfig,
+    fields: Option<Vec<String>>,
 ) -> Result<AppSnapshot, String> {
     controller.require_task_writer()?;
-    controller.update_config(config)
+    controller.edit_config(|old| crate::config::merge_settings(config, old, fields))
 }
 
 #[tauri::command]

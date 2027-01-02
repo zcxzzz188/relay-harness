@@ -130,6 +130,16 @@ impl SharedInner {
         // Only this fetch can prove that the original and its attachments still exist.
         self.blocked_mails.clear();
         self.suppressed_technical_email_ids.clear();
+        // Reserve explicit numbers first, including later messages in this fetch.
+        let mut occupied = HashSet::new();
+        if out.emails.iter().filter_map(Route::source).any(|m| mail::unnumbered_dispatch(&m.subject)) {
+            occupied.extend(self.persisted.tasks.iter().map(|r| r.task_id.to_ascii_uppercase()));
+            occupied.extend(self.persisted.sent_done_tasks.values().map(|r| r.task_id.to_ascii_uppercase()));
+            occupied.extend(self.pending_mail.iter().map(|p| p.draft.request.task.task_id.to_ascii_uppercase()));
+            occupied.extend(out.emails.iter().filter_map(Route::source)
+                .filter_map(|m| crate::parser::parse_dispatch_subject(&m.subject))
+                .map(|id| id.to_ascii_uppercase()));
+        }
         let mut routes = Vec::new();
         for mut route in std::mem::take(&mut out.emails) {
             let m = match &mut route {
@@ -150,15 +160,17 @@ impl SharedInner {
                 self.record_seen_ids(seen, cancel, HashMap::new(), save)?;
                 continue;
             }
+            let mut restored_key = None;
             if let Some(old) = old {
                 if old.account != out.account || old.context_hash != context_hash(m) {
                     out.warnings.push(format!("{} 原信或附件不一致，保持暂留",m.email_id));
                     continue;
                 }
-                let key = old.bound_key.clone();
+                restored_key = Some(old.bound_key.clone());
                 if let Some(uid) = old.aliases.iter().find(|s|s.starts_with("uid:")) {
                     if uid != &m.uid_key && m.email_id != m.uid_key {
-                        if m.task_id == mail::generated_id(&m.uid_key) {
+                        if crate::parser::parse_dispatch_subject(&m.subject).is_none()
+                            && m.task_id == mail::generated_id(&m.uid_key) {
                             m.task_id = mail::generated_id(uid);
                         }
                         m.supplemented_ids.retain(|v| v != uid);
@@ -171,6 +183,15 @@ impl SharedInner {
                     save(&db)?;
                     self.persisted = db;
                 }
+            }
+            if mail::unnumbered_dispatch(&m.subject) {
+                // Keep the M<UIDVALIDITY>-<UID> syntax recognized by replies and titles.
+                // A leading zero cannot consume a future IMAP UID.
+                while !occupied.insert(m.task_id.clone()) {
+                    m.task_id.insert(1, '0');
+                }
+            }
+            if let Some(key) = restored_key {
                 self.block(&key, m.clone());
             }
             routes.push(route);
@@ -714,6 +735,16 @@ fn reserve(
             title.clone_from(display);
             s.title.clone_from(display);
             s.mobile_title = Some(clean_mobile(&g.config, display));
+        } else if req.unnumbered && task.session_name.is_none() {
+            let content = if task.description.trim().is_empty() {
+                task.steps.first().map_or("", |step| step.instruction.as_str())
+            } else {
+                &task.description
+            };
+            let (desktop, mobile) = derive_new_session_titles(&g.config, None, content, &[]);
+            title.clone_from(&desktop);
+            s.title = desktop;
+            s.mobile_title = Some(mobile);
         } else {
             s.mobile_title = Some(dispatch_mobile_title(&g.config, &task, &s.title));
         }
@@ -1368,7 +1399,11 @@ fn accept(
             g.hold(&m, &m.email_id, DeferredOffline, "请直接回复待补原信或另发新单", save)?;
             return Ok(Acceptance::Settled);
         }
-        if let Some(Link::Batch(i,j)) = target {
+        // An explicit new unnumbered dispatch can carry thread headers. Keep
+        // its allocated ID instead of turning it into another batch of the parent.
+        let fresh = req.unnumbered && req.action == Action::Dispatch && independent
+            && task.task_id == d.source.task_id && prior.is_none();
+        if let Some(Link::Batch(i,j)) = target.filter(|_| !fresh) {
             let r = &g.persisted.tasks[i];
             let terminal = matches!(r.status,TaskStatus::Completed | TaskStatus::Interrupted)
                 && r.pending_done.is_none();
@@ -1385,7 +1420,7 @@ fn accept(
                 task.task_id.clone_from(&r.task_id);
                 if independent && terminal { req.action = Action::Dispatch; }
             }
-        } else if d.pending_slot.is_none() && target.is_none() && (reply_subject || has_refs || req.action != Action::Dispatch) {
+        } else if !fresh && d.pending_slot.is_none() && target.is_none() && (reply_subject || has_refs || req.action != Action::Dispatch) {
             let mut candidates = mail_states(g,linked);
             // Mode headers already selected the explicit ID or a fresh UID.
             // Goal text must not add targets to this dispatch.
@@ -1924,6 +1959,7 @@ impl AppController {
         let req = MailExecutionRequest {
             sender: String::new(),
             title: None,
+            unnumbered: false,
             max_rounds: None,
             action: Action::Dispatch,
             chain_seen_ids: vec![task.email_id.clone()],

@@ -292,6 +292,18 @@ pub fn write_done_sent_marker(record: &DoneSentRecord) -> Result<PathBuf, String
     write_done_sent_marker_in(&done_sent_markers_dir(), record)
 }
 
+pub(crate) fn merge_settings(config: AppConfig, old: &AppConfig, fields: Option<Vec<String>>) -> Result<AppConfig, String> {
+    let Some(fields) = fields else { return Ok(config) };
+    let mut merged = serde_json::json!(old);
+    let proposed = serde_json::json!(config);
+    for key in fields {
+        if let Some(value) = proposed.get(&key) {
+            merged[key] = value.clone();
+        }
+    }
+    serde_json::from_value(merged).map_err(|_| "配置格式错误".into())
+}
+
 pub fn normalize_config(cfg: &mut AppConfig) {
     cfg.gmail_account = cfg.gmail_account.trim().to_string();
     if cfg.poll_interval_secs < 5 {
@@ -392,6 +404,7 @@ impl PersistedState {
 pub(crate) fn prune_ordinary_mail(state: &mut PersistedState) -> bool {
     let ordinary: HashSet<_> = state.deferred_mail.iter()
         .filter(|(id, m)| m.bound_key == **id
+            && !crate::mail::unnumbered_dispatch(&m.subject)
             && crate::parser::parse_dispatch_subject(&m.subject).is_none()
             && matches!(m.disposition, MailDisposition::LegacyUnverified | MailDisposition::DeferredOffline)
             && !state.deferred_mail.iter().any(|(other, r)| other != *id && r.bound_key == **id))

@@ -723,6 +723,8 @@ struct OfficialUsage {
     updated: Option<i64>,
     fresh: bool,
     failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     windows: Vec<QuotaWindow>,
 }
 #[derive(Serialize, Deserialize)]

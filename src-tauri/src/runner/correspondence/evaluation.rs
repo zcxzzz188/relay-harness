@@ -1528,6 +1528,112 @@ async fn disabled_inbox_dispatch_uses_protocol_without_hold_or_alert() {
         g.notice_view().mail_notices.len(), crate::mobile_access::tasks::task_alerts(&g, usize::MAX).len());
 }
 
+fn dispatch_inbox(g: &SharedInner, messages: &[(u32, &str, &str, &str)]) -> mail::PollOutcome {
+    let mut out = m2_inbox(&[]);
+    let filter = g.inbox_filter(SemanticMode::Disabled);
+    for &(uid, subject, mid, body) in messages {
+        let raw = format!("From: owner@example.org\r\nSubject: {subject}\r\nMessage-ID: <{mid}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}");
+        filter.accept(8, uid, raw.as_bytes(), &mut out).unwrap();
+        out.max_uid = out.max_uid.max(uid);
+    }
+    out
+}
+
+#[tokio::test]
+async fn unnumbered_inbox_claim_title_done_and_replay() {
+    let subject = "[HARNESS] DISPATCH";
+    for (body, title) in [
+        ("任务：核对明细\n准入：GPT\n返回文件：无", "核对明细"),
+        ("项目：示例\n执行方式：串行\n1. GPT：检查库存", "检查库存"),
+        ("模式：单次 GPT\n\n整理发票", "整理发票"),
+        ("会话：已有名称\n步骤：1. GPT：汇总", "已有名称"),
+    ] {
+        let mut g = m2_established();
+        let out = dispatch_inbox(&g, &[(1, subject, "auto", body), (2, subject, "auto", body)]);
+        assert!(matches!(out.emails.as_slice(), [Route::Protocol(_)]));
+        assert_eq!(m2_poll(&mut g, out, false, false).await, (1, 0, 0));
+        assert_eq!(g.persisted.tasks.len(), 1);
+        assert!(g.persisted.deferred_mail.is_empty() && g.persisted.mail_notices.is_empty());
+        g.persisted = serde_json::from_slice(&serde_json::to_vec(&g.persisted).unwrap()).unwrap();
+        let queued = mail_recovery::pending(&g.persisted.tasks[0]).unwrap().clone();
+        let (p, _) = mail_recovery::claim(&mut g.persisted, &queued, round_trip).unwrap().unwrap();
+        assert_eq!(p.task.task_id, "M8-1");
+        let r = &g.persisted.tasks[0];
+        let s = &g.persisted.sessions[0];
+        assert_eq!(s.title, title);
+        assert_eq!(conversation_title(&s.title, s, Some(r)), title);
+        assert_eq!(mobile_conversation_title(&g.config, s, Some(r)), title);
+        let done = execution::build_pending(&p, Path::new(env!("CARGO_MANIFEST_DIR")),
+            &s.title, r.batches[0].mail_title.as_deref(), "完成".into(), vec![],
+            done_bundle::DoneBundleResult { attachments: vec![], attachments_line: "无".into(),
+                omitted_files: vec![], notes: vec![] }, false, None);
+        assert_eq!(done.subject, "[HARNESS] M8-1 DONE");
+        assert!(done.body.starts_with("任务编号：M8-1\n"));
+        assert_eq!(done.dispatch_email_id.as_deref(), Some("<auto>"));
+        assert_eq!(done.message_id, Some(dispatch_done_message_id(&p.task)));
+        let replay = dispatch_inbox(&g, &[(3, subject, "auto", body)]);
+        assert_eq!(m2_poll(&mut g, replay, false, false).await, (0, 0, 0));
+        assert_eq!(g.persisted.tasks.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn unnumbered_inbox_thread_headers_do_not_reuse_a_completed_number() {
+    let mut g = m2_established();
+    let out = dispatch_inbox(&g, &[(1, "[HARNESS] T103 DISPATCH", "parent", "任务：核对明细")]);
+    assert_eq!(m2_poll(&mut g, out, false, false).await, (1, 0, 0));
+    g.persisted.tasks[0].status = TaskStatus::Completed;
+    g.persisted.tasks[0].paused_state = None;
+    let raw = "From: owner@example.org\r\nSubject: [HARNESS] DISPATCH\r\nMessage-ID: <next>\r\nIn-Reply-To: <parent>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n任务：核对明细";
+    let mut out = m2_inbox(&[]);
+    g.inbox_filter(SemanticMode::Disabled).accept(8, 2, raw.as_bytes(), &mut out).unwrap();
+    assert_eq!(m2_poll(&mut g, out, false, false).await, (1, 0, 0));
+    assert_eq!(g.persisted.tasks.len(), 2);
+    assert_eq!(g.persisted.tasks[0].task_id, "M8-2");
+    assert_eq!(g.persisted.tasks[1].task_id, "T103");
+    assert_eq!(g.persisted.tasks[1].batches.len(), 1);
+}
+
+#[tokio::test]
+async fn unnumbered_inbox_free_text_never_runs_with_semantics_off() {
+    let mut g = m2_established();
+    let out = dispatch_inbox(&g, &[(1, "请帮我检查", "plain", "帮我核对明细")]);
+    assert_eq!(m2_poll(&mut g, out, false, false).await, (0, 0, 0));
+    assert!(g.persisted.sessions.is_empty() && g.persisted.mail_notices.is_empty());
+    let out = dispatch_inbox(&g, &[(2, "[HARNESS] DISPATCH", "bad", "帮我核对明细")]);
+    assert_eq!(m2_poll(&mut g, out, false, false).await, (0, 1, 0));
+    assert!(g.persisted.tasks.is_empty() && g.persisted.deferred_mail.is_empty());
+}
+
+#[tokio::test]
+async fn unnumbered_inbox_avoids_paused_done_and_same_poll_numbers() {
+    let mut g = initial(&json!({"m8-1": 1, "T103": 1}));
+    g.persisted.register_done(DoneSentRecord {
+        task_id: "M8-2".into(), subject: "[HARNESS] M8-2 DONE".into(),
+        via: "test".into(), sent_at: "now".into(), message_id: None,
+        dispatch_email_id: Some("<old>".into()),
+    });
+    let subject = "[HARNESS] DISPATCH";
+    let out = dispatch_inbox(&g, &[
+        (1, subject, "a", "任务：新任务甲"),
+        (2, subject, "b", "模式：单次 GPT\n\n新任务乙"),
+        (3, subject, "c", "任务：新任务丙"),
+        (4, "[HARNESS] M8-3 DISPATCH", "d", "任务：指定编号"),
+        (5, "[HARNESS] T103 DISPATCH", "e", "操作：接手\n接手步骤：1"),
+    ]);
+    assert_eq!(m2_poll(&mut g, out, false, false).await, (5, 0, 0));
+    let queued = mail_recovery::queued(&g.persisted);
+    let ids: HashSet<_> = queued.iter().map(|p| p.task.task_id.to_ascii_uppercase()).collect();
+    assert_eq!(ids.len(), 4);
+    assert!(!ids.contains("M8-1") && !ids.contains("M8-2"));
+    assert_eq!(queued.iter().find(|p| p.task.task_id == "M8-3").unwrap().task.email_id, "<d>");
+    assert_eq!(g.persisted.tasks.iter().find(|r| r.task_id == "m8-1").unwrap().batches.len(), 1);
+    let takeover = &g.pending_mail[0].draft.request;
+    assert_eq!(takeover.task.task_id, "T103");
+    assert_eq!(takeover.action, Action::Takeover);
+    assert_eq!(takeover.takeover_request.as_ref().unwrap().step_index, Some(1));
+}
+
 #[test]
 fn online_inbox_keeps_existing_dispatch_route() {
     let g = m2_established();
@@ -1541,7 +1647,8 @@ fn online_inbox_keeps_existing_dispatch_route() {
 async fn disabled_inbox_ignores_other_subjects_without_hold_or_alert() {
     let mut g = m2_established();
     let mut out = m2_inbox(&[]);
-    for (i, subject) in ["普通邮件", "Re: [HARNESS] T522 DISPATCH", "[HARNESS] T522 dispatch",
+    for (i, subject) in ["普通邮件", "Re: [HARNESS] DISPATCH", "[HARNESS]  DISPATCH",
+        "[HARNESS] dispatch", "[HARNESS]DISPATCH", "Re: [HARNESS] T522 DISPATCH", "[HARNESS] T522 dispatch",
         "[HARNESS]  T522 DISPATCH", "[HARNESS] T522 DISPATCH extra", "[HARNESS] T522 DONE"]
         .iter().enumerate() {
         let raw = format!("Subject: {subject}\r\nMessage-ID: <other{i}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n步骤：1. GPT：只回复收到");

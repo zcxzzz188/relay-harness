@@ -4,6 +4,7 @@ import {
   effortLabel, friendlyModel, modelRows,
   buildEditableSelections,
   changedModelSelections,
+  saveModelDraft,
   pickTakeoverDefaultEffort,
   settingsEfforts,
   takeoverLiveEfforts,
@@ -29,6 +30,45 @@ const stored = {
   Gemini: { model, effort: "low", available_efforts: levels },
   GPT: { model: "gpt-6.3-astra", effort: "high", available_efforts: ["medium", "high"] },
 };
+
+test("保存未返回时编辑 Watchdog 和模型，保留新草稿并用新版本再次保存", async () => {
+  const capabilities = [{ name: "GPT", models: [stored.GPT.model], efforts: ["medium", "high"] }];
+  let revision = "r0", base = buildEditableSelections(capabilities, stored);
+  let draft = structuredClone(base), watchdog = true, saved = false;
+  const edited = { current: Symbol() };
+  draft.GPT.effort = "medium";
+  const updateBase = (rev, selections) => { revision = rev; base = selections; };
+  const accept = ({payload}) => {
+    updateBase(payload.revision, buildEditableSelections(capabilities, payload.selections));
+    draft = structuredClone(base);
+    watchdog = payload.watchdog_enabled;
+    saved = true;
+  };
+  const first = Promise.withResolvers();
+  const submitted = changedModelSelections(capabilities, base, draft);
+  const pending = saveModelDraft(edited, () => first.promise, updateBase, accept);
+  watchdog = false;
+  // Reverting to r0 is still a change against the first response.
+  draft.GPT.effort = "high";
+  const newer = edited.current = Symbol();
+  first.resolve({payload: {revision: "r1", capabilities, selections: submitted, watchdog_enabled: true}});
+  await pending;
+  assert.equal(edited.current, newer);
+  assert.equal(saved, false);
+  assert.equal(watchdog, false);
+  assert.equal(draft.GPT.effort, "high");
+  await saveModelDraft(edited, async () => {
+    assert.equal(revision, "r1");
+    const selections = changedModelSelections(capabilities, base, draft);
+    assert.deepEqual(selections, {GPT: stored.GPT});
+    return {payload: {revision: "r2", capabilities, selections, watchdog_enabled: watchdog}};
+  }, updateBase, accept);
+  assert.equal(edited.current, null);
+  assert.equal(saved, true);
+  assert.equal(revision, "r2");
+  assert.equal(watchdog, false);
+  assert.deepEqual(changedModelSelections(capabilities, base, draft), {});
+});
 
 for (const specific of [false, true]) {
   test(`Gemini 使用${specific ? "逐模型" : "通用"}档位时，桌面只改 GPT 或路由不会提交 Gemini`, () => {

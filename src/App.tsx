@@ -5,6 +5,7 @@ import { ContextMeter } from "./ui/ContextMeter";
 import {
   buildEditableSelections,
   changedModelSelections,
+  saveModelDraft,
   pickTakeoverDefaultEffort,
   settingsEfforts,
   takeoverLiveEfforts,
@@ -307,7 +308,9 @@ export default function App({phone}:{phone?:Phone}) {
     setPanel(null);
     setPicker(null);
   }
-  const edited = useRef(new Set<keyof AppConfig>());
+  const edited = useRef(new Map<keyof AppConfig, symbol>());
+  const markEdited = (field:keyof AppConfig) => edited.current.set(field, Symbol());
+  const modelEdited = useRef<symbol | null>(null);
   const [mobileAlerts,setMobileAlerts] = useState<TaskAlert[]>([]);
   type WorkspaceSnapshot = AppSnapshot & {alerts?:TaskAlert[]; alert_lookup?:boolean; history?:{id:string;messages:ChatMessage[]}};
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
@@ -465,6 +468,10 @@ export default function App({phone}:{phone?:Phone}) {
   const [rolesFilePath, setRolesFilePath] = useState("");
   const [loadingCaps, setLoadingCaps] = useState(false);
   const [modelSaveMsg, setModelSaveMsg] = useState<string | null>(null);
+  const markModelEdited = () => {
+    modelEdited.current = Symbol();
+    setModelSaveMsg(null);
+  };
   const [modelSaveError, setModelSaveError] = useState<string | null>(null);
   const [modelWarnings, setModelWarnings] = useState<string[]>([]);
 
@@ -627,7 +634,7 @@ export default function App({phone}:{phone?:Phone}) {
     Promise.allSettled(phone ? [] : [
       listen<AppSnapshot>("harness:state-changed", ({ payload }) => deliver(() => {
         setSnapshot(payload);
-        setPermissionMode(payload.config.permission_mode ?? "FullControl");
+        syncSettings(payload);
       })).then(track),
       listen<[string, string | null]>("harness:poller-status", ({ payload }) => deliver(() => {
         const [poller_status, last_poll_at] = payload;
@@ -1236,13 +1243,33 @@ export default function App({phone}:{phone?:Phone}) {
       const payload = await invoke<ModelSettingsPayload>("get_model_settings", {
         refresh,
       });
-      applyLoadedPayload(payload);
+      if (!modelEdited.current) applyLoadedPayload(payload);
     } catch (err) {
       setModelSaveError(`加载模型配置失败: ${String(err)}`);
     } finally {
       setLoadingCaps(false);
     }
   };
+
+  // Read saved preferences without re-querying provider capabilities or replacing an open edit.
+  useEffect(() => {
+    if (!showSettings || loadingCaps || phone?.paused || phone?.offline) return;
+    let closed = false, reading = false;
+    const timer = window.setInterval(async () => {
+      if (document.hidden || reading || modelEdited.current) return;
+      reading = true;
+      try {
+        const saved = await invoke<ModelSettingsPayload>("get_model_settings", {refresh:false});
+        if (!closed && !modelEdited.current && saved.revision !== modelRevision) {
+          applyLoadedPayload(saved);
+          setModelSaveMsg(null);
+        }
+      } catch (err) {
+        if (!closed && !document.hidden) setModelSaveError(`读取模型配置失败: ${String(err)}`);
+      } finally { reading = false; }
+    }, 5000);
+    return () => { closed = true; window.clearInterval(timer); };
+  }, [showSettings, loadingCaps, phone?.paused, phone?.offline, invoke, modelRevision]);
 
   const handleToggleSettings = () => {
     if(phone && !phone.accounts) return;
@@ -1252,6 +1279,7 @@ export default function App({phone}:{phone?:Phone}) {
     setShowSettings((prev) => {
       const next = !prev;
       if (next) {
+        modelEdited.current = null;
         setModelSaveMsg(null);
         setModelSaveError(null);
         setModelWarnings([]);
@@ -1773,17 +1801,19 @@ export default function App({phone}:{phone?:Phone}) {
       context_quota_percent: ctxQuotaPctNum,
     };
 
+    const sent = new Map(edited.current);
+    const fields = target === "perm" ? ["permission_mode"] : [...sent.keys()];
     try {
-      const updated = await invoke<AppSnapshot>("save_settings", {
-        config: payload,
-        ...(phone ? {fields:target==="perm"?["permission_mode"]:[...edited.current]} : {}),
-      });
+      const updated = await invoke<AppSnapshot>("save_settings", { config: payload, fields });
       setSnapshot(updated);
-      if(phone && target==="basic") edited.current.clear();
+      if (target === "basic") {
+        for (const [key, edit] of sent) {
+          if (edited.current.get(key) === edit) edited.current.delete(key);
+        }
+      }
       syncSettings(updated);
       if (target === "basic") {
         setSaveMessage("已保存");
-        void loadModelSettings(true);
       } else {
         setPermSaveMessage(
           nextPermMode === "FullControl"
@@ -1803,11 +1833,11 @@ export default function App({phone}:{phone?:Phone}) {
   };
 
   const handleSelectPermissionMode = (mode: PermissionMode) => {
-    if(!phone) setPermissionMode(mode);
     void persistConfig(mode, "perm");
   };
 
   const handleRouterAgentChange = (newAgent: string) => {
+    markModelEdited();
     const cap = capabilities.find((c) => c.name === newAgent);
     const defaultModel =
       newAgent === "DeepSeek" && (!cap || cap.models.includes("deepseek-flash"))
@@ -1846,16 +1876,20 @@ export default function App({phone}:{phone?:Phone}) {
     };
 
     try {
-      const result = await invoke<SaveModelResult>("save_model_settings", {
+      await saveModelDraft(modelEdited, () => invoke<SaveModelResult>("save_model_settings", {
         revision: modelRevision,
         selections: payload,
         semanticRouter: routerPayload,
         watchdogEnabled: watchdogEnabledDraft,
         llmParserFallbackEnabled: llmParserFallbackDraft,
+      }), (revision, selections) => {
+        setModelRevision(revision);
+        setLoadedSelections(selections);
+      }, result => {
+        applyLoadedPayload(result.payload);
+        setModelWarnings(result.warnings);
+        setModelSaveMsg("已保存到 agent-roles.json 并立即生效");
       });
-      applyLoadedPayload(result.payload);
-      setModelWarnings(result.warnings);
-      setModelSaveMsg("已保存到 agent-roles.json 并立即生效");
     } catch (err) {
       setModelSaveError(`保存失败: ${String(err)}`);
     }
@@ -2991,14 +3025,14 @@ export default function App({phone}:{phone?:Phone}) {
                     id="gmail-account"
                     type="email"
                     value={gmailAccount}
-                    onChange={(e) => { if(phone) edited.current.add("gmail_account"); setGmailAccount(e.target.value); }}
+                    onChange={(e) => { markEdited("gmail_account"); setGmailAccount(e.target.value); }}
                     placeholder="you@gmail.com"
                   />
                 </div>
                 <div className="settings-field">
                   <label htmlFor="done-recipients">DONE 收件人</label>
                   <input id="done-recipients" value={doneRecipients ?? ""}
-                    onChange={e => { if(phone) edited.current.add("done_recipients"); setDoneRecipients(e.target.value); }}
+                    onChange={e => { markEdited("done_recipients"); setDoneRecipients(e.target.value); }}
                     placeholder="多个邮箱用逗号分隔，留空按原邮件回复" />
                 </div>
                 <div className="settings-field">
@@ -3007,20 +3041,20 @@ export default function App({phone}:{phone?:Phone}) {
                     id="gmail-pw"
                     type="password"
                     value={gmailPassword}
-                    onChange={(e) => { if(phone) edited.current.add("gmail_app_password"); setGmailPassword(e.target.value); }}
+                    onChange={(e) => { markEdited("gmail_app_password"); setGmailPassword(e.target.value); }}
                     placeholder="16 位应用专用密码"
                   />
                 </div>
-                {!phone && <div className="settings-field">
+                <div className="settings-field">
                   <label htmlFor="ds-key">DeepSeek API key</label>
                   <input
                     id="ds-key"
                     type="password"
                     value={deepseekKey}
-                    onChange={(e) => { if(phone) edited.current.add("deepseek_api_key"); setDeepseekKey(e.target.value); }}
+                    onChange={(e) => { markEdited("deepseek_api_key"); setDeepseekKey(e.target.value); }}
                     placeholder="sk-..."
                   />
-                </div>}
+                </div>
                 <div className="settings-field">
                   <label htmlFor="poll-interval">轮询间隔（秒）</label>
                   <input
@@ -3028,7 +3062,7 @@ export default function App({phone}:{phone?:Phone}) {
                     type="number"
                     min={5}
                     value={pollInterval}
-                    onChange={(e) => { if(phone) edited.current.add("poll_interval_secs"); setPollInterval(Number(e.target.value)); }}
+                    onChange={(e) => { markEdited("poll_interval_secs"); setPollInterval(Number(e.target.value)); }}
                   />
                 </div>
                 </details>
@@ -3040,7 +3074,7 @@ export default function App({phone}:{phone?:Phone}) {
                     min={10}
                     max={1000}
                     value={contextMaxMessages}
-                    onChange={(e) => { if(phone) edited.current.add("context_max_messages"); setContextMaxMessages(Number(e.target.value)); }}
+                    onChange={(e) => { markEdited("context_max_messages"); setContextMaxMessages(Number(e.target.value)); }}
                   />
                 </div>
                 <div className="settings-field">
@@ -3051,7 +3085,7 @@ export default function App({phone}:{phone?:Phone}) {
                     min={16}
                     max={300}
                     value={contextMaxKb}
-                    onChange={(e) => { if(phone) edited.current.add("context_max_kb"); setContextMaxKb(Number(e.target.value)); }}
+                    onChange={(e) => { markEdited("context_max_kb"); setContextMaxKb(Number(e.target.value)); }}
                   />
                 </div>
                 <div className="settings-field">
@@ -3062,7 +3096,7 @@ export default function App({phone}:{phone?:Phone}) {
                     min={5}
                     max={90}
                     value={contextQuotaPercent}
-                    onChange={(e) => { if(phone) edited.current.add("context_quota_percent"); setContextQuotaPercent(Number(e.target.value)); }}
+                    onChange={(e) => { markEdited("context_quota_percent"); setContextQuotaPercent(Number(e.target.value)); }}
                   />
                 </div>
                 <div className="settings-actions">
@@ -3144,22 +3178,28 @@ export default function App({phone}:{phone?:Phone}) {
                             </label>
                             <ModelPicker label={cap.name + " 模型"} models={cap.models} model={modelVal}
                               effort={sel?.effort} efforts={m => settingsEfforts(cap,m)} required custom
-                              onChange={(model,effort) => setSelectionsDraft(prev => ({
+                              onChange={(model,effort) => {
+                                markModelEdited();
+                                setSelectionsDraft(prev => ({
                                 ...prev, [cap.name]:{...prev[cap.name], model,
                                   effort:effort || prev[cap.name]?.effort || "high",
                                   available_efforts:settingsEfforts(cap,model)}
-                              }))}/>
+                                }));
+                              }}/>
                           </div>
                         </div>
 
-                        {(!phone || phone.collab) && <Collapsible className="settings-roles" trigger="协作时的默认模型和推理强度">
+                        <Collapsible className="settings-roles" trigger="协作时的默认模型和推理强度">
                           {(["execute","review"] as const).map(role=><RolePicker key={role} role={role}
                             setting agents={[cap.agent]} defaults={selectionsDraft} capabilities={capabilities}
                             choice={{agent:cap.agent,...sel?.role_defaults?.[role]}}
-                            change={({model, effort})=>setSelectionsDraft(prev=>({...prev,
-                              [cap.name]:{...prev[cap.name],role_defaults:{...prev[cap.name]?.role_defaults,[role]:{model,effort}}}
-                            }))}/>)}
-                        </Collapsible>}
+                            change={({model, effort})=>{
+                              markModelEdited();
+                              setSelectionsDraft(prev=>({...prev,
+                                [cap.name]:{...prev[cap.name],role_defaults:{...prev[cap.name]?.role_defaults,[role]:{model,effort}}}
+                              }));
+                            }}/>)}
+                        </Collapsible>
                         {!cap.queried_live && (
                           <div className="cap-fallback-note">
                             {cap.note || "未能查询到，显示默认值"}
@@ -3175,7 +3215,7 @@ export default function App({phone}:{phone?:Phone}) {
                     <span className="router-config-title">路由模型（语义路由）</span>
                     <label className="settings-switch">
                       <Switch label="路由模型" checked={semanticRouterDraft.enabled}
-                        onCheckedChange={enabled => setSemanticRouterDraft(prev => ({ ...prev, enabled }))} />
+                        onCheckedChange={enabled => { markModelEdited(); setSemanticRouterDraft(prev => ({ ...prev, enabled })); }} />
                       <span>
                         {semanticRouterDraft.enabled
                           ? "已开启（自动模式下由路由模型判断派发对象）"
@@ -3187,7 +3227,7 @@ export default function App({phone}:{phone?:Phone}) {
                   <div className="router-config-head">
                     <span className="router-config-title">执行监督（Watchdog）</span>
                     <label className="settings-switch">
-                      <Switch label="执行监督" checked={watchdogEnabledDraft} onCheckedChange={setWatchdogEnabledDraft} />
+                      <Switch label="执行监督" checked={watchdogEnabledDraft} onCheckedChange={enabled => { markModelEdited(); setWatchdogEnabledDraft(enabled); }} />
                       <span>
                         {watchdogEnabledDraft
                           ? "已开启（每 30 分钟巡检循环，10 分钟静默先判断再延长，360 分钟兜底）"
@@ -3199,7 +3239,7 @@ export default function App({phone}:{phone?:Phone}) {
                   <div className="router-config-head">
                     <span className="router-config-title">邮件语义理解（Gemini 订阅）</span>
                     <label className="settings-switch">
-                      <Switch label="邮件语义理解" checked={llmParserFallbackDraft} onCheckedChange={setLlmParserFallbackDraft} />
+                      <Switch label="邮件语义理解" checked={llmParserFallbackDraft} onCheckedChange={enabled => { markModelEdited(); setLlmParserFallbackDraft(enabled); }} />
                       <span>
                         {llmParserFallbackDraft
                           ? "明写协议在本地解析。其余来信仅用 Gemini 订阅理解，额度耗尽时暂停。"
@@ -3213,7 +3253,7 @@ export default function App({phone}:{phone?:Phone}) {
                       capabilities.find(
                         (c) => c.name === semanticRouterDraft.agent
                       );
-                    const modelsList = routerCap?.models ?? (semanticRouterDraft.agent==="DeepSeek" ? ["deepseek-flash"] : []);
+                    const modelsList = routerCap?.models ?? (semanticRouterDraft.agent==="DeepSeek" ? ["deepseek-v4-pro", "deepseek-flash"] : []);
                     const srModelVal = semanticRouterDraft.model;
                     return (
                       <div className="settings-model router-model-row">
@@ -3232,7 +3272,7 @@ export default function App({phone}:{phone?:Phone}) {
                               路由模型（共 {modelsList.length} 个可用）
                             </label>
                             <ModelPicker label="路由模型" models={modelsList} model={srModelVal} custom
-                              onChange={model => setSemanticRouterDraft(prev => ({...prev,model}))}/>
+                              onChange={model => { markModelEdited(); setSemanticRouterDraft(prev => ({...prev,model})); }}/>
                           </div>
                         </div>
                       </div>

@@ -11,7 +11,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 static CACHE: LazyLock<Mutex<HashMap<PathBuf, (u64, Option<Usage>)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-pub static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// SyncUsage joins both providers. Only serialize refreshes of the same provider.
+pub static CODEX_REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static GEMINI_REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Window {
@@ -351,6 +353,39 @@ pub async fn query_codex(store: &crate::codex_accounts::AccountStore, name: &str
     result.unwrap_or_else(|e| unavailable(home, "Codex 官方 account/rateLimits/read", e))
 }
 
+const VERIFY_ACCOUNT: &str = "Google 要求验证当前账号，请在电脑上完成 Antigravity 账号验证后重试";
+const SIGN_IN: &str = "Antigravity 未登录，请在电脑上登录后重试";
+const INELIGIBLE: &str = "当前账号没有 Antigravity 使用资格";
+const DENIED: &str = "Antigravity 拒绝访问官方用量";
+const QUERY_FAILED: &str = "agy 官方用量查询失败，未提供可显示的原因";
+
+// agy diagnostics may contain a personal verification URL. Never forward the raw output.
+fn agy_failure(stderr: &[u8], stdout: &[u8]) -> &'static str {
+    let text = format!("{} {}", String::from_utf8_lossy(stderr), String::from_utf8_lossy(stdout))
+        .to_ascii_lowercase();
+    if text.contains("validation_required") || text.contains("verify your account") {
+        VERIFY_ACCOUNT
+    } else if text.contains("not logged into antigravity") {
+        SIGN_IN
+    } else if text.contains("not eligible for antigravity") {
+        INELIGIBLE
+    } else if text.contains("permission_denied") {
+        DENIED
+    } else {
+        QUERY_FAILED
+    }
+}
+
+pub(crate) fn gemini_failure_reason(usage: &Usage) -> Option<&str> {
+    usage.error.as_deref().map(|reason| match reason {
+        VERIFY_ACCOUNT | SIGN_IN | INELIGIBLE | DENIED | "未找到 agy CLI"
+        | "agy 官方用量查询超时（25 秒）" | "无法启动 agy 用量查询"
+        | "agy 用量响应不是有效 JSON" | "agy 未返回官方用量明细"
+        | "agy 用量缺少模型池名称" | "agy 用量缺少额度窗口" | "agy 未返回额度窗口" => reason,
+        _ => QUERY_FAILED,
+    })
+}
+
 fn gemini_key() -> PathBuf {
     crate::config::resolve_data_dir().join("gemini-official-usage")
 }
@@ -360,7 +395,7 @@ pub fn cached_gemini() -> Option<Usage> {
 
 pub async fn refresh_gemini(force: bool) -> Usage {
     let key = gemini_key();
-    let _lock = REFRESH_LOCK.lock().await;
+    let _lock = GEMINI_REFRESH_LOCK.lock().await;
     if !force {
         if let Some(u) = cached(&key).filter(Usage::fresh) {
             return u;
@@ -374,7 +409,7 @@ pub async fn refresh_gemini(force: bool) -> Usage {
             .args(["usage", "--json"])
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::piped());
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
         let out = tokio::time::timeout(std::time::Duration::from_secs(25), command.output())
@@ -382,14 +417,17 @@ pub async fn refresh_gemini(force: bool) -> Usage {
             .map_err(|_| "agy 官方用量查询超时（25 秒）")?
             .map_err(|_| "无法启动 agy 用量查询")?;
         if !out.status.success() {
-            return Err("agy 官方用量查询失败（登录、网络或服务异常）".to_string());
+            return Err(agy_failure(&out.stderr, &out.stdout).to_string());
         }
         let v = serde_json::from_slice(&out.stdout).map_err(|_| "agy 用量响应不是有效 JSON")?;
         parse_gemini(&v)
     }
     .await;
-    let usage =
-        result.unwrap_or_else(|e| unavailable(&key, "Antigravity 官方 agy usage --json", e));
+    let usage = result.unwrap_or_else(|e| {
+        let mut failed = unavailable(&key, "Antigravity 官方 agy usage --json", e);
+        failed.windows.clear();
+        failed
+    });
     put(key, usage.clone());
     usage
 }
@@ -397,6 +435,15 @@ pub async fn refresh_gemini(force: bool) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn slow_gemini_does_not_block_codex_refresh() {
+        let pool = crate::codex_accounts::tests::Fixture::new();
+        pool.accounts(&[]);
+        let _slow_gemini = GEMINI_REFRESH_LOCK.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), pool.0.refresh_usage(true))
+            .await.expect("Codex queued behind Gemini").unwrap();
+    }
+
     #[test]
     fn codex_official_recovery_and_missing_data() {
         let u = parse_codex(&json!({"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":300},"secondary":{"usedPercent":2,"windowDurationMins":10080}}})).unwrap();
@@ -411,6 +458,16 @@ mod tests {
         assert_eq!(u.available, Some(false));
         assert_eq!(u.retry_at, Some(456));
     }
+    #[test]
+    fn agy_diagnostics_keep_account_verification_but_never_the_link() {
+        let stderr = b"Error: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue. https://accounts.google.com/?private";
+        assert_eq!(agy_failure(stderr, b""), VERIFY_ACCOUNT);
+        assert_eq!(agy_failure(b"", br#"{"reason":"VALIDATION_REQUIRED"}"#), VERIFY_ACCOUNT);
+        assert_eq!(agy_failure(b"You are not logged into Antigravity.", b""), SIGN_IN);
+        assert_eq!(agy_failure(b"private", b""), QUERY_FAILED);
+        assert_eq!(agy_failure(b"PERMISSION_DENIED", b""), DENIED);
+    }
+
     #[test]
     fn gemini_distinguishes_pools_disabled_and_unknown() {
         let u = parse_gemini(&json!({"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0,"reset_time":"2026-12-13T11:57:44Z"},{"window":"5h","disabled":true}]},{"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1},{"window":"5h"}]}]}}})).unwrap();

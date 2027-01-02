@@ -1,6 +1,25 @@
-import type { AgentCapability, AgentKind, AgentModelSelection } from "./types";
+import type { AgentCapability, AgentKind, AgentModelSelection, SaveModelResult } from "./types";
 
 type Selections = Record<string, AgentModelSelection>;
+
+// Always advance the comparison base, but acknowledge only the submitted edit.
+export async function saveModelDraft(
+  edited: { current: symbol | null },
+  submit: () => Promise<SaveModelResult>,
+  updateBase: (revision: string, selections: Selections) => void,
+  accept: (result: SaveModelResult) => void,
+) {
+  const submitted = edited.current;
+  const result = await submit();
+  if (edited.current !== submitted) {
+    const { revision, capabilities, selections } = result.payload;
+    updateBase(revision, buildEditableSelections(capabilities, selections));
+    return;
+  }
+  edited.current = null;
+  accept(result);
+}
+
 export const PROTOCOL_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
 export function friendlyModel(model: string) {
   return model.trim().replace(/^(?:gpt|gemini)-(?=\d)/i, "").split("-")

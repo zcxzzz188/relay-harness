@@ -682,7 +682,7 @@ impl AccountStore {
     }
 
     pub async fn refresh_usage(&self, force: bool) -> Result<(), String> {
-        let _refresh = crate::usage::REFRESH_LOCK.lock().await;
+        let _refresh = crate::usage::CODEX_REFRESH_LOCK.lock().await;
         let accounts = { let _lock = POOL_LOCK.lock().map_err(io_error)?; self.load()?.accounts };
         let mut queries = tokio::task::JoinSet::new();
         for account in accounts {

@@ -614,7 +614,7 @@ mod memory {
         let service = client.channel.ctx.service.clone();
         service.0.lock().unwrap().accounts = pool.0.clone();
         let keys = [&a, &b].map(|d| format!("{}:{}", d["device_id"].as_str().unwrap(), "1".repeat(32)));
-        let gate = crate::usage::REFRESH_LOCK.lock().await;
+        let gate = crate::usage::CODEX_REFRESH_LOCK.lock().await;
         for device in [&a, &b] {
             client.login(device).await;
             let (res, value) = client.send(
@@ -683,7 +683,7 @@ mod memory {
             assert_eq!(g.persisted.operations[&keys[1]].state, "done");
             g.persisted.operations.insert(keys[1].clone(), receipt());
         }
-        let gate = crate::usage::REFRESH_LOCK.lock().await;
+        let gate = crate::usage::CODEX_REFRESH_LOCK.lock().await;
         let mut query = Box::pin(refresh_usage(ctx.clone(), provider.into()));
         tokio::select! {
             biased;
@@ -1785,7 +1785,7 @@ async fn https_pair_exchange_meta_unlink_and_reject_untrusted_cert() {
     pool.accounts(&[]);
     let refresh = "accounts/usage-refresh";
     let body = r#"{"provider":"codex"}"#;
-    let gate = crate::usage::REFRESH_LOCK.lock().await;
+    let gate = crate::usage::CODEX_REFRESH_LOCK.lock().await;
     for k in ['1', '2', '1'] {
         let (code, value) = https(addr, &cert, host, "POST", refresh, &request(k, ""), body)
             .await

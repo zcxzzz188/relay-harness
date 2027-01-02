@@ -71,7 +71,7 @@ function UsageDetails({ usage, group }: { usage: Usage | null; group?: string })
   const name = group ?? "Codex";
   const windows = usage?.windows?.filter(w => w.group.toLowerCase() === name.toLowerCase()) ?? [];
   if (!usage || usage.error || !windows.length) {
-    return <p className="settings-hint" role="status">用量暂不可用，剩余额度未知</p>;
+    return <p className="settings-hint" role="status">{usage?.error || "用量暂不可用"}，剩余额度未知</p>;
   }
   // Only Codex has two expected windows. Keep all other reported windows, including repeats.
   const missing = group === undefined ? ["5h", "weekly"].filter(key => !windows.some(w => w.window === key)) : [];
@@ -206,6 +206,8 @@ export function CodexAccountsSettings({remoteInvoke}:{remoteInvoke?:typeof nativ
   }
 
   const busy = querying || saving;
+  const gemini = pool?.gemini_usage;
+  const stale = gemini && !gemini.error && Date.now() / 1000 - gemini.checked_at >= 60;
   const groups = new Map(["Gemini Models", "Claude and GPT models"].map(group => [group.toLowerCase(), group]));
   for (const {group} of pool?.gemini_usage?.windows ?? []) {
     if (!groups.has(group.toLowerCase())) groups.set(group.toLowerCase(), group);
@@ -264,12 +266,17 @@ export function CodexAccountsSettings({remoteInvoke}:{remoteInvoke?:typeof nativ
         ))}
       </ul>
       <h2>Gemini / Antigravity 官方用量</h2>
-      <div className="account-list">
+      {pool?.gemini_usage && <p className="settings-hint" role="status">
+        {pool.gemini_usage.error
+          ? `查询失败，剩余额度未知。${pool.gemini_usage.error}`
+          : stale ? "缓存已过期，请刷新用量" : "官方用量"} · 查询于 {formatRecoveryTime(pool.gemini_usage.checked_at)}
+      </p>}
+      {!pool?.gemini_usage?.error && <div className="account-list">
         {Array.from(groups.values()).map((group) => {
           const groupStatus = usageGroupQuotaStatus(
             pool?.gemini_usage?.windows,
             group,
-            Boolean(pool?.gemini_usage?.error),
+            Boolean(stale || gemini?.error),
           );
           return <div className="account-row" key={group}>
             <button type="button" className="account-heading" onClick={() => showQuota(quotaGroupLabel(group), group)}>
@@ -290,7 +297,7 @@ export function CodexAccountsSettings({remoteInvoke}:{remoteInvoke?:typeof nativ
             )}
           </div>;
         })}
-      </div>
+      </div>}
       <dialog ref={quotaDialog} className={dialogClass} aria-labelledby="quota-dialog-title" onClose={() => setQuotaTarget(null)} onClick={(e) => { if (e.target === e.currentTarget) quotaDialog.current?.close(); }}>
         <div className="ui-dialog-heading"><h2 id="quota-dialog-title">{quotaTarget?.name}</h2><button type="button" className="ui-control ui-close" autoFocus aria-label="关闭额度详情" onClick={() => quotaDialog.current?.close()}><X size={18} aria-hidden /></button></div>
         {quotaTarget && <UsageDetails usage={quotaTarget.group === undefined ? pool?.accounts.find((a) => a.name === quotaTarget.name)?.official_usage ?? null : pool?.gemini_usage ?? null} group={quotaTarget.group} />}
