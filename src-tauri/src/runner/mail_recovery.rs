@@ -240,7 +240,7 @@ impl AppController {
 
     pub(super) async fn resume_suspended_email_task(&self, sid: &str) {
         if let Err(e) = self.drain_suspended(sid).await {
-            self.set_poller_status(format!("挂起恢复写盘失败：{e}"), false);
+            self.set_poller_status(format!("挂起恢复写盘失败：{e}"));
             self.schedule_suspended_recovery(sid.into());
         }
     }
@@ -265,7 +265,7 @@ impl AppController {
                     continue;
                 };
                 if let Err(e) = controller.drain_suspended(&sid).await {
-                    controller.set_poller_status(format!("挂起恢复写盘失败：{e}"), false);
+                    controller.set_poller_status(format!("挂起恢复写盘失败：{e}"));
                     continue;
                 }
                 let mut g = controller.inner.lock().unwrap();

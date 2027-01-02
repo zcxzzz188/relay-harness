@@ -2427,10 +2427,8 @@ export default function App({phone}:{phone?:Phone}) {
     }
   };
 
-  const pollerHealthy =
-    snapshot &&
-    !snapshot.poller_status.includes("失败") &&
-    !snapshot.poller_status.includes("未配置");
+  const [pollerState, ...pollerDetails] = (snapshot?.poller_status ?? "加载中...").split("\n");
+  const pollerHealthy = snapshot?.last_poll_at && !/失败|未配置|异常/.test(pollerState);
 
   const renderSessionItem = (sess: Session) => {
     const unread = alerts.unread.filter(t => t.session === sess.id).length;
@@ -2904,7 +2902,7 @@ export default function App({phone}:{phone?:Phone}) {
             title={
               snapshot
                 ? `${snapshot.poller_status}${
-                    snapshot.last_poll_at ? ` · 上次检查 ${snapshot.last_poll_at}` : ""
+                    snapshot.last_poll_at ? `\n上次检查 ${snapshot.last_poll_at}` : ""
                   }`
                 : "加载中..."
             }
@@ -2915,7 +2913,9 @@ export default function App({phone}:{phone?:Phone}) {
               }`}
             />
             <span className="ag-poller-text">
-              {snapshot ? snapshot.poller_status : "加载中..."}
+              <span>{pollerState}</span>
+              <span>上次检查 {snapshot?.last_poll_at?.slice(-8) ?? "暂无"}</span>
+              {pollerDetails.map((line, i) => <span key={i}>{line}</span>)}
             </span>
           </div>
           <button

@@ -142,7 +142,7 @@ body,
   padding-inline: var(--space-1) var(--space-2);
 }
 .ag-project-row, .ag-session-title, .ag-poller-pill { flex: 1; }
-.ag-project-row span, .ag-session-title, .ag-poller-text, .ag-session-open small, .ag-topbar-title {
+.ag-project-row span, .ag-session-title, .ag-poller-text > span, .ag-session-open small, .ag-topbar-title {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -189,7 +189,15 @@ body,
   border-top: 1px solid var(--border-subtle);
   font: var(--font-detail);
 }
-.ag-poller-pill { color: var(--text-muted-on-subtle); font: var(--font-label); }
+.ag-poller-pill { color: var(--text-muted-on-subtle); font: var(--font-label); align-items: baseline; }
+.ag-poller-text { min-width: 0; display: grid; line-height: 1.5; }
+.ag-poller-text > span:nth-child(n+4) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
 .ag-status-dot, .ag-member-dot, .ag-running-dot {
   display: inline-block;
   flex: none;

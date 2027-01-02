@@ -1272,6 +1272,8 @@ pub struct SharedInner {
     pub persisted: PersistedState,
     pub poller_status: String,
     pub last_poll_at: Option<String>,
+    last_poll_error: Option<String>,
+    poll_failed: bool,
     pub active_sends: HashSet<String>,
     pub capabilities: Vec<AgentCapability>,
     /// Runtime count of running tasks per session_id
@@ -1509,6 +1511,43 @@ impl Drop for LiveRunGuard {
     }
 }
 
+impl SharedInner {
+    fn finish_poll(&mut self, status: String, error: Option<&str>) {
+        let now = now_str();
+        self.poll_failed = error.is_some();
+        if let Some(reason) = error {
+            self.last_poll_error = Some(format!("{reason}（{now}）"));
+        }
+        self.last_poll_at = Some(now);
+        self.poller_status = status;
+    }
+
+    fn poller_text(&self) -> String {
+        let missing = self.persisted.mail_baseline.as_ref()
+            .filter(|b| b.account.eq_ignore_ascii_case(self.config.gmail_account.trim()))
+            .map_or(0, |b| b.incomplete_uids.len());
+        let notices = &self.persisted.mail_notices;
+        let pending = notices.len() + self.ephemeral_mail_notices.iter()
+            .filter(|n| !notices.iter().any(|p| p.chain_key == n.chain_key)).count();
+        let mut text = self.poller_status.clone();
+        if let Some(n) = self.ephemeral_mail_notices.last() {
+            text = format!("写盘失败，{}", n.summary);
+        } else if self.poll_failed && text.starts_with("正在检查") {
+            text = format!("上轮失败 · {text}");
+        }
+        text.push_str(&format!("\n待补扫 {missing} · 待补邮件 {pending}"));
+        if let Some(reason) = &self.last_poll_error {
+            text.push_str(&format!("\n最近失败 {reason}"));
+        }
+        if let Some(n) = notices.last() {
+            if let Some(reason) = n.summary.lines().nth(1) {
+                text.push_str(&format!("\n{} · {reason}", n.task_label));
+            }
+        }
+        text
+    }
+}
+
 impl AppController {
     pub(crate) fn require_task_writer(&self) -> Result<(), String> {
         #[cfg(windows)]
@@ -1530,11 +1569,7 @@ impl AppController {
         {
             "未配置 Gmail 账号或应用专用密码，等待设置".to_string()
         } else {
-            format!(
-                "监听中（每 {} 秒轮询 {}）",
-                config.poll_interval_secs,
-                config.gmail_account.trim()
-            )
+            "等待首次检查邮箱".to_string()
         };
 
         let initial_status = recovery_error.unwrap_or(initial_status);
@@ -1549,6 +1584,8 @@ impl AppController {
                 persisted,
                 poller_status: initial_status,
                 last_poll_at: None,
+                last_poll_error: None,
+                poll_failed: false,
                 active_sends: HashSet::new(),
                 capabilities: capabilities::default_capabilities(),
                 session_running_counts: HashMap::new(),
@@ -1743,7 +1780,7 @@ impl AppController {
             sessions,
             projects: guard.persisted.projects.clone(),
             live_runs: if include_live { mobile::live_snapshot(guard) } else { Vec::new() },
-            poller_status: guard.ephemeral_mail_notices.last().map(|n|format!("写盘失败，{}",n.summary)).unwrap_or_else(||guard.poller_status.clone()),
+            poller_status: guard.poller_text(),
             last_poll_at: guard.last_poll_at.clone(),
             config: guard.config.clone(),
         }
@@ -2928,17 +2965,18 @@ impl AppController {
             new_cfg.cache_dir.clone_from(&guard.config.cache_dir);
             config::normalize_config(&mut new_cfg);
             config::save_config(&new_cfg)?;
+            if !guard.config.gmail_account.trim().eq_ignore_ascii_case(new_cfg.gmail_account.trim()) {
+                guard.last_poll_at = None;
+                guard.last_poll_error = None;
+                guard.poll_failed = false;
+            }
             guard.config = new_cfg.clone();
             if new_cfg.gmail_account.trim().is_empty()
                 || new_cfg.gmail_app_password.trim().is_empty()
             {
                 guard.poller_status = "未配置 Gmail 账号或应用专用密码，等待设置".to_string();
-            } else {
-                guard.poller_status = format!(
-                    "监听中（每 {} 秒轮询 {}）",
-                    new_cfg.poll_interval_secs,
-                    new_cfg.gmail_account.trim()
-                );
+            } else if !guard.poll_failed {
+                guard.poller_status = "等待检查邮箱".into();
             }
         }
         self.notify_poll.notify_one();
@@ -3451,15 +3489,9 @@ impl AppController {
                 let interval_secs = cfg.poll_interval_secs.max(5);
 
                 if cfg.gmail_account.trim().is_empty() || cfg.gmail_app_password.trim().is_empty() {
-                    controller.set_poller_status(
-                        "未配置 Gmail 账号或应用专用密码，等待设置".to_string(),
-                        false,
-                    );
+                    controller.set_poller_status("未配置 Gmail 账号或应用专用密码，等待设置".to_string());
                 } else {
-                    controller.set_poller_status(
-                        format!("正在检查邮箱 {} ...", cfg.gmail_account.trim()),
-                        false,
-                    );
+                    controller.set_poller_status(format!("正在检查邮箱 {} ...", cfg.gmail_account.trim()));
                     match mail::poll_dispatch_emails(
                         cfg.gmail_account.clone(),
                         cfg.gmail_app_password.clone(),
@@ -3468,13 +3500,14 @@ impl AppController {
                             let progress_controller = controller.clone();
                             Arc::new(move |stage| {
                                 append_poller_log_lines(&[format!("[IMAP] {stage}")]);
-                                progress_controller.set_poller_status(format!("正在检查邮箱 · {stage}"), false);
+                                progress_controller.set_poller_status(format!("正在检查邮箱 · {stage}"));
                             })
                         },
                     )
                     .await
                     {
                         Ok(outcome) => {
+                            let fetch_error = outcome.warnings.last().cloned();
                             if std::mem::take(&mut mail_offline) {
                                 controller.network_restored();
                             }
@@ -3483,38 +3516,25 @@ impl AppController {
                             if !warnings_to_log.is_empty() {
                                 append_poller_log_lines(&warnings_to_log);
                             }
-                            let status = if failed_count > 0 {
-                                format!(
-                                    "监听中（每 {} 秒）| {} 封邮件未受理，{}",
-                                    interval_secs, failed_count, warnings_to_log.join("；")
-                                )
+                            let status = if fetch_error.is_some() {
+                                format!("收取失败 · {interval_secs} 秒后补扫")
+                            } else if failed_count > 0 {
+                                format!("{failed_count} 封邮件受理失败")
                             } else if !warnings_to_log.is_empty() {
-                                format!(
-                                    "监听中（每 {} 秒）| 警告: {}",
-                                    interval_secs,
-                                    warnings_to_log.join("; ")
-                                )
+                                "邮件处理异常".into()
                             } else if new_task_count > 0 {
-                                format!(
-                                    "监听中（每 {} 秒）| 已接收 {} 封任务邮件",
-                                    interval_secs, new_task_count
-                                )
+                                format!("已接收 {new_task_count} 封任务邮件")
                             } else {
-                                format!(
-                                    "监听中（每 {} 秒轮询 {}）",
-                                    interval_secs,
-                                    cfg.gmail_account.trim()
-                                )
+                                format!("监听中（每 {interval_secs} 秒轮询 {}）", cfg.gmail_account.trim())
                             };
-                            controller.set_poller_status(status, true);
+                            let error = fetch_error.as_ref().or_else(|| warnings_to_log.last());
+                            controller.finish_poll(&cfg.gmail_account, status, error.map(String::as_str));
                         }
                         Err(err) => {
                             mail_offline = true;
                             append_poller_log_lines(&[format!("邮件轮询失败: {err}")]);
-                            controller.set_poller_status(
-                                format!("轮询失败（{} 秒后重试）: {}", interval_secs, err),
-                                true,
-                            );
+                            controller.finish_poll(&cfg.gmail_account,
+                                format!("轮询失败 · {interval_secs} 秒后重试"), Some(&err));
                         }
                     }
                 }
@@ -3527,14 +3547,21 @@ impl AppController {
         });
     }
 
-    fn set_poller_status(&self, status: String, update_timestamp: bool) {
+    fn finish_poll(&self, account: &str, status: String, error: Option<&str>) {
+        let update = {
+            let mut guard = self.inner.lock().unwrap();
+            if !guard.config.gmail_account.trim().eq_ignore_ascii_case(account.trim()) { return; }
+            guard.finish_poll(status, error);
+            (guard.poller_text(), guard.last_poll_at.clone())
+        };
+        let _ = self.app_handle.emit("harness:poller-status", update);
+    }
+
+    fn set_poller_status(&self, status: String) {
         let update = {
             let mut guard = self.inner.lock().unwrap();
             guard.poller_status = status;
-            if update_timestamp {
-                guard.last_poll_at = Some(now_str());
-            }
-            (guard.poller_status.clone(), guard.last_poll_at.clone())
+            (guard.poller_text(), guard.last_poll_at.clone())
         };
         let _ = self.app_handle.emit("harness:poller-status", update);
     }

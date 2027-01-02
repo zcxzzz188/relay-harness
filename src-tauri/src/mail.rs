@@ -192,6 +192,49 @@ pub type PollProgress = Arc<dyn Fn(&str) + Send + Sync>;
 const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const IMAP_POLL_TIMEOUT: Duration = Duration::from_secs(90);
 
+// Keep SEARCH results and completed FETCHes available if the watchdog closes the socket.
+struct FetchBatch {
+    outcome: PollOutcome,
+    pending: std::collections::VecDeque<u32>,
+}
+
+impl FetchBatch {
+    fn new(filter: &PollFilter, account: String, uid_validity: u32, mut uids: HashSet<u32>) -> Self {
+        let max_uid = uids.iter().copied().max().unwrap_or_default();
+        if let Some(base) = filter.baseline.as_ref()
+            .filter(|b| b.account == account && b.uid_validity == uid_validity) {
+            uids.extend(&base.incomplete_uids);
+        }
+        let mut pending: Vec<_> = uids.into_iter()
+            .filter(|uid| !filter.contains(&format!("uid:{uid_validity}:{uid}"))).collect();
+        pending.sort_unstable();
+        Self {
+            outcome: PollOutcome { account, uid_validity, max_uid, ..Default::default() },
+            pending: pending.into(),
+        }
+    }
+
+    fn record(&mut self, decoded: &mut PollOutcome, result: Result<(), (FetchFailure, String)>) {
+        let uid = self.pending.pop_front().unwrap();
+        if let Err((failure, detail)) = result {
+            self.outcome.incomplete(uid, failure, &detail);
+        } else {
+            // Keep batch_ids with the decoder across UIDs. Move only the completed results.
+            self.outcome.emails.append(&mut decoded.emails);
+            self.outcome.aliases.append(&mut decoded.aliases);
+            self.outcome.newly_seen_ids.append(&mut decoded.newly_seen_ids);
+        }
+    }
+
+    fn timeout(mut self, error: String) -> PollOutcome {
+        for uid in self.pending {
+            self.outcome.incomplete(uid, FetchFailure::FetchError, "本轮超时，待补扫");
+        }
+        self.outcome.warnings.push(error);
+        self.outcome
+    }
+}
+
 struct PollControl {
     state: Mutex<(bool, &'static str, Option<TcpStream>)>,
     progress: PollProgress,
@@ -232,21 +275,30 @@ pub(crate) async fn poll_dispatch_emails(
 ) -> Result<PollOutcome, String> {
     let control = Arc::new(PollControl { state: Mutex::new((false, "尚未开始", None)), progress });
     let guard = PollGuard(control.clone());
+    let batch = Arc::new(Mutex::new(None));
+    let worker_batch = batch.clone();
     let result = tokio::time::timeout(IMAP_POLL_TIMEOUT, async {
         control.stage("DNS 解析")?;
         let addresses: Vec<_> = tokio::time::timeout(IMAP_IO_TIMEOUT, tokio::net::lookup_host((GMAIL_IMAP_HOST, GMAIL_IMAP_PORT)))
             .await.map_err(|_| "IMAP DNS 解析超时（10 秒）".to_string())?
             .map_err(|e| format!("IMAP DNS 解析失败: {e}"))?.collect();
         tokio::task::spawn_blocking(move || {
-            poll_dispatch_emails_sync(&gmail_account, &gmail_app_password, &processed_ids, &addresses, &control)
+            poll_dispatch_emails_sync(&gmail_account, &gmail_app_password, &processed_ids, &addresses, &control, &worker_batch)
         }).await.map_err(|e| format!("IMAP 后台线程异常: {e}"))?
     }).await;
     match result {
-        Ok(result) => result,
+        Ok(result) => {
+            result?;
+            Ok(batch.lock().unwrap().take().unwrap().outcome)
+        }
         Err(_) => {
             let stage = guard.0.state.lock().unwrap().1;
             guard.0.cancel();
-            Err(format!("IMAP 检查超时（{} 秒，阶段：{stage}），已关闭连接，下轮自动重试", IMAP_POLL_TIMEOUT.as_secs()))
+            let error = format!("IMAP 检查超时（{} 秒，阶段：{stage}），已关闭连接，下轮自动重试", IMAP_POLL_TIMEOUT.as_secs());
+            match batch.lock().unwrap().take() {
+                Some(batch) => Ok(batch.timeout(error)),
+                None => Err(error),
+            }
         }
     }
 }
@@ -298,7 +350,8 @@ fn poll_dispatch_emails_sync(
     processed_ids: &PollFilter,
     addresses: &[SocketAddr],
     control: &PollControl,
-) -> Result<PollOutcome, String> {
+    batch: &Mutex<Option<FetchBatch>>,
+) -> Result<(), String> {
     let client = connect_imap(addresses, control, IMAP_IO_TIMEOUT)?;
 
     control.stage("登录")?;
@@ -314,75 +367,50 @@ fn poll_dispatch_emails_sync(
 
     // IMAP SUBJECT matches substrings. Confirm the decoded subject before fetching a body.
     control.stage("搜索派发邮件")?;
-    let mut uids = session
+    let uids = session
         .uid_search(r#"SUBJECT "[HARNESS]" SUBJECT "DISPATCH""#)
         .map_err(|e| format!("IMAP 搜索派发邮件失败: {e}"))?;
 
     let account = gmail_account.trim().to_lowercase();
-    let mut outcome = PollOutcome {
-        account: account.clone(), uid_validity,
-        max_uid: uids.iter().copied().max().unwrap_or_default(),
-        ..Default::default()
-    };
-    // A previously missing UID disappearing from SEARCH is not a successful fetch.
-    if let Some(base) = processed_ids.baseline.as_ref()
-        .filter(|b| b.account == account && b.uid_validity == uid_validity) {
-        uids.extend(base.incomplete_uids.iter().copied());
-    }
-    let mut sorted_uids: Vec<u32> = uids.into_iter().collect();
-    sorted_uids.sort_unstable();
-
-    for uid in sorted_uids {
-        let uid_key = format!("uid:{uid_validity}:{uid}");
-        if processed_ids.contains(&uid_key) {
-            continue;
-        }
-
+    *batch.lock().unwrap() = Some(FetchBatch::new(processed_ids, account, uid_validity, uids));
+    let mut decoded = PollOutcome::default();
+    loop {
+        let next = batch.lock().unwrap().as_ref().and_then(|b| b.pending.front().copied());
+        let Some(uid) = next else { break };
         control.stage("拉取邮件")?;
-        let headers = match session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[HEADER])") {
-            Ok(f) => f,
-            Err(e) => {
-                outcome.incomplete(uid, FetchFailure::FetchError, &e.to_string());
-                continue;
-            }
-        };
-        let Some(header) = headers.iter().find(|f| f.uid == Some(uid)).and_then(|f|f.header()).filter(|h| !h.is_empty()) else {
-            outcome.incomplete(uid, FetchFailure::EmptyFetch, "未返回对应邮件头");
-            continue;
-        };
-        match dispatch_headers(header) {
-            Ok(true) => (),
-            Ok(false) => continue,
-            Err(e) => {
-                outcome.incomplete(uid, FetchFailure::MimeParseError, &e);
-                continue;
-            }
-        }
-        let fetches = match session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])") {
-            Ok(f) => f,
-            Err(e) => {
-                outcome.incomplete(uid, FetchFailure::FetchError, &e.to_string());
-                continue;
-            }
-        };
-
-        let Some(fetch) = fetches.iter().find(|f| f.uid == Some(uid)) else {
-            outcome.incomplete(uid, FetchFailure::EmptyFetch, "未返回对应 UID");
-            continue;
-        };
-        let Some(raw_bytes) = fetch.body().filter(|b| !b.is_empty()) else {
-            outcome.incomplete(uid, FetchFailure::MissingBody, "没有信体");
-            continue;
-        };
-
-        if let Err(e)=processed_ids.accept(uid_validity,uid,raw_bytes,&mut outcome){
-            outcome.incomplete(uid, FetchFailure::MimeParseError, &e);
-        }
+        // Never hold the timeout path's lock during network I/O or MIME decoding.
+        let fetched = fetch_dispatch(&mut session, uid, |body| {
+            processed_ids.accept(uid_validity, uid, body, &mut decoded)
+        });
+        let mut guard = batch.lock().unwrap();
+        let Some(batch) = guard.as_mut() else { break };
+        batch.record(&mut decoded, fetched);
     }
 
     control.stage("结束本轮检查")?;
     let _ = session.logout();
-    Ok(outcome)
+    Ok(())
+}
+
+fn fetch_dispatch(
+    session: &mut imap::Session<native_tls::TlsStream<TcpStream>>, uid: u32,
+    decode: impl FnOnce(&[u8]) -> Result<(), String>,
+) -> Result<(), (FetchFailure, String)> {
+    use FetchFailure::*;
+    let headers = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[HEADER])")
+        .map_err(|e| (FetchError, format!("邮件头 FETCH 失败: {e}")))?;
+    let header = headers.iter().find(|f| f.uid == Some(uid)).and_then(|f| f.header())
+        .filter(|h| !h.is_empty()).ok_or_else(|| (EmptyFetch, "未返回对应邮件头".to_owned()))?;
+    if !dispatch_headers(header).map_err(|e| (MimeParseError, e))? {
+        return Ok(());
+    }
+    let fetches = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
+        .map_err(|e| (FetchError, format!("正文 FETCH 失败: {e}")))?;
+    let fetch = fetches.iter().find(|f| f.uid == Some(uid))
+        .ok_or_else(|| (EmptyFetch, "未返回对应 UID".to_owned()))?;
+    let body = fetch.body().filter(|b| !b.is_empty())
+        .ok_or_else(|| (MissingBody, "没有信体".to_owned()))?;
+    decode(body).map_err(|e| (MimeParseError, e))
 }
 
 fn route_email(parsed: &ParsedMail, uid: &str, mid: Option<String>) -> RoutedDispatchEmail {
@@ -1202,6 +1230,36 @@ pub(crate) fn parse_target_mailbox(raw: &str) -> Option<Mailbox> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imap_timeout_keeps_completed_mail_and_retries_only_outstanding_uids() {
+        let mut filter = PollFilter::default();
+        let mut batch = FetchBatch::new(&filter, "owner".into(), 8, HashSet::from([1, 2, 3, 4, 5]));
+        let raw = "Subject: [HARNESS] T901 DISPATCH\r\nMessage-ID: <ok>\r\n\r\n任务：核对";
+        let mut decoded = PollOutcome::default();
+        filter.accept(8, 1, raw.as_bytes(), &mut decoded).unwrap();
+        batch.record(&mut decoded, Ok(()));
+        batch.record(&mut decoded, Err((FetchFailure::FetchError, "邮件头 FETCH 失败".into())));
+        filter.accept(8, 3, raw.as_bytes(), &mut decoded).unwrap();
+        batch.record(&mut decoded, Ok(()));
+        let partial = batch.timeout("检查超时".into());
+        assert_eq!(partial.emails.len(), 1);
+        assert_eq!(partial.aliases, [("<ok>".to_owned(), "uid:8:3".to_owned())]);
+        assert_eq!(partial.warnings.last().unwrap(), "检查超时");
+        let missing: Vec<_> = partial.incomplete_uids.iter().map(|i| i.uid).collect();
+        assert_eq!(missing, [2, 4, 5]);
+        filter.baseline = Some(crate::config::MailBaseline {
+            account: partial.account, uid_validity: 8, initial_max_uid: 5,
+            established_at: String::new(), incomplete_uids: missing,
+        });
+        filter.processed.extend(["uid:8:1".to_owned(), "uid:8:3".to_owned()]);
+        // SEARCH omits 2, repeats 4 and 5, and includes already handled UIDs.
+        let retry = FetchBatch::new(&filter, "owner".into(), 8, HashSet::from([1, 3, 4, 5, 6]));
+        assert_eq!(retry.pending, [2, 4, 5, 6]);
+        for (account, validity) in [("other", 8), ("owner", 9)] {
+            assert!(FetchBatch::new(&filter, account.into(), validity, HashSet::new()).pending.is_empty());
+        }
+    }
 
     #[test]
     fn imap_stalled_tls_has_timeout_and_cancel_closes_socket() {

@@ -1540,6 +1540,68 @@ fn dispatch_inbox(g: &SharedInner, messages: &[(u32, &str, &str, &str)]) -> mail
 }
 
 #[tokio::test]
+async fn imap_retry_after_failed_fetch_and_restart_claims_only_once() {
+    let mut g = m2_established();
+    let first = (20, "[HARNESS] T902 DISPATCH", "one", "任务：核对项目");
+    let second = (21, "[HARNESS] DISPATCH", "two", "任务：核对库存");
+    let mut partial = dispatch_inbox(&g, &[first]);
+    partial.incomplete(21, mail::FetchFailure::FetchError, "正文 FETCH 失败");
+    assert_eq!(m2_poll(&mut g, partial, false, false).await, (1, 0, 0));
+    assert!(!g.persisted.processed_email_ids.contains("uid:8:21"));
+    g = reboot(&g);
+    g.finish_poll("轮询失败".into(), Some("IMAP TCP 连接失败"));
+    assert!(g.last_poll_at.is_some());
+    g.poller_status = "正在检查邮箱 · 登录".into();
+    let status = g.poller_text();
+    assert!(status.contains("上轮失败") && status.contains("待补扫 1") && status.contains("IMAP TCP 连接失败"));
+    let mut retry = dispatch_inbox(&g, &[first]);
+    retry.incomplete(21, mail::FetchFailure::MissingBody, "没有信体");
+    assert_eq!(m2_poll(&mut g, retry, false, false).await, (0, 0, 0));
+    assert_eq!(g.inbox_filter(SemanticMode::Disabled).baseline.unwrap().incomplete_uids, [21]);
+    g.finish_poll("收取失败".into(), Some("没有信体"));
+    let duplicate = (22, second.1, second.2, second.3);
+    let retry = dispatch_inbox(&g, &[first, second, duplicate]);
+    assert_eq!(m2_poll(&mut g, retry, false, false).await, (1, 0, 0));
+    g.finish_poll("监听中".into(), None);
+    let status = g.poller_text();
+    assert!(status.starts_with("监听中") && status.contains("待补扫 0 · 待补邮件 0"));
+    assert!(status.contains("最近失败 没有信体") && !status.contains("TCP"));
+    for id in ["<one>", "<two>", "uid:8:20", "uid:8:21", "uid:8:22"] {
+        assert!(g.persisted.processed_email_ids.contains(id), "{id}");
+    }
+    let task = g.persisted.tasks.iter().find(|t| t.task_id == "M8-21").unwrap();
+    let queued = mail_recovery::pending(task).unwrap().clone();
+    assert!(mail_recovery::claim(&mut g.persisted, &queued, round_trip).unwrap().is_some());
+    assert!(mail_recovery::claim(&mut g.persisted, &queued, round_trip).unwrap().is_none());
+    g = reboot(&g);
+    let replay = dispatch_inbox(&g, &[first, second, (23, second.1, second.2, second.3)]);
+    assert_eq!(m2_poll(&mut g, replay, false, false).await, (0, 0, 0));
+    assert_eq!(g.persisted.tasks.len(), 2);
+}
+
+#[tokio::test]
+async fn imap_invalid_dispatch_remains_visible_without_automatic_execution() {
+    let mut g = m2_established();
+    let invalid = [
+        (31, "[HARNESS] T903 DISPATCH", "invalid1", "模式：单次 GPT\n\n仅记录"),
+        (32, "[HARNESS] T904 DISPATCH", "invalid2", "模式：单次 GPT\n\n无需执行"),
+        (33, "[HARNESS] T905 DISPATCH", "invalid3", "模式：单次 GPT\n\n仅供查阅"),
+        (34, "[HARNESS] T906 DISPATCH", "invalid4",
+            "模式：单次 GPT\n返回文件：\nD:\\harness\\a.md\nD:\\harness\\b.md\n说明文字\n\n核对库存"),
+    ];
+    let out = dispatch_inbox(&g, &invalid);
+    assert_eq!(m2_poll(&mut g, out, false, false).await, (0, 4, 0));
+    assert_eq!(g.persisted.mail_notices.iter().filter(|n| n.summary.contains("缺少明确执行目标")).count(), 3);
+    let next = dispatch_inbox(&g, &invalid);
+    assert!(next.emails.is_empty());
+    assert_eq!(m2_poll(&mut g, next, false, false).await, (0, 0, 0));
+    g.finish_poll("监听中".into(), None);
+    let status = AppController::state_snapshot(&g, false, |_| 0).poller_status;
+    assert!(status.contains("待补扫 0 · 待补邮件 4") && status.contains("返回文件第 3 行"), "{status}");
+    assert!(g.persisted.tasks.is_empty());
+}
+
+#[tokio::test]
 async fn unnumbered_inbox_claim_title_done_and_replay() {
     let subject = "[HARNESS] DISPATCH";
     for (body, title) in [
