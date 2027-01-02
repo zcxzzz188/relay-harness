@@ -1,5 +1,5 @@
-//! The blank line belongs to the mail protocol. Never run the goal through
-//! the legacy field/step splitter, even when it contains a numbered list.
+//! A blank line before free text or an explicit 任务 field starts the goal.
+//! Never run the goal through the legacy field/step splitter.
 use super::*;
 use crate::models::StepRole;
 use regex::Regex;
@@ -10,7 +10,7 @@ fn field(line: &str) -> Option<(&str, &str)> {
     let k = match k.trim() {
         "任务号" => "任务编号",
         "执行模式" => "模式",
-        k @ ("模式" | "项目" | "会话" | "任务编号" | "准入" | "返回文件" | "发送方式") => {
+        k @ ("模式" | "项目" | "会话" | "任务编号" | "准入" | "返回文件" | "发送方式" | "任务") => {
             k
         }
         _ => return None,
@@ -29,8 +29,23 @@ impl Header {
     fn read(body: &str) -> Self {
         let mut h = Self::default();
         let mut lines = body.trim().lines().peekable();
+        // With a labelled goal, mail clients may insert blank paragraphs even
+        // inside the file list. Keep every file row for the usual path checks.
+        let labelled = lines
+            .clone()
+            .any(|line| matches!(field(line), Some(("任务", _))));
+        let mut spaced = false;
         while let Some((key, value)) = lines.peek().and_then(|l| field(l)) {
             lines.next();
+            if key == "任务" {
+                h.goal = std::iter::once(value)
+                    .chain(lines)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .into();
+                return h;
+            }
             h.fields.push((key.into(), value.into()));
             if key == "返回文件"
                 && (value.is_empty()
@@ -42,9 +57,22 @@ impl Header {
                 if !value.is_empty() {
                     h.files.push(value.into());
                 }
-                while let Some(line) = lines.next_if(|s| !s.trim().is_empty() && field(s).is_none())
-                {
-                    h.files.push(line.trim().into());
+                while let Some(line) = lines.next_if(|s| {
+                    (labelled || !s.trim().is_empty()) && field(s).is_none()
+                }) {
+                    if !line.trim().is_empty() {
+                        h.files.push(line.trim().into());
+                    }
+                }
+            }
+            if (labelled || spaced || h.value("模式").is_none())
+                && lines.peek().is_some_and(|line| line.trim().is_empty())
+            {
+                let mut next = lines.clone();
+                while next.next_if(|line| line.trim().is_empty()).is_some() {}
+                if next.peek().and_then(|line| field(line)).is_some() {
+                    spaced = true;
+                    lines = next;
                 }
             }
         }

@@ -1,6 +1,6 @@
 [package]
 name = "harness"
-version = "2.2.30"
+version = "2.2.31"
 description = "Harness multi-agent task runner"
 authors = ["Harness"]
 edition = "2021"

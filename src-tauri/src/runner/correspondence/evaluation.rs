@@ -1540,6 +1540,75 @@ fn dispatch_inbox(g: &SharedInner, messages: &[(u32, &str, &str, &str)]) -> mail
 }
 
 #[tokio::test]
+async fn disabled_inbox_collab_keeps_both_roles_across_header_and_file_gaps() {
+    for (subject, gap, file_gap) in [
+        ("[HARNESS] T442 DISPATCH", "\r\n\r\n", "\r\n"),
+        ("[HARNESS] DISPATCH", "\r\n\r\n", "\r\n\r\n"),
+        ("[HARNESS] T449 DISPATCH", "\r\n", "\r\n"),
+    ] {
+        let mut g = m2_established();
+        let body = format!(
+            "项目：D:\\harness{gap}模式：协作 GPT(gpt-6.3-astra,high) -> Gemini(gemini-4-neon,xhigh){gap}\
+             准入：GPT、Gemini{gap}返回文件：{file_gap}D:\\one.md{file_gap}D:\\two.md{gap}\
+             任务：核对审查记录\r\n\r\n要求：\r\n1. 保留原文\r\n2. 核对结果"
+        );
+        let out = dispatch_inbox(&g, &[(1, subject, "collab", &body)]);
+        assert!(matches!(out.emails.as_slice(), [Route::Protocol(_)]));
+        assert_eq!(m2_poll(&mut g, out, false, false).await, (1, 0, 0));
+        let queued = mail_recovery::pending(&g.persisted.tasks[0]).unwrap().clone();
+        let (p, _) = mail_recovery::claim(&mut g.persisted, &queued, round_trip).unwrap().unwrap();
+        let t = &p.task;
+        assert_eq!((t.mode, t.steps.len()), (ExecutionMode::Collab, 2));
+        assert_eq!(p.review_step_indices, [2]);
+        assert_eq!(t.allowed_agents.as_deref(), Some([AgentKind::Gpt, AgentKind::Gemini].as_slice()));
+        assert_eq!(t.return_files, Some(ReturnFilesSpec::Explicit(vec![r"D:\one.md".into(), r"D:\two.md".into()])));
+        for (step, agent, role, model, effort) in [
+            (&t.steps[0], AgentKind::Gpt, StepRole::Execute, "gpt-6.3-astra", "high"),
+            (&t.steps[1], AgentKind::Gemini, StepRole::Review, "gemini-4-neon", "xhigh"),
+        ] {
+            assert_eq!((step.agent, step.role), (agent, Some(role)));
+            assert_eq!(step.explicit_model.as_deref(), Some(model));
+            assert_eq!(step.explicit_effort.as_deref(), Some(effort));
+            assert_eq!(step.instruction, "核对审查记录\n\n要求：\n1. 保留原文\n2. 核对结果");
+        }
+    }
+}
+
+#[tokio::test]
+async fn disabled_inbox_spaced_headers_preserve_modes_and_goal_boundaries() {
+    for (line, mode, agents) in [
+        ("单次 Gemini", ExecutionMode::Serial, vec![AgentKind::Gemini]),
+        ("并行 GPT + Gemini", ExecutionMode::Parallel, vec![AgentKind::Gpt, AgentKind::Gemini]),
+        ("循环 3轮 GPT -> Gemini", ExecutionMode::Loop, vec![AgentKind::Gpt, AgentKind::Gemini]),
+        ("自定义 1.Gemini -> 2.GPT", ExecutionMode::Custom, vec![AgentKind::Gemini, AgentKind::Gpt]),
+    ] {
+        let mut g = m2_established();
+        let goal = "核对清单\n\n模式：仅作示例\n步骤：原文保留";
+        let body = format!("项目：示例\n\n模式：{line}\n\n准入：GPT、Gemini\n\n返回文件：无\n\n任务：{goal}");
+        let out = dispatch_inbox(&g, &[(1, "[HARNESS] DISPATCH", "modes", &body)]);
+        assert_eq!(m2_poll(&mut g, out, false, false).await, (1, 0, 0));
+        let t = &mail_recovery::pending(&g.persisted.tasks[0]).unwrap().task;
+        assert_eq!(t.mode, mode);
+        assert_eq!(t.steps.iter().map(|s| s.agent).collect::<Vec<_>>(), agents);
+        assert!(t.steps.iter().all(|s| s.instruction == goal));
+    }
+}
+
+#[tokio::test]
+async fn disabled_inbox_spaced_collab_does_not_fall_back_to_one_step() {
+    for body in [
+        "项目：示例\n\n模式：协作 GPT -> 未知\n\n任务：核对",
+        "项目：示例\n\n模式：协作 GPT -> Gemini\n\n准入：GPT\n\n任务：核对",
+        "项目：示例\n\n模式：协作 GPT -> Gemini\n\n返回文件：\n\nD:\\one.md\n\n相对.md\n\n任务：核对",
+    ] {
+        let mut g = m2_established();
+        let out = dispatch_inbox(&g, &[(1, "[HARNESS] DISPATCH", "bad", body)]);
+        assert_eq!(m2_poll(&mut g, out, false, false).await, (0, 1, 0));
+        assert!(g.persisted.tasks.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn imap_retry_after_failed_fetch_and_restart_claims_only_once() {
     let mut g = m2_established();
     let first = (20, "[HARNESS] T902 DISPATCH", "one", "任务：核对项目");
